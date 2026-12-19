@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, session, ui
+from freehand.assistant import lifecycle as assistant_lifecycle
 from freehand.runtime import imagefiles
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -323,6 +324,8 @@ class Controller:
         self.queued: list[str] = []
         self.waiting: list[dict[str, Any]] = []
         self.deferred: list[tuple[str, list[tuple[str, bytes]]]] = []
+        self._deferred_sources: list[str] = []
+        self._turn_source: str = ""
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
@@ -624,7 +627,8 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
+             *, source: str = "") -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
@@ -642,6 +646,7 @@ class Controller:
                 self.waiting.append({"id": uuid.uuid4().hex, "text": text, "mode": mode, "images": attachments})
                 if mode == "queue":
                     self.deferred.append((text, list(images or [])))
+                    self._deferred_sources.append(source)
                 else:
                     self.agent.queue_message(text, [p for p in parts if p])
                 self.emit({"type": "queue_changed", "state": self.state()})
@@ -657,6 +662,7 @@ class Controller:
             self.agent.reset_cancel()
             self.stopping = False
             self.busy = True
+            self._turn_source = source
             self.asked_at = time.time()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
@@ -686,6 +692,8 @@ class Controller:
                               if (deferred[i]["id"] == queue_id if queue_id else self.deferred[i][0] == text)), None)
                 if index is not None:
                     del self.deferred[index]
+                    if index < len(self._deferred_sources):
+                        del self._deferred_sources[index]
                     removed = deferred[index] if index < len(deferred) else None
                     if removed:
                         self.waiting.remove(removed)
@@ -726,6 +734,7 @@ class Controller:
                     images = [("image", base64.b64decode(p["image_url"].split(",", 1)[1])) for p in parts]
                     if message is None and self.deferred:
                         message, images = self.deferred.pop(0)
+                        self._turn_source = self._deferred_sources.pop(0) if self._deferred_sources else ""
                         mode = "queue"
                         parts = [image_part(data) for _, data in images]
                         parts = [p for p in parts if p]
@@ -752,6 +761,8 @@ class Controller:
                 self.queued.clear()
                 self.waiting.clear()
                 self.deferred.clear()
+                self._deferred_sources.clear()
+                self._turn_source = ""
                 problem = self.apply_pending()
                 state = self.state()
                 # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
@@ -791,13 +802,18 @@ class Controller:
         for _, data in images:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
+        if not self.fresh:
+            assistant_lifecycle.before_turn(self)
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
+            extra = assistant_lifecycle.prepare_first_context(self.dir) or None
+            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names,
+                                         extra_blocks=extra) + text
             self.fresh = False
         elif self.mcp_refresh is not None:
             text = self.mcp_refresh + "\n\n" + text
         self.mcp_refresh = None
+        turn_source = self._turn_source
         t0 = time.time()
         kept: dict[str, Any] | None = None
 
@@ -824,6 +840,7 @@ class Controller:
             pending = self.agent.take_pending()
             with self.lock:
                 deferred, self.deferred = self.deferred, []
+                self._deferred_sources.clear()
             pending += [(text, [p for _, data in images if (p := image_part(data))]) for text, images in deferred]
             dropped = [text for text, _ in pending]
             returned_images = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
@@ -854,6 +871,10 @@ class Controller:
         ready.wait()
         self.report_changes(snap.get("commit"))
         elapsed_s = round(time.time() - t0, 1)
+        try:
+            assistant_lifecycle.after_turn(self, status=status, summary=summary, source=turn_source)
+        except Exception:  # noqa: BLE001  (memory/git bookkeeping must never break a completed turn)
+            pass
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
                    "elapsed_s": elapsed_s})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,

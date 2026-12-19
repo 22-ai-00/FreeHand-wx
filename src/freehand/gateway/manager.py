@@ -312,6 +312,10 @@ class GatewayManager:
     def create_bound_session(self, folder: Path) -> Controller:
         """Create a project-bound session for a chat binding, respecting trust without prompting."""
         d = session.create(folder, interactive=True, project=True, web=True)
+        meta_path = d / "session.json"
+        meta = assistant_home._read_json(meta_path)
+        meta["gateway_routed"] = True
+        session._atomic_write_json(meta_path, meta)
         return self.hub.controller(d.name)
 
     def resolve_controller(self, msg: InboundMessage, *, create: bool = True) -> Controller | None:
@@ -422,7 +426,12 @@ class GatewayManager:
                 created_stream.start()
 
         try:
-            outcome = controller.send(self.hub.expand(controller, text), images=images, mode="steer")
+            outcome = controller.send(
+                self.hub.expand(controller, text),
+                images=images,
+                mode="steer",
+                source=f"gateway:{msg.platform}",
+            )
         except ControlError as exc:
             if created_stream is not None:
                 created_stream.stop()

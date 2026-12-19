@@ -87,7 +87,9 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.delenv("FREEHAND_AUTH_BASE", raising=False)
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "FREEHAND_COPILOT_PYTHON",
                 "FREEHAND_PROVIDER", "FREEHAND_API_BASE", "FREEHAND_MODEL", "FREEHAND_API_KEY",
-                "FREEHAND_API_KEY_ENV", "FEISHU_APP_ID", "FEISHU_APP_SECRET", "TELEGRAM_BOT_TOKEN"):
+                "FREEHAND_API_KEY_ENV", "FEISHU_APP_ID", "FEISHU_APP_SECRET", "TELEGRAM_BOT_TOKEN",
+                "FREEHAND_ROLLING_ENABLED", "FREEHAND_ROLLING_MAX_TOKENS", "FREEHAND_ROLLING_KEEP_TURNS",
+                "FREEHAND_ROLLING_IDLE_HOURS", "FREEHAND_ROLLING_CROSS_DAY_MIN_TURNS"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)      # tests talk to fake servers only
     # naming a session takes a model call of its own, which scripted fake servers do not expect; tests of it turn it on

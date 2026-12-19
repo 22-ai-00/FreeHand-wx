@@ -1179,6 +1179,178 @@ def cmd_gateway(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_memory(args: argparse.Namespace) -> int:
+    """Manage assistant home Git history, episodic memory search, veto rollback, and rolling epoch."""
+    from freehand import session as sess
+    from freehand.assistant import episodes
+    from freehand.assistant import home as assistant_home
+    from freehand.assistant import rolling
+
+    root = Path(args.home).expanduser() if getattr(args, "home", None) else None
+    asst_home = assistant_home.AssistantHome(root)
+    db_path = asst_home.episodes_db_path
+    as_json = bool(getattr(args, "json", False))
+    action = getattr(args, "action", None) or "stats"
+
+    if action == "search":
+        store = episodes.EpisodeStore(db_path)
+        rows = store.search(
+            args.query,
+            limit=args.limit,
+            since=args.since,
+            session_id=args.session,
+        )
+        if as_json:
+            print(json.dumps({"query": args.query, "count": len(rows), "results": rows}, indent=2, ensure_ascii=False))
+            return 0
+        if not rows:
+            print(f"No episodes matched {args.query!r}.")
+            return 0
+        for r in rows:
+            print(f"#{r['id']}  {r['iso_time']}  [{r['session_id']} ep{r['epoch_id']} t{r['turn_index']}]  "
+                  f"score={r['score']}")
+            print(f"  {r['snippet']}")
+        return 0
+
+    if action == "recent":
+        store = episodes.EpisodeStore(db_path)
+        rows = store.recent(limit=args.limit, session_id=args.session)
+        if as_json:
+            print(json.dumps({"count": len(rows), "results": rows}, indent=2, ensure_ascii=False))
+            return 0
+        if not rows:
+            print("No episodes recorded yet.")
+            return 0
+        for r in rows:
+            print(f"#{r['id']}  {r['iso_time']}  [{r['session_id']} ep{r['epoch_id']} t{r['turn_index']}]  "
+                  f"~{r['token_estimate']} tok")
+            if r["snippet"]:
+                print(f"  {r['snippet']}")
+        return 0
+
+    if action == "show":
+        store = episodes.EpisodeStore(db_path)
+        ep = store.show(args.episode_id)
+        if ep is None:
+            msg = f"No episode with id {args.episode_id}."
+            print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(ep, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Episode #{ep['id']} · {ep['iso_time']} · {ep['session_id']} "
+              f"(epoch {ep['epoch_id']}, turn {ep['turn_index']}, source={ep['source']}, ~{ep['token_estimate']} tok)")
+        if ep["user_text"]:
+            print("\n## User\n" + ep["user_text"])
+        if ep["tool_summary"]:
+            print("\n## Tools\n" + ep["tool_summary"])
+        if ep["assistant_text"]:
+            print("\n## Assistant\n" + ep["assistant_text"])
+        return 0
+
+    if action == "stats":
+        ep_stats = episodes.readonly_stats(db_path)
+        git_info = asst_home.git_status_summary()
+        sid = assistant_home.get_canonical_session_id()
+        epoch = rolling.readonly_epoch_state(sess.sessions_dir() / sid) if sid else rolling.readonly_epoch_state(
+            asst_home.root / "_none"
+        )
+        payload = {
+            "home": str(asst_home.root),
+            "canonical_session_id": sid,
+            "episodes": ep_stats,
+            "git": git_info,
+            "epoch": epoch,
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Assistant home: {asst_home.root}")
+        print(f"Episodes: {ep_stats['episodes']} across {ep_stats['sessions']} session(s) "
+              f"(~{ep_stats['token_estimate']} tok, db={_fmt_bytes(ep_stats['db_bytes'])})")
+        print(f"Epoch: {epoch.get('epoch_id', 1)} (rollovers={epoch.get('total_rollovers', 0)}, "
+              f"carried_turns={epoch.get('carried_turns', 0)})")
+        if git_info["initialized"]:
+            print(f"Git snapshots: {git_info['commits']} commit(s) @ {git_info['head_short'] or '(empty)'}")
+        else:
+            print("Git snapshots: not initialized")
+        return 0
+
+    if action == "history":
+        rows = asst_home.history(limit=args.limit)
+        if as_json:
+            print(json.dumps({"count": len(rows), "commits": rows}, indent=2, ensure_ascii=False))
+            return 0
+        if not rows:
+            print("No assistant-home Git commits yet.")
+            return 0
+        for r in rows:
+            tag = " [bootstrap]" if r["is_bootstrap"] else ""
+            files = ", ".join(r["files"][:6])
+            if len(r["files"]) > 6:
+                files += f" (+{len(r['files']) - 6})"
+            print(f"{r['short']}  {r['timestamp']}  {r['subject']}{tag}")
+            if files:
+                print(f"  files: {files}")
+        return 0
+
+    if action == "veto":
+        res = asst_home.veto_last_turn(dry_run=bool(args.dry_run))
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif not res.get("ok"):
+            print(str(res.get("error") or "Veto failed."), file=sys.stderr)
+        else:
+            verb = "Would revert" if args.dry_run else "Reverted"
+            print(f"{verb} {res['reverted_short']} ({res['reverted_subject']}) -> {res['target_short']}")
+            if res.get("files"):
+                print("Files: " + ", ".join(res["files"]))
+        return 0 if res.get("ok") else 1
+
+    if action == "rollover":
+        if args.session:
+            sdir = sess.find(args.session)
+            if sdir is None:
+                msg = f"No single session matches {args.session!r}."
+                print(json.dumps({"rolled": False, "error": msg}) if as_json else msg, file=sys.stderr)
+                return 1
+        else:
+            sid = assistant_home.get_canonical_session_id()
+            if not sid:
+                msg = "No canonical assistant session exists yet."
+                print(json.dumps({"rolled": False, "error": msg}) if as_json else msg, file=sys.stderr)
+                return 1
+            sdir = sess.sessions_dir() / sid
+        store = episodes.EpisodeStore(db_path)
+        try:
+            res = rolling.rollover_session(
+                sdir,
+                force=bool(args.force),
+                reason="manual" if args.force else "",
+                keep_turns=args.keep,
+                store=store,
+                home=asst_home,
+            )
+        except RuntimeError as exc:
+            print(json.dumps({"rolled": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        res.pop("items", None)
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif res.get("rolled"):
+            print(f"Rolled Epoch {res['previous_epoch']} -> Epoch {res['epoch_id']} "
+                  f"({res['rolled_turns']} archived, {res['kept_turns']} kept).")
+            print(f"Snapshot: {res['snapshot']}")
+        else:
+            print(f"Rollover skipped: {res.get('error') or res.get('reason')}")
+        if not res.get("rolled") and res.get("reason") not in ("not_due", "nothing_to_roll", "no_turns"):
+            return 1
+        return 0
+
+    print(f"Unknown memory action {action!r}", file=sys.stderr)
+    return 2
+
+
 def _dir_bytes(path: Path) -> int:
     total = 0
     if not path.exists():
@@ -1582,6 +1754,40 @@ def main(argv: list[str] | None = None) -> int:
     gp.add_argument("--uninstall", action="store_true")
     gp.add_argument("--port", type=int, default=None)
     gp.add_argument("--label", default="")
+    p = sub.add_parser("memory", help="search episodic memory, inspect Git snapshots, veto, and roll epochs")
+    p.add_argument(
+        "--home",
+        default=None,
+        help="override assistant home path (default: $FREEHAND_ASSISTANT_HOME or ~/.ray-fh)",
+    )
+    p.set_defaults(func=cmd_memory)
+    mem = p.add_subparsers(dest="action")
+    mp = mem.add_parser("search", help="full-text search over archived conversation episodes")
+    mp.add_argument("query")
+    mp.add_argument("--limit", type=int, default=10)
+    mp.add_argument("--since", default=None, help="filter to episodes since YYYY-MM-DD or ISO timestamp")
+    mp.add_argument("--session", default=None, help="filter by session ID or prefix")
+    mp.add_argument("--json", action="store_true")
+    mp = mem.add_parser("recent", help="list most recent archived episodes")
+    mp.add_argument("--limit", type=int, default=10)
+    mp.add_argument("--session", default=None, help="filter by session ID or prefix")
+    mp.add_argument("--json", action="store_true")
+    mp = mem.add_parser("show", help="show full lossless record for one episode")
+    mp.add_argument("episode_id", type=int)
+    mp.add_argument("--json", action="store_true")
+    mp = mem.add_parser("stats", help="show episodic memory, epoch, and Git snapshot counts")
+    mp.add_argument("--json", action="store_true")
+    mp = mem.add_parser("history", help="list assistant-home Git snapshot commits")
+    mp.add_argument("--limit", type=int, default=20)
+    mp.add_argument("--json", action="store_true")
+    mp = mem.add_parser("veto", help="revert the most recent assistant-home Git snapshot")
+    mp.add_argument("--dry-run", action="store_true")
+    mp.add_argument("--json", action="store_true")
+    mp = mem.add_parser("rollover", help="archive current epoch and roll transcript safely")
+    mp.add_argument("--force", action="store_true")
+    mp.add_argument("--keep", type=int, default=None, help="number of recent clean turns to keep verbatim")
+    mp.add_argument("--session", default=None, help="target session ID or prefix (default: canonical)")
+    mp.add_argument("--json", action="store_true")
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")

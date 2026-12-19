@@ -1056,8 +1056,13 @@ def front_matter(text: str) -> dict[str, str]:
 
 
 def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
-    """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
+    """Where skills are looked for: the person's own, assistant home's (if present), then the project's."""
+    from freehand.assistant import home as assistant_home
+
     dirs = [auth.home() / "skills"]
+    asst_skills = assistant_home.existing_assistant_skills_dir()
+    if asst_skills is not None and asst_skills not in dirs:
+        dirs.append(asst_skills)
     if project:
         cwd = cwd.resolve()
         for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
@@ -1088,7 +1093,8 @@ def _model_invocation(value: str | None) -> bool:
 
 
 def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
-                  mcp_names: list[str] | None = None) -> str:
+                  mcp_names: list[str] | None = None,
+                  extra_blocks: list[str] | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
     folder the person does not trust, whose AGENTS.md and skills are then left out.
@@ -1110,6 +1116,9 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
     names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
     if names:
         parts.append(mcp.note(names, own_command() + " mcp"))
+    for block in extra_blocks or ():
+        if block and block.strip():
+            parts.append(block.strip())
     return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
 
 

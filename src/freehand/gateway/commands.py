@@ -4,15 +4,19 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from freehand.assistant import home as assistant_home
+from freehand.assistant import rolling
 from freehand.gateway.types import InboundMessage
 
 HELP_TEXT = (
     "Gateway commands (handled directly, no LLM call):\n"
     "- `/help` — show this command list\n"
-    "- `/status` — daemon, session, model, and gateway status\n"
+    "- `/status` — daemon, session, model, memory, epoch, and gateway status\n"
     "- `/stop` — interrupt the active turn in this chat's session\n"
     "- `/model [name]` — show or switch the model for this session\n"
     "- `/new` — start a fresh session (rotates canonical session in DM)\n"
+    "- `/veto [--dry-run]` — revert the most recent assistant-home Git snapshot\n"
+    "- `/rollover [--keep N]` (alias `/compact`) — archive current epoch and roll transcript safely\n"
     "- `/bind <path|canonical>` — bind a group chat to a directory or the canonical session\n"
     "- `/unbind` — remove the group chat binding"
 )
@@ -22,10 +26,20 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
     hub = manager.hub
     controller = manager.peek_controller(msg)
     summary = manager.summary()
+    info = assistant_home.assistant_info(hub)
+    mem = info.get("memory") or {}
     lines = [
         f"Daemon: {'persistent' if getattr(hub, 'persistent', False) else 'ephemeral'}",
         f"Adapters: {summary['connected']}/{summary['total']} connected",
+        f"Epoch: {mem.get('epoch_id', 1)} (rollovers: {mem.get('rollovers', 0)})",
+        f"Memory: {mem.get('episodes', 0)} episodes across {mem.get('sessions', 0)} session(s)",
     ]
+    git_head = mem.get("git_head") or ""
+    if mem.get("git_initialized"):
+        head_label = f" @ {git_head}" if git_head else ""
+        lines.append(f"Snapshots: {mem.get('git_commits', 0)} commit(s){head_label}")
+    else:
+        lines.append("Snapshots: not initialized")
     if controller is None:
         binding = manager.store.get_binding(msg.platform, msg.chat_id) if not msg.is_dm else None
         if not msg.is_dm and not binding:
@@ -41,6 +55,48 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
     return "\n".join(lines)
 
 
+def _handle_veto(rest: str) -> str:
+    tokens = rest.split()
+    dry_run = "--dry-run" in tokens or "dry-run" in tokens
+    res = assistant_home.AssistantHome().veto_last_turn(dry_run=dry_run)
+    if not res.get("ok"):
+        return str(res.get("error") or "Veto failed.")
+    files = ", ".join(res.get("files") or []) or "(no file diff)"
+    verb = "Would revert" if dry_run else "Reverted"
+    return (
+        f"{verb} commit `{res['reverted_short']}` ({res['reverted_subject']}) "
+        f"→ `{res['target_short']}`.\nFiles: {files}"
+    )
+
+
+def _handle_rollover(manager: Any, msg: InboundMessage, rest: str) -> str:
+    controller = manager.resolve_controller(msg, create=False)
+    if controller is None:
+        return "No active session to roll over yet."
+    keep_turns: int | None = None
+    tokens = rest.split()
+    for i, tok in enumerate(tokens):
+        if tok == "--keep" and i + 1 < len(tokens):
+            try:
+                keep_turns = max(0, int(tokens[i + 1]))
+            except ValueError:
+                return "Usage: `/rollover [--keep N]`"
+        elif tok.startswith("--keep="):
+            try:
+                keep_turns = max(0, int(tok.split("=", 1)[1]))
+            except ValueError:
+                return "Usage: `/rollover [--keep N]`"
+    res = rolling.rollover_controller(controller, force=True, reason="manual", keep_turns=keep_turns)
+    if not res.get("rolled"):
+        detail = res.get("error") or res.get("reason") or "skipped"
+        return f"Rollover skipped: {detail}"
+    return (
+        f"Rolled Epoch {res['previous_epoch']} → Epoch {res['epoch_id']} "
+        f"({res['rolled_turns']} archived, {res['kept_turns']} kept verbatim).\n"
+        f"Snapshot: `{res['snapshot']}`"
+    )
+
+
 def handle_command(manager: Any, msg: InboundMessage) -> str | None:
     """Handle a leading slash command in Python. Return reply text, or None to route to the LLM."""
     text = (msg.text or "").strip()
@@ -51,10 +107,15 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
     # Strip Telegram-style @botname suffix from commands like /status@mybot.
     if "@" in cmd:
         cmd = cmd.split("@", 1)[0]
+    rest = text[len(parts[0]):].strip()
     if cmd == "/help":
         return HELP_TEXT
     if cmd == "/status":
         return _format_status(manager, msg)
+    if cmd == "/veto":
+        return _handle_veto(rest)
+    if cmd in ("/rollover", "/compact"):
+        return _handle_rollover(manager, msg, rest)
     if cmd == "/stop":
         controller = manager.peek_controller(msg)
         if controller is None or not controller.busy:
@@ -65,7 +126,7 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         controller = manager.resolve_controller(msg, create=msg.is_dm)
         if controller is None:
             return "No session is bound to this chat yet. Send a message or run `/bind canonical` first."
-        arg = text[len(parts[0]):].strip()
+        arg = rest
         if not arg:
             st = controller.state()
             return f"Current model: `{st.get('model') or '(unset)'}` ({st.get('provider')})"
@@ -98,7 +159,7 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         else:
             if len(parts) < 2:
                 return "Usage: `/bind <path|canonical>`"
-            target_chat, target = msg.chat_id, text[len(parts[0]):].strip()
+            target_chat, target = msg.chat_id, rest
         try:
             if target.lower() == "canonical":
                 rec = manager.store.bind_chat(msg.platform, target_chat, "canonical")

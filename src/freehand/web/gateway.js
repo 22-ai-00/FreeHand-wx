@@ -88,6 +88,23 @@
     overview.append(openBtn);
     wrap.append(overview);
 
+    const mem = info.memory || null;
+    if (mem) {
+      const memSec = el("div", "gw-section");
+      memSec.append(
+        el("h3", "", tr("Memory & Epoch", "记忆与纪元")),
+        kvRow(tr("Epoch", "当前纪元"), `${mem.epoch_id || 1} (${mem.rollovers || 0} ${tr("rollovers", "次滚动")})`),
+        kvRow(tr("Episodes", "记忆条数"), String(mem.episodes || 0)),
+        kvRow(
+          tr("Snapshots", "快照提交"),
+          mem.git_initialized
+            ? `${mem.git_commits || 0}${mem.git_head ? ` @ ${mem.git_head}` : ""}`
+            : tr("Not initialized", "未初始化"),
+        ),
+      );
+      wrap.append(memSec);
+    }
+
     const adaptersSec = el("div", "gw-section");
     adaptersSec.append(el("h3", "", tr("Adapters", "通道适配器")));
     const adapters = data.adapters || [];

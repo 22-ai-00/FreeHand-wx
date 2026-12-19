@@ -2006,7 +2006,9 @@ class Interactive:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
         if self.fresh:
-            text = session.context_block(self.cwd, project=self.trusted()) + text
+            from freehand.assistant import lifecycle as assistant_lifecycle
+            extra = assistant_lifecycle.prepare_first_context(self.dir) or None
+            text = session.context_block(self.cwd, project=self.trusted(), extra_blocks=extra) + text
             self.fresh = False
         t0 = time.time()
 
@@ -2059,6 +2061,12 @@ class Interactive:
         elapsed = time.time() - t0
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": round(elapsed, 1)}, cwd=self.cwd, blocking=False)
+        try:
+            from freehand.assistant import home as assistant_home, lifecycle as assistant_lifecycle
+            if assistant_home.is_canonical_session(self.dir):
+                assistant_lifecycle.after_turn(self, status=status, summary=summary)
+        except Exception:  # noqa: BLE001
+            pass
         if status == "context_full":
             self.renderer.close_turn(Text(f"The conversation no longer fits: {summary}. /context opens the transcript so "
                                           "you can cut it down (the model's own edits work the same way), /new starts a "

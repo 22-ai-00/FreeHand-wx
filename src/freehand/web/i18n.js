@@ -12,6 +12,8 @@
     "Adapters": "通道适配器", "Pending Pairing Requests": "待审批配对请求",
     "Paired Owners": "已配对主人", "Group Bindings": "群聊绑定",
     "Approve": "批准", "Open Ray session": "打开主生命流",
+    "Memory & Epoch": "记忆与纪元", "Epoch": "当前纪元", "Episodes": "记忆条数", "Snapshots": "快照提交",
+    "rollovers": "次滚动", "Not initialized": "未初始化",
     "Through your gateway": "通过你的网关", "Authentication": "认证方式",
     "Endpoint key": "接口密钥", "Available models": "可用模型",
     "Collapse queued message": "收起排队消息",
