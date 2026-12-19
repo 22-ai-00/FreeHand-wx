@@ -108,6 +108,9 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
       if (health.busy !== false) {
         return { message: "Finish running tasks and close integrated terminals before installing." };
       }
+      if (health.persistent === true) {
+        return { message: "Stop the persistent gateway daemon (`freehand daemon stop`) before installing." };
+      }
       if (platform === "darwin" && !prepared) {
         await prepareInstall();
         prepared = true;

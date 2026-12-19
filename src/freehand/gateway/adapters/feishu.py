@@ -1,0 +1,467 @@
+"""Feishu / Lark WebSocket long-connection adapter (optional `lark-oapi` dependency).
+
+Zero public IP required. All event parsing helpers are pure Python so they are unit-testable
+without installing `lark-oapi`; the SDK is imported lazily only when starting the adapter.
+"""
+from __future__ import annotations
+
+import io
+import json
+import re
+import threading
+import time
+from typing import Any, Callable
+
+from freehand.gateway.base import ReconnectLoop
+from freehand.gateway.chunking import chunk_markdown
+from freehand.gateway.security import resolve_secret
+from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
+
+MAX_MESSAGE_CHARS = 3800
+_MENTION_RE = re.compile(r"@_user_\d+\s*")
+
+
+def extract_post_content(raw_json: dict[str, Any]) -> tuple[str, list[Attachment]]:
+    """Flatten a Feishu `post` rich-text payload into plain Markdown plus image/file attachments."""
+    body = raw_json
+    for locale in ("zh_cn", "en_us", "ja_jp"):
+        candidate = raw_json.get(locale)
+        if isinstance(candidate, dict):
+            body = candidate
+            break
+    lines: list[str] = []
+    attachments: list[Attachment] = []
+    title = str(body.get("title") or "").strip()
+    if title:
+        lines.append(f"# {title}")
+    content = body.get("content")
+    if not isinstance(content, list):
+        return "\n".join(lines).strip(), attachments
+    for paragraph in content:
+        if not isinstance(paragraph, list):
+            continue
+        parts: list[str] = []
+        for node in paragraph:
+            if not isinstance(node, dict):
+                continue
+            tag = str(node.get("tag") or "")
+            if tag in ("text", "md"):
+                parts.append(str(node.get("text") or ""))
+            elif tag == "a":
+                label = str(node.get("text") or node.get("href") or "")
+                href = str(node.get("href") or "")
+                parts.append(f"[{label}]({href})" if href else label)
+            elif tag == "at":
+                user_name = str(node.get("user_name") or node.get("user_id") or "")
+                if user_name:
+                    parts.append(f"@{user_name}")
+            elif tag == "code_block":
+                lang = str(node.get("language") or "")
+                code = str(node.get("text") or "")
+                parts.append(f"\n```{lang}\n{code}\n```\n")
+            elif tag == "img":
+                image_key = str(node.get("image_key") or "")
+                if image_key:
+                    attachments.append(Attachment(kind="image", name=f"{image_key}.png", mime="image/png",
+                                                  url=image_key))
+            elif tag in ("media", "file"):
+                file_key = str(node.get("file_key") or "")
+                file_name = str(node.get("file_name") or file_key or "attachment")
+                if file_key:
+                    attachments.append(Attachment(kind="file", name=file_name, url=file_key))
+        line = "".join(parts).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines).strip(), attachments
+
+
+def _as_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def parse_feishu_event(
+    event: dict[str, Any],
+    *,
+    max_age_s: float = 300.0,
+    now: float | None = None,
+    require_mention_in_groups: bool = True,
+    bot_open_id: str = "",
+) -> InboundMessage | None:
+    """Normalize a Feishu `im.message.receive_v1` event payload into an InboundMessage, or None to ignore."""
+    if not isinstance(event, dict):
+        return None
+    inner = event.get("event") if isinstance(event.get("event"), dict) else event
+    sender = inner.get("sender") if isinstance(inner.get("sender"), dict) else {}
+    message = inner.get("message") if isinstance(inner.get("message"), dict) else {}
+    if not message:
+        return None
+    # Ignore messages sent by apps/bots to prevent self-reply loops.
+    if str(sender.get("sender_type") or "").lower() == "app":
+        return None
+    sender_ids = sender.get("sender_id") if isinstance(sender.get("sender_id"), dict) else {}
+    sender_id = str(sender_ids.get("open_id") or sender_ids.get("user_id") or sender_ids.get("union_id") or "").strip()
+    chat_id = str(message.get("chat_id") or "").strip()
+    message_id = str(message.get("message_id") or "").strip()
+    if not sender_id or not chat_id:
+        return None
+
+    # Drop stale replayed events emitted during long-connection reconnects.
+    raw_create = message.get("create_time")
+    ts = time.time() if now is None else float(now)
+    if raw_create is not None:
+        try:
+            created_ms = float(raw_create)
+            created_s = created_ms / 1000.0 if created_ms > 1e11 else created_ms
+        except (TypeError, ValueError):
+            created_s = ts
+        if max_age_s > 0 and (ts - created_s) > max_age_s:
+            return None
+    else:
+        created_s = ts
+
+    chat_type = str(message.get("chat_type") or "p2p").lower()
+    is_dm = chat_type == "p2p"
+    mentions = message.get("mentions") if isinstance(message.get("mentions"), list) else []
+    mentioned_bot = False
+    if mentions:
+        if bot_open_id:
+            mentioned_bot = any(
+                isinstance(m, dict) and isinstance(m.get("id"), dict) and m["id"].get("open_id") == bot_open_id
+                for m in mentions
+            )
+        else:
+            mentioned_bot = True
+    if not is_dm and require_mention_in_groups and not mentioned_bot:
+        return None
+
+    msg_type = str(message.get("message_type") or "text").lower()
+    payload = _as_dict(message.get("content"))
+    text = ""
+    attachments: list[Attachment] = []
+    if msg_type == "text":
+        text = str(payload.get("text") or "")
+    elif msg_type == "post":
+        text, attachments = extract_post_content(payload)
+    elif msg_type == "image":
+        key = str(payload.get("image_key") or "")
+        if key:
+            attachments.append(Attachment(kind="image", name=f"{key}.png", mime="image/png", url=key))
+    elif msg_type in ("file", "audio", "media"):
+        key = str(payload.get("file_key") or "")
+        name = str(payload.get("file_name") or key or msg_type)
+        kind = "audio" if msg_type == "audio" else "file"
+        if key:
+            attachments.append(Attachment(kind=kind, name=name, url=key))
+    else:
+        text = f"[{msg_type} message]"
+
+    if not is_dm and mentioned_bot:
+        text = _MENTION_RE.sub("", text).strip()
+    else:
+        text = text.strip()
+    if not text and not attachments:
+        return None
+
+    reply_to = str(message.get("parent_id") or message.get("root_id") or "").strip() or None
+    return InboundMessage(
+        platform="feishu",
+        chat_id=chat_id,
+        sender_id=sender_id,
+        is_dm=is_dm,
+        text=text,
+        attachments=attachments,
+        reply_to=reply_to,
+        message_id=message_id,
+        mentioned_bot=mentioned_bot,
+        timestamp=created_s,
+        raw=inner,
+    )
+
+
+def _emoji_type(emoji: str) -> str:
+    mapping = {
+        "THINKING": "THINKING",
+        "OK": "OK",
+        "DONE": "DONE",
+        "EYES": "OnIt",
+        "ERROR": "CrossMark",
+    }
+    return mapping.get(emoji.upper(), emoji)
+
+
+class FeishuAdapter(PlatformAdapter):
+    """Feishu / Lark WS long-connection adapter using the optional official `lark-oapi` SDK."""
+
+    platform = "feishu"
+    max_message_chars = MAX_MESSAGE_CHARS
+    supports_edit = False
+
+    def __init__(self, config: dict[str, Any] | None = None, *, client: Any = None, lark_module: Any = None) -> None:
+        self.config = dict(config or {})
+        self.app_id = resolve_secret(self.config, "app_id", "app_id_env")
+        self.app_secret = resolve_secret(self.config, "app_secret", "app_secret_env")
+        self.domain = str(self.config.get("domain") or "feishu").lower()
+        self.require_mention_in_groups = self.config.get("require_mention_in_groups", True) is not False
+        self.max_age_s = float(self.config.get("max_age_s", 300.0))
+        self.bot_open_id = str(self.config.get("bot_open_id") or "")
+        self._client = client
+        self._lark = lark_module
+        self._on_message: Callable[[InboundMessage], Any] | None = None
+        self._loop: ReconnectLoop | None = None
+        self._static_state = "stopped"
+        self._static_error: str | None = None
+        self._lock = threading.Lock()
+
+    def _load_lark(self) -> Any:
+        if self._lark is not None:
+            return self._lark
+        import lark_oapi as lark  # type: ignore[import-not-found]
+        return lark
+
+    def _domain_url(self, lark: Any) -> str:
+        if self.domain == "lark":
+            return getattr(lark, "LARK_DOMAIN", "https://open.larksuite.com")
+        return getattr(lark, "FEISHU_DOMAIN", "https://open.feishu.cn")
+
+    def _ensure_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        lark = self._load_lark()
+        self._client = (
+            lark.Client.builder()
+            .app_id(self.app_id)
+            .app_secret(self.app_secret)
+            .domain(self._domain_url(lark))
+            .build()
+        )
+        return self._client
+
+    def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
+        self._on_message = on_message
+        if not self.app_id or not self.app_secret:
+            with self._lock:
+                self._static_state = "error"
+                self._static_error = "Feishu adapter requires app_id and app_secret."
+            return
+        try:
+            self._load_lark()
+        except ImportError:
+            with self._lock:
+                self._static_state = "error"
+                self._static_error = (
+                    "Feishu adapter requires optional package 'lark-oapi' (uv pip install lark-oapi)."
+                )
+            return
+        self._loop = ReconnectLoop(self.platform, self._run_ws)
+        self._loop.start()
+
+    def stop(self) -> None:
+        if self._loop is not None:
+            self._loop.stop()
+        with self._lock:
+            self._static_state = "stopped"
+
+    def status(self) -> dict[str, Any]:
+        if self._loop is not None:
+            return self._loop.status()
+        with self._lock:
+            return {
+                "platform": self.platform,
+                "state": self._static_state,
+                "error": self._static_error,
+                "started_at": None,
+                "last_event_at": None,
+                "reconnects": 0,
+            }
+
+    def _download_resource(self, message_id: str, attachment: Attachment) -> None:
+        if not attachment.url or not message_id or self._client is None:
+            return
+        try:
+            lark = self._load_lark()
+            rtype = "image" if attachment.kind == "image" else "file"
+            req = (
+                lark.api.im.v1.GetMessageResourceRequest.builder()
+                .message_id(message_id)
+                .file_key(attachment.url)
+                .type(rtype)
+                .build()
+            )
+            resp = self._client.im.v1.message_resource.get(req)
+            if resp.success() and resp.file is not None:
+                data = resp.file.read()
+                if isinstance(data, bytes):
+                    attachment.data = data
+                    attachment.size = len(data)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _handle_raw_event(self, raw_data: Any) -> None:
+        if self._on_message is None:
+            return
+        try:
+            lark = self._load_lark()
+            if isinstance(raw_data, dict):
+                payload = raw_data
+            else:
+                payload = json.loads(lark.JSON.marshal(raw_data))
+        except Exception:  # noqa: BLE001
+            return
+        msg = parse_feishu_event(
+            payload,
+            max_age_s=self.max_age_s,
+            require_mention_in_groups=self.require_mention_in_groups,
+            bot_open_id=self.bot_open_id,
+        )
+        if msg is None:
+            return
+        for att in msg.attachments:
+            if att.data is None and att.url:
+                self._download_resource(msg.message_id, att)
+        if self._loop is not None:
+            self._loop.mark_event()
+        self._on_message(msg)
+
+    def _run_ws(self, stop_event: threading.Event, set_state: Callable[[str], None]) -> None:
+        lark = self._load_lark()
+        self._ensure_client()
+        handler = (
+            lark.EventDispatcherHandler.builder("", "")
+            .register_p2_im_message_receive_v1(self._handle_raw_event)
+            .build()
+        )
+        ws_client = lark.ws.Client(
+            self.app_id,
+            self.app_secret,
+            event_handler=handler,
+            domain=self._domain_url(lark),
+            auto_reconnect=True,
+        )
+        set_state("connected")
+        ws_client.start()
+
+    def _upload_image(self, lark: Any, client: Any, data: bytes) -> str | None:
+        req = (
+            lark.api.im.v1.CreateImageRequest.builder()
+            .request_body(
+                lark.api.im.v1.CreateImageRequestBody.builder()
+                .image_type("message")
+                .image(io.BytesIO(data))
+                .build()
+            )
+            .build()
+        )
+        resp = client.im.v1.image.create(req)
+        if resp.success() and resp.data is not None:
+            return str(resp.data.image_key)
+        return None
+
+    def _upload_file(self, lark: Any, client: Any, name: str, data: bytes) -> str | None:
+        req = (
+            lark.api.im.v1.CreateFileRequest.builder()
+            .request_body(
+                lark.api.im.v1.CreateFileRequestBody.builder()
+                .file_type("stream")
+                .file_name(name)
+                .file(io.BytesIO(data))
+                .build()
+            )
+            .build()
+        )
+        resp = client.im.v1.file.create(req)
+        if resp.success() and resp.data is not None:
+            return str(resp.data.file_key)
+        return None
+
+    def _deliver_raw(self, chat_id: str, msg_type: str, content: dict[str, Any], reply_to: str | None) -> str | None:
+        lark = self._load_lark()
+        client = self._ensure_client()
+        encoded = json.dumps(content, ensure_ascii=False)
+        if reply_to:
+            req = (
+                lark.api.im.v1.ReplyMessageRequest.builder()
+                .message_id(reply_to)
+                .request_body(
+                    lark.api.im.v1.ReplyMessageRequestBody.builder()
+                    .msg_type(msg_type)
+                    .content(encoded)
+                    .build()
+                )
+                .build()
+            )
+            resp = client.im.v1.message.reply(req)
+        else:
+            req = (
+                lark.api.im.v1.CreateMessageRequest.builder()
+                .receive_id_type("chat_id")
+                .request_body(
+                    lark.api.im.v1.CreateMessageRequestBody.builder()
+                    .receive_id(chat_id)
+                    .msg_type(msg_type)
+                    .content(encoded)
+                    .build()
+                )
+                .build()
+            )
+            resp = client.im.v1.message.create(req)
+        if resp.success() and getattr(resp, "data", None) is not None:
+            return str(getattr(resp.data, "message_id", "") or "") or None
+        return None
+
+    def send(self, message: OutboundMessage) -> str | None:
+        lark = self._load_lark()
+        client = self._ensure_client()
+        last_id: str | None = None
+        if message.text:
+            for idx, chunk in enumerate(chunk_markdown(message.text, self.max_message_chars)):
+                mid = self._deliver_raw(
+                    message.chat_id,
+                    "text",
+                    {"text": chunk},
+                    message.reply_to if idx == 0 else None,
+                )
+                if mid:
+                    last_id = mid
+        for att in message.attachments:
+            if not att.data:
+                continue
+            if att.kind == "image":
+                key = self._upload_image(lark, client, att.data)
+                if key:
+                    last_id = self._deliver_raw(message.chat_id, "image", {"image_key": key}, None) or last_id
+            else:
+                key = self._upload_file(lark, client, att.name, att.data)
+                if key:
+                    last_id = self._deliver_raw(message.chat_id, "file", {"file_key": key}, None) or last_id
+        return last_id
+
+    def react(self, chat_id: str, message_id: str, emoji: str) -> bool:
+        if not message_id:
+            return False
+        try:
+            lark = self._load_lark()
+            client = self._ensure_client()
+            req = (
+                lark.api.im.v1.CreateMessageReactionRequest.builder()
+                .message_id(message_id)
+                .request_body(
+                    lark.api.im.v1.CreateMessageReactionRequestBody.builder()
+                    .reaction_type(
+                        lark.api.im.v1.Emoji.builder().emoji_type(_emoji_type(emoji)).build()
+                    )
+                    .build()
+                )
+                .build()
+            )
+            resp = client.im.v1.message_reaction.create(req)
+            return bool(resp.success())
+        except Exception:  # noqa: BLE001
+            return False

@@ -126,7 +126,10 @@ function keepServer(bin) {
         const reply = await fetch(`${url.origin}/api/ping`,
           { headers: { Authorization: `Bearer ${url.searchParams.get("token")}` }, signal: AbortSignal.timeout(5000) });
         misses = reply.ok ? 0 : misses + 1;
-        if (reply.ok && serviceStale) replace = (await reply.json()).busy === false;
+        if (reply.ok && serviceStale) {
+          const info = await reply.json();
+          replace = info.busy === false && info.persistent !== true;
+        }
       } catch {
         misses += 1;
       }

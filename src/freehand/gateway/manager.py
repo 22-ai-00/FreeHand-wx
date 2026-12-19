@@ -1,0 +1,462 @@
+"""GatewayManager: Hub-and-spoke router linking platform adapters to FreeHand Controllers."""
+from __future__ import annotations
+
+import os
+import queue
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from freehand import session
+from freehand.assistant import home as assistant_home
+from freehand.control import IMAGES_MAX, ControlError, Controller
+from freehand.gateway import commands
+from freehand.gateway.adapters.feishu import FeishuAdapter
+from freehand.gateway.adapters.local import LocalAdapter
+from freehand.gateway.adapters.telegram import TelegramAdapter
+from freehand.gateway.chunking import chunk_markdown
+from freehand.gateway.dedup import DedupCache
+from freehand.gateway.security import ChannelStore, resolve_secret
+from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
+
+_IMAGE_REF_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+PROGRESS_INTERVAL_S = 3.0
+
+
+def _sanitize_filename(name: str) -> str:
+    base = Path(name or "attachment").name
+    cleaned = _SAFE_NAME_RE.sub("_", base).strip("._")
+    return cleaned[:100] or "attachment"
+
+
+class _DeliveryStream:
+    """Consumes one Controller's event stream on a background thread without blocking emit()."""
+
+    def __init__(
+        self,
+        manager: GatewayManager,
+        key: tuple[str, str, str],
+        controller: Controller,
+        adapter: PlatformAdapter,
+        chat_id: str,
+        reply_to: str | None,
+        progress_interval_s: float = PROGRESS_INTERVAL_S,
+    ) -> None:
+        self.manager = manager
+        self.key = key
+        self.controller = controller
+        self.adapter = adapter
+        self.chat_id = chat_id
+        self.reply_to = reply_to
+        self.progress_interval_s = progress_interval_s
+        self.inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self.thread: threading.Thread | None = None
+        self._closed = False
+
+    def start(self) -> None:
+        with self.controller.lock:
+            self.controller.listeners.append(self.inbox.put)
+        self.thread = threading.Thread(
+            target=self._run,
+            name=f"freehand-gw-deliver-{self.adapter.platform}",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def stop(self) -> None:
+        self._closed = True
+        with self.controller.lock:
+            if self.inbox.put in self.controller.listeners:
+                self.controller.listeners.remove(self.inbox.put)
+        self.inbox.put(None)
+
+    def _safe_send(self, msg: OutboundMessage) -> str | None:
+        try:
+            return self.adapter.send(msg)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _extract_images(self, text: str) -> list[Attachment]:
+        found: list[Attachment] = []
+        seen: set[str] = set()
+        for match in _IMAGE_REF_RE.finditer(text or ""):
+            raw_path = match.group(2).strip()
+            if raw_path.startswith(("http://", "https://", "data:")) or raw_path in seen:
+                continue
+            seen.add(raw_path)
+            try:
+                data, mime = self.controller.image_file(raw_path)
+                found.append(
+                    Attachment(kind="image", name=Path(raw_path).name or "image.png", mime=mime, data=data,
+                               size=len(data))
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if len(found) >= 4:
+                break
+        return found
+
+    def _run(self) -> None:
+        step_text = ""
+        last_text = ""
+        progress_id: str | None = None
+        last_progress_at = 0.0
+        reacted_thinking = False
+        try:
+            while not self._closed:
+                try:
+                    ev = self.inbox.get(timeout=1.0)
+                except queue.Empty:
+                    if not self.controller.busy and self.inbox.empty():
+                        break
+                    continue
+                if ev is None:
+                    break
+                kind = ev.get("type")
+                if kind == "model_call":
+                    if step_text.strip():
+                        last_text = step_text
+                    step_text = ""
+                    if not reacted_thinking and self.reply_to:
+                        reacted_thinking = True
+                        try:
+                            self.adapter.react(self.chat_id, self.reply_to, "THINKING")
+                        except Exception:  # noqa: BLE001
+                            pass
+                elif kind == "text":
+                    step_text += str(ev.get("delta") or "")
+                elif kind in ("tool_start", "tool_end"):
+                    now = time.monotonic()
+                    if now - last_progress_at >= self.progress_interval_s:
+                        last_progress_at = now
+                        name = str(ev.get("name") or "tool")
+                        label = "Running" if kind == "tool_start" else "Finished"
+                        progress_text = f"{label} `{name}`…"
+                        if kind == "tool_start" and isinstance(ev.get("args"), dict):
+                            desc = str(ev["args"].get("description") or ev["args"].get("command") or "").strip()
+                            if desc:
+                                progress_text = f"{label} `{name}`: {desc.splitlines()[0][:100]}"
+                        if self.adapter.supports_edit and progress_id:
+                            try:
+                                if not self.adapter.edit(self.chat_id, progress_id, progress_text):
+                                    progress_id = self._safe_send(
+                                        OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
+                                    )
+                            except Exception:  # noqa: BLE001
+                                pass
+                        else:
+                            progress_id = self._safe_send(
+                                OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
+                            )
+                elif kind == "turn_end":
+                    final = step_text.strip() or last_text.strip()
+                    status = str(ev.get("status") or "")
+                    summary = str(ev.get("summary") or "").strip()
+                    if status == "interrupted":
+                        body = (final + "\n\n[Stopped]").strip() if final else "[Stopped]"
+                    elif status == "error":
+                        body = f"Error: {summary}" if summary else (final or "Turn failed.")
+                    else:
+                        body = final or summary or "(done)"
+                    attachments = self._extract_images(body)
+                    self._safe_send(
+                        OutboundMessage(
+                            chat_id=self.chat_id,
+                            text=body,
+                            attachments=attachments,
+                            reply_to=self.reply_to,
+                        )
+                    )
+                    if self.reply_to and status in ("replied", "done"):
+                        try:
+                            self.adapter.react(self.chat_id, self.reply_to, "OK")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if isinstance(self.adapter, LocalAdapter):
+                        self.adapter.notify_done(self.chat_id)
+                    step_text = ""
+                    last_text = ""
+                    progress_id = None
+                    last_progress_at = 0.0
+                    reacted_thinking = False
+                elif kind == "idle":
+                    break
+        finally:
+            with self.controller.lock:
+                if self.inbox.put in self.controller.listeners:
+                    self.controller.listeners.remove(self.inbox.put)
+            self.manager._drop_delivery(self.key, self)
+            if isinstance(self.adapter, LocalAdapter):
+                self.adapter.notify_done(self.chat_id)
+
+
+class GatewayManager:
+    """Connects configured PlatformAdapters to the Hub's live Controllers with hardcoded owner gating."""
+
+    def __init__(
+        self,
+        hub: Any,
+        *,
+        store: ChannelStore | None = None,
+        dedup: DedupCache | None = None,
+        adapters: dict[str, PlatformAdapter] | None = None,
+        progress_interval_s: float = PROGRESS_INTERVAL_S,
+    ) -> None:
+        self.hub = hub
+        self.store = store or ChannelStore()
+        self.dedup = dedup or DedupCache()
+        self.progress_interval_s = progress_interval_s
+        self.adapters: dict[str, PlatformAdapter] = dict(adapters) if adapters is not None else {}
+        self._explicit_adapters = adapters is not None
+        self._lock = threading.RLock()
+        self._deliveries: dict[tuple[str, str, str], _DeliveryStream] = {}
+        self.started = False
+
+    def _build_default_adapters(self) -> dict[str, PlatformAdapter]:
+        built: dict[str, PlatformAdapter] = {}
+        local_cfg = self.store.adapter_config("local")
+        if local_cfg.get("enabled", True) is not False:
+            built["local"] = LocalAdapter()
+
+        feishu_cfg = self.store.adapter_config("feishu")
+        if not feishu_cfg and os.environ.get("FEISHU_APP_ID") and os.environ.get("FEISHU_APP_SECRET"):
+            feishu_cfg = {
+                "enabled": True,
+                "app_id_env": "FEISHU_APP_ID",
+                "app_secret_env": "FEISHU_APP_SECRET",
+                "domain": os.environ.get("FEISHU_DOMAIN") or "feishu",
+            }
+        if feishu_cfg.get("enabled") is True or (
+            feishu_cfg.get("enabled") is not False
+            and resolve_secret(feishu_cfg, "app_id", "app_id_env")
+            and resolve_secret(feishu_cfg, "app_secret", "app_secret_env")
+        ):
+            built["feishu"] = FeishuAdapter(feishu_cfg)
+
+        tg_cfg = self.store.adapter_config("telegram")
+        if not tg_cfg and os.environ.get("TELEGRAM_BOT_TOKEN"):
+            tg_cfg = {"enabled": True, "bot_token_env": "TELEGRAM_BOT_TOKEN"}
+        if tg_cfg.get("enabled") is True or (
+            tg_cfg.get("enabled") is not False and resolve_secret(tg_cfg, "bot_token", "bot_token_env")
+        ):
+            built["telegram"] = TelegramAdapter(tg_cfg)
+        return built
+
+    def start(self) -> None:
+        with self._lock:
+            if self.started:
+                return
+            if not self._explicit_adapters and not self.adapters:
+                self.adapters = self._build_default_adapters()
+            self.started = True
+            items = list(self.adapters.values())
+        for adapter in items:
+            try:
+                adapter.start(self.handle_inbound)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def stop(self) -> None:
+        with self._lock:
+            self.started = False
+            adapters = list(self.adapters.values())
+            deliveries = list(self._deliveries.values())
+            self._deliveries.clear()
+        for stream in deliveries:
+            stream.stop()
+        for adapter in adapters:
+            try:
+                adapter.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _drop_delivery(self, key: tuple[str, str, str], stream: _DeliveryStream) -> None:
+        with self._lock:
+            if self._deliveries.get(key) is stream:
+                self._deliveries.pop(key, None)
+
+    def _send_reply(self, adapter: PlatformAdapter | None, msg: InboundMessage, text: str) -> None:
+        if adapter is None or not text:
+            return
+        for idx, chunk in enumerate(chunk_markdown(text, adapter.max_message_chars)):
+            try:
+                adapter.send(
+                    OutboundMessage(
+                        chat_id=msg.chat_id,
+                        text=chunk,
+                        reply_to=msg.message_id if idx == 0 and msg.message_id else None,
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def peek_controller(self, msg: InboundMessage) -> Controller | None:
+        if msg.is_dm:
+            sid = assistant_home.get_canonical_session_id()
+            return self.hub.controllers.get(sid) if sid else None
+        binding = self.store.get_binding(msg.platform, msg.chat_id)
+        if not binding:
+            return None
+        if binding.get("mode") == "canonical":
+            sid = assistant_home.get_canonical_session_id()
+            return self.hub.controllers.get(sid) if sid else None
+        sid = binding.get("session_id")
+        if isinstance(sid, str) and sid in self.hub.controllers:
+            return self.hub.controllers[sid]
+        return None
+
+    def create_bound_session(self, folder: Path) -> Controller:
+        """Create a project-bound session for a chat binding, respecting trust without prompting."""
+        d = session.create(folder, interactive=True, project=True, web=True)
+        return self.hub.controller(d.name)
+
+    def resolve_controller(self, msg: InboundMessage, *, create: bool = True) -> Controller | None:
+        if msg.is_dm:
+            if not create:
+                sid = assistant_home.get_canonical_session_id()
+                return self.hub.controller(sid) if sid else None
+            return self.hub.ensure_assistant_session()
+        binding = self.store.get_binding(msg.platform, msg.chat_id)
+        if binding is None:
+            return None
+        if binding.get("mode") == "canonical":
+            if not create:
+                sid = assistant_home.get_canonical_session_id()
+                return self.hub.controller(sid) if sid else None
+            return self.hub.ensure_assistant_session()
+        sid = binding.get("session_id")
+        if isinstance(sid, str) and (session.sessions_dir() / sid / "session.json").is_file():
+            return self.hub.controller(sid)
+        if not create:
+            return None
+        folder = Path(str(binding["path"]))
+        controller = self.create_bound_session(folder)
+        self.store.update_binding_session(msg.platform, msg.chat_id, controller.dir.name)
+        return controller
+
+    def _prepare_attachments(self, attachments: list[Attachment]) -> tuple[list[tuple[str, bytes]], list[str]]:
+        images: list[tuple[str, bytes]] = []
+        notes: list[str] = []
+        for att in attachments:
+            if not att.data:
+                if att.path:
+                    notes.append(f"[Attached file: {att.path}]")
+                continue
+            is_image = att.kind == "image" or att.mime.lower().startswith("image/")
+            if is_image and len(images) < IMAGES_MAX:
+                images.append((_sanitize_filename(att.name), att.data))
+                continue
+            target_dir = assistant_home.attachments_dir()
+            filename = f"{int(time.time())}-{uuid.uuid4().hex[:6]}-{_sanitize_filename(att.name)}"
+            target = target_dir / filename
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(att.data)
+            notes.append(f"[Attached file saved to: {target}]")
+        return images, notes
+
+    def handle_inbound(self, msg: InboundMessage) -> dict[str, Any]:
+        adapter = self.adapters.get(msg.platform)
+        if msg.message_id and self.dedup.seen(f"{msg.platform}:{msg.message_id}"):
+            return {"status": "duplicate", "async": False}
+
+        decision = self.store.authorize(msg)
+        if not decision.allowed:
+            if decision.reply_text:
+                self._send_reply(adapter, msg, decision.reply_text)
+            return {
+                "status": "denied",
+                "reason": decision.reason,
+                "pairing_code": decision.challenge_code,
+                "async": False,
+            }
+
+        cmd_reply = commands.handle_command(self, msg)
+        if cmd_reply is not None:
+            self._send_reply(adapter, msg, cmd_reply)
+            return {"status": "command", "reply": cmd_reply, "async": False}
+
+        try:
+            controller = self.resolve_controller(msg, create=True)
+        except ControlError as exc:
+            self._send_reply(adapter, msg, f"Could not open session: {exc}")
+            return {"status": "error", "error": str(exc), "async": False}
+        except Exception as exc:  # noqa: BLE001
+            self._send_reply(adapter, msg, f"Could not open session: {exc}")
+            return {"status": "error", "error": str(exc), "async": False}
+
+        if controller is None:
+            hint = "This group chat is not bound yet. Bind it with `/bind canonical` or `/bind <path>`."
+            self._send_reply(adapter, msg, hint)
+            return {"status": "unbound", "async": False}
+
+        images, file_notes = self._prepare_attachments(msg.attachments)
+        text = msg.text.strip()
+        if file_notes:
+            text = (text + "\n\n" if text else "") + "\n".join(file_notes)
+        if not text and not images:
+            return {"status": "empty", "async": False}
+
+        created_stream: _DeliveryStream | None = None
+        if adapter is not None:
+            key = (controller.dir.name, msg.platform, msg.chat_id)
+            with self._lock:
+                stream = self._deliveries.get(key)
+                if stream is None:
+                    stream = _DeliveryStream(
+                        self,
+                        key,
+                        controller,
+                        adapter,
+                        msg.chat_id,
+                        msg.message_id or None,
+                        progress_interval_s=self.progress_interval_s,
+                    )
+                    self._deliveries[key] = stream
+                    created_stream = stream
+            if created_stream is not None:
+                created_stream.start()
+
+        try:
+            outcome = controller.send(self.hub.expand(controller, text), images=images, mode="steer")
+        except ControlError as exc:
+            if created_stream is not None:
+                created_stream.stop()
+                self._drop_delivery((controller.dir.name, msg.platform, msg.chat_id), created_stream)
+            self._send_reply(adapter, msg, f"Refused: {exc}")
+            return {"status": "error", "error": str(exc), "async": False}
+
+        return {
+            "status": outcome,
+            "session_id": controller.dir.name,
+            "async": True,
+        }
+
+    def local_adapter(self) -> LocalAdapter | None:
+        adapter = self.adapters.get("local")
+        return adapter if isinstance(adapter, LocalAdapter) else None
+
+    def summary(self) -> dict[str, Any]:
+        statuses = [adapter.status() for adapter in self.adapters.values()]
+        connected = sum(1 for st in statuses if st.get("state") == "connected")
+        return {
+            "started": self.started,
+            "connected": connected,
+            "total": len(statuses),
+            "adapters": statuses,
+        }
+
+    def status(self) -> dict[str, Any]:
+        store_info = self.store.redacted_status()
+        summary = self.summary()
+        return {
+            "enabled": self.started,
+            "assistant": assistant_home.assistant_info(self.hub),
+            "summary": summary,
+            "adapters": summary["adapters"],
+            **store_info,
+        }

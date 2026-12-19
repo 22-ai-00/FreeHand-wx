@@ -534,18 +534,39 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
+def env_overrides() -> dict[str, Any]:
+    """Ephemeral provider overrides from environment variables so custom endpoints work without writing secrets."""
+    out: dict[str, Any] = {}
+    for env_name, key in (
+        ("FREEHAND_PROVIDER", "provider"),
+        ("FREEHAND_API_BASE", "api_base"),
+        ("FREEHAND_MODEL", "model"),
+        ("FREEHAND_API_KEY_ENV", "api_key_env"),
+    ):
+        value = os.environ.get(env_name)
+        if value:
+            out[key] = value
+    if out.get("api_base"):
+        if "api_key_env" not in out and os.environ.get("FREEHAND_API_KEY"):
+            out["api_key_env"] = "FREEHAND_API_KEY"
+        if "provider" not in out and not load_settings().get("provider"):
+            out["provider"] = providers.CHAT
+    return out
+
+
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
     settings = load_settings()
+    merged_overrides = {**env_overrides(), **(overrides or {})}
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
-    if (overrides or {}).get("provider"):
+    if merged_overrides.get("provider"):
         gw = None
     route = None
     if gw:
-        model = str((overrides or {}).get("model") or settings.get("model") or DEFAULT_MODEL)
+        model = str(merged_overrides.get("model") or settings.get("model") or DEFAULT_MODEL)
         route = {"model": model, **gateway_route(model, gw)}
-    name = ((route or {}).get("provider") or (overrides or {}).get("provider")
+    name = ((route or {}).get("provider") or merged_overrides.get("provider")
             or settings.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
     config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
@@ -563,12 +584,12 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         config.setdefault("progress_updates", True)
     config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
-    config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
+    config["model_defaults"] = {k: merged_overrides.get(k, config.get(k)) for k in
                                 ("reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
                                  "request_extra", "service_tier")}
-    model = str((overrides or {}).get("model") or config.get("model") or "")
+    model = str(merged_overrides.get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
-    config.update(overrides or {})
+    config.update(merged_overrides)
     config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.

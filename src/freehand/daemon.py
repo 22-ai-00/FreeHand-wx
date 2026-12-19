@@ -73,18 +73,25 @@ def ping(state: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
 
-def ensure(cwd: Path) -> dict[str, Any]:
+def ensure(
+    cwd: Path,
+    *,
+    persistent: bool = False,
+    port: int | None = None,
+    start_gateway: bool = False,
+) -> dict[str, Any]:
     """The address of a background server of this build, started when there is none. {"url", "version", "reused",
-    "stale"}: stale when an older build is kept because something is running in it."""
+    "stale"}: stale when an older build is kept because something is running in it (or it is persistent)."""
     from freehand import __version__
     build = build_id()
     state = read_state()
     answer = ping(state) if state else None
     if answer is not None:
+        extra = {"persistent": True} if answer.get("persistent") else {}
         if answer.get("build") == build:
-            return {"url": state["url"], "version": __version__, "reused": True, "stale": False}
-        if answer.get("busy"):
-            return {"url": state["url"], "version": answer.get("version"), "reused": True, "stale": True}
+            return {"url": state["url"], "version": __version__, "reused": True, "stale": False, **extra}
+        if answer.get("busy") or answer.get("persistent"):
+            return {"url": state["url"], "version": answer.get("version"), "reused": True, "stale": True, **extra}
         # Older servers can exit before the shutdown response finishes arriving.
         try:                                              # idle and out of date: replaced
             _call(state, "/api/shutdown", {})
@@ -106,16 +113,24 @@ def ensure(cwd: Path) -> dict[str, Any]:
     except OSError:
         pass
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    extra_args: list[str] = []
+    if persistent:
+        extra_args.append("--persistent")
+    if start_gateway:
+        extra_args.append("--gateway")
+    if port is not None:
+        extra_args += ["--port", str(int(port))]
     with os.fdopen(log_fd, "ab") as log:
-        command = ([sys.executable, "web", "--daemon"] if getattr(sys, "frozen", False)
-                   else pylaunch.module_command("freehand", "web", "--daemon"))
+        command = ([sys.executable, "web", "--daemon", *extra_args] if getattr(sys, "frozen", False)
+                   else pylaunch.module_command("freehand", "web", "--daemon", *extra_args))
         subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, env=pylaunch.child_env(),
                          stdout=log, stderr=log, start_new_session=True)   # its own session: it outlives the app
     end = time.time() + START_TIMEOUT_S
     while time.time() < end:
         state = read_state()
         if state and state.get("build") == build and ping(state) is not None:
-            return {"url": state["url"], "version": __version__, "reused": False, "stale": False}
+            extra = {"persistent": True} if state.get("persistent") else {}
+            return {"url": state["url"], "version": __version__, "reused": False, "stale": False, **extra}
         time.sleep(0.1)
     detail = ""
     try:
@@ -127,14 +142,96 @@ def ensure(cwd: Path) -> dict[str, Any]:
     raise RuntimeError(f"the background server did not start; see {log_path}{detail}")
 
 
-def serve(cwd: Path) -> int:
-    """Run as the background server: say where in web.json (readable by this account only), end when idle."""
+def stop(*, force: bool = False, timeout: float = 10.0) -> dict[str, Any]:
+    """Ask the running background/persistent daemon to shut down and wait until it stops answering."""
+    state = read_state()
+    if state is None or ping(state) is None:
+        return {"stopped": False, "reason": "not running"}
+    try:
+        _call(state, "/api/shutdown", {"force": bool(force)})
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(body).get("error") or body
+        except ValueError:
+            detail = body
+        raise RuntimeError(f"Could not stop daemon (HTTP {exc.code}): {detail}") from None
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
+        pass
+    end = time.time() + max(1.0, float(timeout))
+    while time.time() < end and ping(state) is not None:
+        time.sleep(0.1)
+    return {"stopped": ping(state) is None, "pid": state.get("pid")}
+
+
+def status() -> dict[str, Any]:
+    """Return status of the running background/persistent daemon and its gateway (if active)."""
+    state = read_state()
+    if state is None:
+        return {"running": False, "persistent": False}
+    answer = ping(state)
+    if answer is None:
+        return {"running": False, "stale_state": True, "pid": state.get("pid"), "url": state.get("url")}
+    gw_status = None
+    try:
+        gw_status = _call(state, "/api/gateway/status")
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
+        gw_status = None
+    return {
+        "running": True,
+        "url": state.get("url"),
+        "pid": answer.get("pid") or state.get("pid"),
+        "version": answer.get("version"),
+        "build": answer.get("build"),
+        "busy": bool(answer.get("busy")),
+        "persistent": bool(answer.get("persistent")),
+        "assistant_home": state.get("assistant_home"),
+        "gateway": gw_status,
+    }
+
+
+def serve(
+    cwd: Path,
+    *,
+    persistent: bool = False,
+    port: int | None = None,
+    start_gateway: bool = False,
+) -> int:
+    """Run as the background server: say where in web.json (readable by this account only).
+
+    In persistent mode idle auto-shutdown is disabled and host/port/token persist in daemon.json.
+    """
     from freehand import __version__, server
-    httpd, hub = server.make_server(cwd, 0)
+    from freehand.assistant import home as assistant_home
+    token: str | None = None
+    bind_port = 0 if port is None else int(port)
+    if persistent:
+        cfg = assistant_home.ensure_daemon_config(port=port)
+        token = cfg["token"]
+        bind_port = 0 if port == 0 else int(cfg["port"])
+    httpd, hub = server.make_server(
+        cwd,
+        bind_port,
+        token=token,
+        persistent=persistent,
+        start_gateway=start_gateway,
+    )
+    if persistent:
+        hub.ensure_assistant_session()
     build = build_id()
     hub.build = build
-    state = {"url": server.address(httpd, hub), "token": hub.token, "pid": os.getpid(), "build": build,
-             "version": __version__, "started": time.time()}
+    state: dict[str, Any] = {
+        "url": server.address(httpd, hub),
+        "token": hub.token,
+        "pid": os.getpid(),
+        "build": build,
+        "version": __version__,
+        "started": time.time(),
+    }
+    if persistent:
+        state["persistent"] = True
+        state["gateway"] = bool(start_gateway)
+        state["assistant_home"] = str(assistant_home.assistant_home())
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -146,19 +243,24 @@ def serve(cwd: Path) -> int:
     os.replace(tmp, path)
     os.chmod(path, 0o600)
 
-    def watch() -> None:
-        while True:
-            time.sleep(min(30.0, IDLE_S / 4))
-            if hub.idle_for() >= IDLE_S:
-                httpd.shutdown()
-                return
-    threading.Thread(target=watch, name="freehand-idle", daemon=True).start()
+    if not persistent:
+        def watch() -> None:
+            while True:
+                time.sleep(min(30.0, IDLE_S / 4))
+                if hub.idle_for() >= IDLE_S:
+                    httpd.shutdown()
+                    return
+        threading.Thread(target=watch, name="freehand-idle", daemon=True).start()
     hub.on_shutdown = lambda: threading.Thread(target=httpd.shutdown, daemon=True).start()
     import signal
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
+    if persistent:
+        signal.signal(signal.SIGINT, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
     try:
         httpd.serve_forever()
     finally:
+        if hub.gateway is not None:
+            hub.gateway.stop()
         for c in list(hub.controllers.values()):         # stop what is running so every transcript is left closed
             c.interrupt()
         for c in list(hub.controllers.values()):

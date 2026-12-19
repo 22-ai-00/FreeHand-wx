@@ -35,6 +35,16 @@
       <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations"
               aria-label="Activity"><span>Activity</span></button>
     </nav>
+    <div id="assistant-bar" class="assistant-bar">
+      <button id="ray-session" class="nav-action ray-entry" type="button" title="Canonical assistant session">
+        <span class="ray-dot" aria-hidden="true"></span>
+        <span class="ray-label">主生命流 · Ray</span>
+      </button>
+      <button id="gateway-badge" class="ray-gw-btn" type="button" title="Gateway status" aria-label="Gateway status">
+        <span class="ray-gw-dot" aria-hidden="true"></span>
+        <span class="ray-gw-text">GW</span>
+      </button>
+    </div>
     <label class="find" hidden><span class="sr">Search sessions</span>
       <input id="find" type="search" placeholder="Search sessions" autocomplete="off" spellcheck="false">
     </label>
@@ -144,5 +154,6 @@
 <script src="/workbench.js"></script>
 <script src="/terminal.js"></script>
 <script src="/panels.js"></script>
+<script src="/gateway.js"></script>
 </body>
 </html>

@@ -1,0 +1,178 @@
+// Lightweight canonical assistant entry and Gateway status drawer.
+// Displays live Hub/adapter state and pairing approvals without altering Freehand's core panels.
+(() => {
+  const zh = () => document.documentElement.lang === "zh-CN";
+  const tr = (en, cn) => (zh() && cn ? cn : en);
+
+  function draw() {
+    const rayBtn = $("ray-session");
+    const gwBtn = $("gateway-badge");
+    if (!rayBtn && !gwBtn) return;
+    const info = view.overview?.assistant || null;
+    if (rayBtn) {
+      const label = rayBtn.querySelector(".ray-label");
+      if (label) label.textContent = info?.label || "主生命流 · Ray";
+      const isCurrent = Boolean(info?.session_id && view.session === info.session_id);
+      const isBusy = Boolean(info?.busy || (isCurrent && atWork(view.state)));
+      rayBtn.classList.toggle("current", isCurrent);
+      rayBtn.classList.toggle("busy", isBusy);
+      rayBtn.title = isBusy
+        ? tr("Canonical assistant session (working)", "主生命流 · Ray（运行中）")
+        : tr("Canonical assistant session", "主生命流 · Ray");
+    }
+    if (gwBtn) {
+      const gw = info?.gateway || null;
+      const connected = gw ? Number(gw.connected || 0) : 0;
+      const total = gw ? Number(gw.total || 0) : 0;
+      const active = Boolean(gw && gw.started);
+      const persistent = Boolean(info?.persistent);
+      gwBtn.classList.toggle("active", active);
+      gwBtn.classList.toggle("persistent", persistent);
+      const text = gwBtn.querySelector(".ray-gw-text");
+      if (text) {
+        if (active) text.textContent = total ? `${connected}/${total}` : tr("On", "在线");
+        else if (persistent) text.textContent = tr("Daemon", "常驻");
+        else text.textContent = tr("GW", "网关");
+      }
+      gwBtn.title = active
+        ? tr(`Gateway active (${connected}/${total} adapters)`, `网关已启用（${connected}/${total} 通道在线）`)
+        : persistent
+          ? tr("Persistent daemon running (gateway inactive)", "常驻守护运行中（网关未启用）")
+          : tr("Gateway status", "网关状态");
+    }
+  }
+
+  async function openCanonical() {
+    const existing = view.overview?.assistant?.session_id;
+    let sid = existing;
+    if (!sid) {
+      const res = await api("/api/assistant/session", {});
+      sid = res.id;
+    }
+    $("app").classList.remove("nav");
+    drawSideButtons();
+    await openSession(sid);
+    await loadOverview().catch(() => {});
+  }
+
+  function kvRow(label, value) {
+    const row = el("div", "gw-kv");
+    row.append(el("span", "gw-k", label), el("span", "gw-v", value));
+    return row;
+  }
+
+  async function renderDrawer(body) {
+    body.replaceChildren(el("p", "empty", tr("Loading…", "加载中…")));
+    let data;
+    try {
+      data = await api("/api/gateway/status");
+    } catch (err) {
+      body.replaceChildren(el("p", "empty", err.message || String(err)));
+      return;
+    }
+    body.replaceChildren();
+    const wrap = el("div", "gw-panel");
+    const info = data.assistant || {};
+
+    const overview = el("div", "gw-section");
+    overview.append(
+      el("h3", "", tr("Daemon & Assistant", "守护进程与主生命流")),
+      kvRow(tr("Mode", "模式"), info.persistent ? tr("Persistent", "常驻守护") : tr("Ephemeral", "普通模式")),
+      kvRow(tr("Gateway", "网关"), data.enabled ? tr("Active", "运行中") : tr("Inactive", "未启用")),
+      kvRow(tr("Assistant home", "助手目录"), info.home || "—"),
+      kvRow(tr("Canonical session", "主会话"), info.session_id || tr("Not created yet", "尚未创建")),
+    );
+    const openBtn = el("button", "btn", tr("Open Ray session", "打开主生命流"));
+    openBtn.type = "button";
+    openBtn.addEventListener("click", guard(openCanonical));
+    overview.append(openBtn);
+    wrap.append(overview);
+
+    const adaptersSec = el("div", "gw-section");
+    adaptersSec.append(el("h3", "", tr("Adapters", "通道适配器")));
+    const adapters = data.adapters || [];
+    if (!adapters.length) {
+      adaptersSec.append(el("p", "empty", tr("No active adapters.", "暂无运行中的适配器。")));
+    } else {
+      for (const st of adapters) {
+        const card = el("div", "gw-item");
+        const head = el("div", "gw-item-head");
+        const dot = el("span", "gw-state-dot " + (st.state === "connected" ? "ok"
+          : st.state === "error" ? "err" : "warn"));
+        head.append(dot, el("strong", "", st.platform || "adapter"), el("span", "gw-badge", st.state || "unknown"));
+        card.append(head);
+        if (st.reconnects) card.append(el("div", "gw-meta", tr(`Reconnects: ${st.reconnects}`, `重连次数：${st.reconnects}`)));
+        if (st.error) card.append(el("div", "gw-err", st.error));
+        adaptersSec.append(card);
+      }
+    }
+    wrap.append(adaptersSec);
+
+    const pairings = data.pairings || [];
+    if (pairings.length) {
+      const pairSec = el("div", "gw-section");
+      pairSec.append(el("h3", "", tr("Pending Pairing Requests", "待审批配对请求")));
+      for (const p of pairings) {
+        const card = el("div", "gw-item gw-pair");
+        const infoBox = el("div", "gw-pair-info");
+        infoBox.append(el("strong", "", p.code), el("div", "gw-meta", `${p.platform}:${p.user_id}`));
+        const approveBtn = el("button", "btn", tr("Approve", "批准"));
+        approveBtn.type = "button";
+        approveBtn.addEventListener("click", guard(async () => {
+          await api("/api/gateway/approve", { code: p.code, platform: p.platform, user_id: p.user_id });
+          toast(tr(`Approved ${p.platform}:${p.user_id}`, `已批准 ${p.platform}:${p.user_id}`));
+          await renderDrawer(body);
+        }));
+        card.append(infoBox, approveBtn);
+        pairSec.append(card);
+      }
+      wrap.append(pairSec);
+    }
+
+    const ownersSec = el("div", "gw-section");
+    ownersSec.append(el("h3", "", tr("Paired Owners", "已配对主人")));
+    const ownerEntries = Object.entries(data.owners || {}).filter(([, ids]) => Array.isArray(ids) && ids.length);
+    if (!ownerEntries.length) {
+      ownersSec.append(el("p", "empty", tr("No paired owners yet.", "尚未配对主人。")));
+    } else {
+      for (const [platform, ids] of ownerEntries) {
+        ownersSec.append(kvRow(platform, ids.join(", ")));
+      }
+    }
+    wrap.append(ownersSec);
+
+    const bindSec = el("div", "gw-section");
+    bindSec.append(el("h3", "", tr("Group Bindings", "群聊绑定")));
+    const bindEntries = Object.entries(data.bindings || {});
+    if (!bindEntries.length) {
+      bindSec.append(el("p", "empty", tr("No group bindings.", "暂无群聊绑定。")));
+    } else {
+      for (const [key, rec] of bindEntries) {
+        bindSec.append(kvRow(key, rec.mode === "project" ? (rec.path || "project") : tr("Canonical", "主生命流")));
+      }
+    }
+    wrap.append(bindSec);
+
+    body.append(wrap);
+  }
+
+  function openGatewayDrawer() {
+    const body = el("div", "gw-drawer-body");
+    const refresh = el("button", "icon", "");
+    refresh.type = "button";
+    refresh.title = tr("Refresh", "刷新");
+    refresh.setAttribute("aria-label", refresh.title);
+    refresh.append(icon("refresh"));
+    refresh.addEventListener("click", () => renderDrawer(body));
+    openDrawer("gateway", tr("Gateway", "网关"), [refresh], body);
+    renderDrawer(body);
+  }
+
+  const rayBtn = $("ray-session");
+  if (rayBtn) rayBtn.addEventListener("click", guard(openCanonical));
+  const gwBtn = $("gateway-badge");
+  if (gwBtn) gwBtn.addEventListener("click", openGatewayDrawer);
+
+  window.freehandGateway = { draw, openDrawer: openGatewayDrawer, openCanonical };
+  draw();
+})();

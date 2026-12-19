@@ -208,6 +208,15 @@ async function check() {
   {
     const h = harness({ url: OLD, stale: true });
     await h.launch();
+    h.health = { busy: false, persistent: true };
+    await h.tick();
+    assert.equal(h.starts.length, 1, "a persistent gateway daemon is never replaced automatically");
+    assert.equal(h.inert(), false);
+  }
+
+  {
+    const h = harness({ url: OLD, stale: true });
+    await h.launch();
     h.pingGate = deferred();
     const checking = h.tick();
     await h.tick();

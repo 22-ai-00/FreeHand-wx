@@ -648,7 +648,8 @@ def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str |
             return argv, None
         if arg.startswith("-"):
             i += 2 if arg in VALUE_OPTIONS else 1
-            if arg == "--resume" and i < len(argv) and not argv[i].startswith("-") and argv[i] not in commands:
+            if arg in ("--resume", "--attach") and i < len(argv) and not argv[i].startswith("-") \
+                    and argv[i] not in commands:
                 i += 1                                  # its optional session ID
             continue
         if arg in commands:
@@ -952,19 +953,26 @@ def cmd_acp(args: argparse.Namespace) -> int:
 def cmd_web(args: argparse.Namespace) -> int:
     """The interface in a browser window (or, with --json, for the desktop app that starts this)."""
     from freehand import daemon, server
+    persistent = bool(getattr(args, "persistent", False))
+    start_gateway = bool(getattr(args, "gateway", False)) or persistent
+    port = args.port if getattr(args, "port", None) is not None else None
     if args.daemon:
-        return daemon.serve(Path.cwd())
+        return daemon.serve(Path.cwd(), persistent=persistent, port=port, start_gateway=start_gateway)
     if args.background:
         try:
-            print(json.dumps(daemon.ensure(Path.cwd())), flush=True)
+            print(json.dumps(daemon.ensure(Path.cwd(), persistent=persistent, port=port,
+                                           start_gateway=start_gateway)), flush=True)
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 1
         return 0
+    if persistent:
+        return daemon.serve(Path.cwd(), persistent=True, port=port, start_gateway=start_gateway)
+    bind_port = 0 if port is None else port
     try:
-        httpd, hub = server.make_server(Path.cwd(), args.port)
+        httpd, hub = server.make_server(Path.cwd(), bind_port, start_gateway=start_gateway)
     except OSError as exc:
-        print(f"Could not listen on 127.0.0.1:{args.port} ({exc}).", file=sys.stderr)
+        print(f"Could not listen on 127.0.0.1:{bind_port} ({exc}).", file=sys.stderr)
         return 1
     url = server.address(httpd, hub)
     if args.json:                                    # one line for the program that started us
@@ -987,6 +995,188 @@ def cmd_web(args: argparse.Namespace) -> int:
                 c.worker.join(15)
         httpd.server_close()
     return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    """Manage the persistent FreeHand Hub + messaging gateway daemon."""
+    from freehand import daemon
+    action = getattr(args, "action", None) or "status"
+    port = getattr(args, "port", None)
+    start_gateway = not bool(getattr(args, "no_gateway", False))
+    if action == "run":
+        return daemon.serve(Path.cwd(), persistent=True, port=port, start_gateway=start_gateway)
+    if action == "start":
+        try:
+            info = daemon.ensure(Path.cwd(), persistent=True, port=port, start_gateway=start_gateway)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(info) if getattr(args, "json", False)
+              else f"Persistent daemon ready at {info['url']}" + (" (reused)" if info.get("reused") else ""))
+        return 0
+    if action == "stop":
+        try:
+            info = daemon.stop(force=True)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(info) if getattr(args, "json", False)
+              else ("Daemon stopped." if info.get("stopped") else "Daemon was not running."))
+        return 0
+    if action == "restart":
+        try:
+            daemon.stop(force=True)
+            info = daemon.ensure(Path.cwd(), persistent=True, port=port, start_gateway=start_gateway)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(info) if getattr(args, "json", False) else f"Persistent daemon restarted at {info['url']}")
+        return 0
+    info = daemon.status()
+    if getattr(args, "json", False):
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    elif not info.get("running"):
+        print("Daemon is not running.")
+    else:
+        print(f"Daemon running (pid={info.get('pid')}, persistent={info.get('persistent')}, busy={info.get('busy')})")
+        print(f"URL: {info.get('url')}")
+        if info.get("assistant_home"):
+            print(f"Assistant home: {info['assistant_home']}")
+        gw = info.get("gateway") or {}
+        if gw:
+            summary = gw.get("summary") or {}
+            print(f"Gateway: {'active' if gw.get('enabled') else 'inactive'} "
+                  f"({summary.get('connected', 0)}/{summary.get('total', 0)} adapters connected)")
+    return 0 if info.get("running") else 1
+
+
+def cmd_gateway(args: argparse.Namespace) -> int:
+    """Manage the Hermes-style multi-platform messaging gateway and pairing allowlist."""
+    from freehand import daemon
+    from freehand.gateway import service as gw_service
+    from freehand.gateway.security import ChannelStore
+
+    action = getattr(args, "action", None) or "status"
+    if action in ("run", "start", "stop"):
+        args.action = action
+        args.no_gateway = False
+        return cmd_daemon(args)
+
+    store = ChannelStore()
+    if action == "status":
+        info = daemon.status()
+        gw = info.get("gateway") or {"enabled": False, **store.redacted_status()}
+        if getattr(args, "json", False):
+            print(json.dumps({"daemon_running": info.get("running"), "gateway": gw}, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Daemon: {'running' if info.get('running') else 'stopped'}")
+        print(f"Gateway: {'active' if gw.get('enabled') else 'inactive'}")
+        print(f"Config: {gw.get('config_path')}")
+        for st in gw.get("adapters") or []:
+            err = f" ({st['error']})" if st.get("error") else ""
+            print(f"  - {st.get('platform')}: {st.get('state')}{err}")
+        owners = gw.get("owners") or {}
+        print(f"Owners: {json.dumps(owners, ensure_ascii=False) if owners else '(none)'}")
+        pairings = gw.get("pairings") or []
+        if pairings:
+            print("Pending pairing codes:")
+            for p in pairings:
+                print(f"  - {p['code']} ({p['platform']}:{p['user_id']})")
+        bindings = gw.get("bindings") or {}
+        if bindings:
+            print("Group bindings:")
+            for key, rec in bindings.items():
+                target = rec.get("path") if rec.get("mode") == "project" else "canonical"
+                print(f"  - {key} -> {target}")
+        return 0
+    if action == "pair":
+        rec = store.create_pairing_code(platform=args.platform, user_id=args.user_id)
+        print(f"Pairing code: {rec['code']} (expires in 15 min)")
+        if args.platform != "any" and args.user_id:
+            print(f"Approve with: freehand gateway approve {rec['code']}")
+        else:
+            print(f"Approve with: freehand gateway approve {rec['code']} --platform <p> --user <id>")
+        return 0
+    if action == "approve":
+        try:
+            rec = store.approve_code(args.code, platform=args.platform or "", user_id=args.user_id or "")
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(f"Approved owner {rec['platform']}:{rec['user_id']} (code {rec['code']}).")
+        return 0
+    if action == "allow":
+        try:
+            added = store.allow_owner(args.platform, args.user_id)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(f"{'Allowed' if added else 'Already allowed'} {args.platform}:{args.user_id}.")
+        return 0
+    if action == "revoke":
+        removed = store.revoke_owner(args.platform, args.user_id)
+        print(f"{'Revoked' if removed else 'Not found:'} {args.platform}:{args.user_id}.")
+        return 0
+    if action == "bind":
+        target = str(args.target).strip()
+        try:
+            if target.lower() == "canonical":
+                rec = store.bind_chat(args.platform, args.chat_id, "canonical")
+            else:
+                rec = store.bind_chat(args.platform, args.chat_id, "project", path=target)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(rec, ensure_ascii=False))
+        return 0
+    if action == "unbind":
+        ok = store.unbind_chat(args.platform, args.chat_id)
+        print("Unbound." if ok else "No matching binding.")
+        return 0
+    if action == "channels":
+        print(json.dumps(store.redacted_status(), indent=2, ensure_ascii=False))
+        return 0
+    if action == "send":
+        state = daemon.read_state()
+        if state is None or daemon.ping(state) is None:
+            print("No running gateway daemon found. Start one with `freehand daemon start`.", file=sys.stderr)
+            return 1
+        from freehand.attach import AttachError, HubClient
+        client = HubClient(str(state["url"]), str(state["token"]))
+        try:
+            res = client.request("/api/gateway/local/inbound", {
+                "text": args.text,
+                "chat_id": args.chat_id,
+                "sender_id": args.sender_id,
+                "is_dm": not args.group,
+                "wait": True,
+                "timeout": args.timeout,
+            }, timeout=max(30.0, float(args.timeout) + 10.0))
+        except AttachError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if action == "service-config":
+        if args.uninstall:
+            print(json.dumps(gw_service.uninstall_service(args.platform, label=args.label or ""), indent=2))
+            return 0
+        if args.install:
+            res = gw_service.install_service(args.platform, label=args.label or "", port=args.port)
+            print(f"Wrote {res['path']}\nEnable with:\n  {res['hint']}")
+            return 0
+        target = gw_service.resolve_platform(args.platform)
+        if target == "macos":
+            print(gw_service.render_launchd_plist(
+                label=args.label or gw_service.DEFAULT_LAUNCHD_LABEL, port=args.port
+            ), end="")
+        else:
+            print(gw_service.render_systemd_unit(
+                service_name=args.label or gw_service.DEFAULT_SYSTEMD_NAME, port=args.port
+            ), end="")
+        return 0
+    print(f"Unknown gateway action {action!r}", file=sys.stderr)
+    return 2
 
 
 def _dir_bytes(path: Path) -> int:
@@ -1239,6 +1429,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="continue the most recent session in this directory (with -p: TASK is its next message)")
     parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
                         help="resume a session by ID (prefix), or pick one from this directory")
+    parser.add_argument("--attach", nargs="?", const="", metavar="SESSION",
+                        help="attach to the running Hub's canonical assistant session (or SESSION) via HTTP/SSE")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
     parser.add_argument("--model", dest="session_model", help="model for this session")
@@ -1328,15 +1520,68 @@ def main(argv: list[str] | None = None) -> int:
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
-    p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
+    p.add_argument("--port", type=int, default=None, help="port on 127.0.0.1 (default: any free one, or saved in "
+                   "persistent mode)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
     p.add_argument("--background", action="store_true",
                    help="for the desktop app: use the server running in the background, or start one that outlives "
                         "the app, and print its address as one JSON line")
+    p.add_argument("--persistent", action="store_true",
+                   help="disable idle auto-shutdown and persist port/token with the messaging gateway enabled")
+    p.add_argument("--gateway", action="store_true", help="start the multi-platform messaging gateway on the Hub")
     p.add_argument("--daemon", action="store_true", help=argparse.SUPPRESS)   # the background server itself
     p.add_argument("--json", action="store_true", help="print the address as one JSON line and open nothing "
                    "(what the desktop app uses)")
     p.set_defaults(func=cmd_web)
+    p = sub.add_parser("daemon", help="manage the persistent Hub + messaging gateway daemon")
+    p.add_argument("action", nargs="?", choices=["run", "start", "stop", "status", "restart"], default="status")
+    p.add_argument("--port", type=int, default=None, help="fixed loopback port (default: persisted or 18790)")
+    p.add_argument("--no-gateway", action="store_true", help="run the persistent Hub without starting adapters")
+    p.add_argument("--json", action="store_true", help="print JSON output")
+    p.set_defaults(func=cmd_daemon)
+    p = sub.add_parser("gateway", help="manage messaging gateway channels, owner pairing, and service configs")
+    p.set_defaults(func=cmd_gateway)
+    g = p.add_subparsers(dest="action")
+    for name, htext in (("run", "run the persistent daemon + gateway in the foreground"),
+                        ("start", "start the persistent daemon + gateway in the background"),
+                        ("stop", "stop the persistent daemon + gateway"),
+                        ("status", "show gateway and daemon status")):
+        gp = g.add_parser(name, help=htext)
+        gp.add_argument("--port", type=int, default=None)
+        gp.add_argument("--json", action="store_true")
+    gp = g.add_parser("pair", help="issue a one-time pairing code")
+    gp.add_argument("--platform", default="any")
+    gp.add_argument("--user", dest="user_id", default="")
+    gp = g.add_parser("approve", help="approve a pending pairing code")
+    gp.add_argument("code")
+    gp.add_argument("--platform", default="")
+    gp.add_argument("--user", dest="user_id", default="")
+    gp = g.add_parser("allow", help="add an owner user_id to a platform allowlist")
+    gp.add_argument("platform")
+    gp.add_argument("user_id")
+    gp = g.add_parser("revoke", help="remove an owner user_id from a platform allowlist")
+    gp.add_argument("platform")
+    gp.add_argument("user_id")
+    gp = g.add_parser("bind", help="bind a group chat to 'canonical' or a directory path")
+    gp.add_argument("platform")
+    gp.add_argument("chat_id")
+    gp.add_argument("target")
+    gp = g.add_parser("unbind", help="remove a group chat binding")
+    gp.add_argument("platform")
+    gp.add_argument("chat_id")
+    g.add_parser("channels", help="show redacted channels.json configuration")
+    gp = g.add_parser("send", help="send a message through the local loopback adapter")
+    gp.add_argument("text")
+    gp.add_argument("--chat-id", default="local-dm")
+    gp.add_argument("--sender-id", default="local-owner")
+    gp.add_argument("--group", action="store_true")
+    gp.add_argument("--timeout", type=float, default=120.0)
+    gp = g.add_parser("service-config", help="render or install launchd (macOS) or systemd --user (Linux) config")
+    gp.add_argument("--platform", default="auto", choices=["auto", "macos", "linux"])
+    gp.add_argument("--install", action="store_true")
+    gp.add_argument("--uninstall", action="store_true")
+    gp.add_argument("--port", type=int, default=None)
+    gp.add_argument("--label", default="")
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")
@@ -1373,11 +1618,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command:
         return int(args.func(args))
+    if args.attach is not None:
+        from freehand import attach
+        return attach.run(args.attach, task=args.task if args.task is not None else args.first, as_json=args.json)
     cwd = Path.cwd()
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
-    if args.provider == "openai-chat" and not (args.api_base and args.session_model):
+    env_cfg = session.env_overrides()
+    saved_cfg = session.load_settings()
+    if args.provider == "openai-chat" and not (
+        (args.api_base or env_cfg.get("api_base") or saved_cfg.get("api_base"))
+        and (args.session_model or env_cfg.get("model") or saved_cfg.get("model"))
+    ):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
         return 2

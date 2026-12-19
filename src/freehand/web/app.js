@@ -2761,6 +2761,7 @@ function setState(state) {
   $("title").classList.toggle("archived", Boolean(state && state.archived));
   drawTitle();
   drawStopping();
+  window.freehandGateway?.draw?.();
   // how long the turn has run, from when it started (the server knows; a page opened mid-turn does not)
   if (busy && state.since) view.turnStart = state.since * 1000;
   setWorking(busy);
@@ -3314,6 +3315,7 @@ function drawSessionLists() {
   drawActivity();
   drawTitle();
   markStuck();
+  window.freehandGateway?.draw?.();
 }
 
 // The sidebar's three headings stay in sight: one whose list is above the fold stacks at the top, one whose list is

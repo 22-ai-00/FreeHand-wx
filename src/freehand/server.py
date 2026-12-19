@@ -235,19 +235,31 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
 class Hub:
     """What one server process holds: the token, the folder it was started in, and the sessions it has open."""
 
-    def __init__(self, cwd: Path) -> None:
+    def __init__(self, cwd: Path, *, token: str | None = None, persistent: bool = False) -> None:
         self.cwd = cwd.resolve()
-        self.token = secrets.token_urlsafe(24)
+        self.token = token or secrets.token_urlsafe(24)
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
         self.lock = threading.Lock()
         self._signin_lock = threading.Lock()
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
         self.build = ""                              # set by a background server (daemon.py), for its client
+        self.persistent = bool(persistent)
+        self.gateway: Any = None
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
+
+    def ensure_assistant_session(self, *, reset: bool = False) -> Controller:
+        """Open (or rotate) the single canonical persistent assistant session hosted on this Hub."""
+        from freehand.assistant import home as assistant_home
+        d = assistant_home.ensure_canonical_session(reset=reset)
+        return self.controller(d.name)
+
+    def assistant_summary(self) -> dict[str, Any]:
+        from freehand.assistant import home as assistant_home
+        return assistant_home.assistant_info(self)
 
     def issue_ticket(self, scope: str, held: str = "") -> str:
         """A value for one GET scope, so an image/PDF/EventSource URL does not have to carry the session token.
@@ -472,14 +484,17 @@ class Hub:
                 # not set, the page shows thoughts as text (the terminal, short of room, shows their titles); the
                 # work of a turn is folded into one line either way
                 "show_thinking": settings.get("show_thinking") or "full",
+                "assistant": self.assistant_summary(),
                 "ready": self.ready(settings), "git": bool(cwd and session.git_root(cwd) is not None)}
 
     def ready(self, settings: dict[str, Any]) -> bool:
         """Whether a new session would have something to sign its requests with."""
+        env = session.env_overrides()
         cfg = {k: settings.get(k) for k in ("provider", "api_base", "api_key_env", "auth")}
-        if settings.get("gateway"):
+        cfg.update(env)
+        if settings.get("gateway") and not env.get("provider"):
             return True
-        if settings.get("active_connection"):
+        if settings.get("active_connection") and not env:
             from freehand import connections
             return connections.credential(settings)["ready"]
         return session.credentials_problem({k: v for k, v in cfg.items() if v is not None}) is None
@@ -919,7 +934,27 @@ class Handler(BaseHTTPRequestHandler):
                        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
-                       "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})
+                       "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid(),
+                       "persistent": hub.persistent,
+                       "gateway": hub.gateway.summary() if hub.gateway is not None else None})
+        elif parts == ["api", "assistant"]:
+            self.json(hub.assistant_summary())
+        elif parts == ["api", "gateway", "status"]:
+            if hub.gateway is not None:
+                self.json(hub.gateway.status())
+            else:
+                from freehand.gateway.security import ChannelStore
+                store = ChannelStore()
+                self.json({"enabled": False, "assistant": hub.assistant_summary(),
+                           "summary": {"started": False, "connected": 0, "total": 0, "adapters": []},
+                           "adapters": [], **store.redacted_status()})
+        elif parts == ["api", "gateway", "local", "outbox"]:
+            local = hub.gateway.local_adapter() if hub.gateway is not None else None
+            if local is None:
+                raise ApiError(409, "Local gateway adapter is not active.", code="gateway_inactive")
+            after = int(query["after"]) if str(query.get("after") or "").isdigit() else 0
+            chat_id = query.get("chat_id") or None
+            self.json({"items": local.outbox(chat_id, after=after)})
         elif parts == ["api", "state"]:
             limit = int(query["projects"]) if str(query.get("projects") or "").isdigit() else MAX_LISTED
             every = [p for p in str(query.get("all") or "").split("\n") if p]
@@ -1144,10 +1179,53 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "shutdown"]:             # a background server being replaced by a newer build
             if hub.on_shutdown is None:
                 raise ApiError(404, "Not found.")
-            if hub.busy():
+            force = data.get("force") is True
+            if hub.persistent and not force:
+                raise ApiError(409, "Persistent gateway daemon is running; pass force=true or run "
+                               "`freehand daemon stop` to shut it down.", code="persistent_daemon")
+            if hub.busy() and not force:
                 raise ApiError(409, "Something is running here.")
             hub.on_shutdown()
             return {"ok": True}
+        if parts == ["api", "assistant", "session"]:
+            c = hub.ensure_assistant_session(reset=data.get("reset") is True)
+            return {"id": c.dir.name, "state": c.state()}
+        if len(parts) >= 3 and parts[:2] == ["api", "gateway"]:
+            from freehand.gateway.security import ChannelStore
+            store = hub.gateway.store if hub.gateway is not None else ChannelStore()
+            action = parts[2]
+            if action == "approve" and len(parts) == 3:
+                try:
+                    return store.approve_code(str(data.get("code") or ""),
+                                              platform=str(data.get("platform") or ""),
+                                              user_id=str(data.get("user_id") or ""))
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from None
+            if action == "allow" and len(parts) == 3:
+                try:
+                    added = store.allow_owner(str(data.get("platform") or ""), str(data.get("user_id") or ""))
+                    return {"ok": True, "added": added}
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from None
+            if action == "revoke" and len(parts) == 3:
+                removed = store.revoke_owner(str(data.get("platform") or ""), str(data.get("user_id") or ""))
+                return {"ok": True, "removed": removed}
+            if action == "bind" and len(parts) == 3:
+                try:
+                    return store.bind_chat(str(data.get("platform") or ""), str(data.get("chat_id") or ""),
+                                           str(data.get("mode") or ""), path=data.get("path"))
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from None
+            if action == "unbind" and len(parts) == 3:
+                removed = store.unbind_chat(str(data.get("platform") or ""), str(data.get("chat_id") or ""))
+                return {"ok": True, "removed": removed}
+            if parts[2:] == ["local", "inbound"]:
+                local = hub.gateway.local_adapter() if hub.gateway is not None else None
+                if local is None:
+                    raise ApiError(409, "Local gateway adapter is not active.", code="gateway_inactive")
+                wait = data.get("wait") is True
+                timeout = float(data.get("timeout") or 60.0)
+                return local.submit(data, wait=wait, timeout=timeout)
         if parts == ["api", "trust"]:
             session.set_trust(hub.folder(data.get("cwd")), bool(data.get("trusted")))
             return {"ok": True}
@@ -1284,14 +1362,27 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "Not found.")
 
 
-def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
-    hub = Hub(cwd)
+def make_server(
+    cwd: Path,
+    port: int = 0,
+    *,
+    token: str | None = None,
+    persistent: bool = False,
+    start_gateway: bool = False,
+) -> tuple[ThreadingHTTPServer, Hub]:
+    hub = Hub(cwd, token=token, persistent=persistent)
+    if start_gateway:
+        from freehand.gateway.manager import GatewayManager
+        hub.gateway = GatewayManager(hub)
+        hub.gateway.start()
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
     close = httpd.server_close
 
     def close_workbench() -> None:
+        if hub.gateway is not None:
+            hub.gateway.stop()
         for controller in list(hub.controllers.values()):
             controller.closed = True
             controller.suggestions.cancel()

@@ -1,0 +1,79 @@
+"""Shared data types and abstract adapter contract for the messaging gateway."""
+from __future__ import annotations
+
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+
+@dataclass
+class Attachment:
+    kind: str  # "image", "file", "audio", "video"
+    name: str
+    mime: str = ""
+    data: bytes | None = None
+    path: str | None = None
+    url: str | None = None
+    size: int = 0
+
+
+@dataclass
+class InboundMessage:
+    platform: str
+    chat_id: str
+    sender_id: str
+    is_dm: bool
+    text: str
+    attachments: list[Attachment] = field(default_factory=list)
+    reply_to: str | None = None
+    message_id: str = ""
+    sender_name: str = ""
+    chat_name: str = ""
+    mentioned_bot: bool = False
+    timestamp: float = field(default_factory=time.time)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class OutboundMessage:
+    chat_id: str
+    text: str
+    attachments: list[Attachment] = field(default_factory=list)
+    reply_to: str | None = None
+    progress: bool = False
+    progress_id: str | None = None
+    reaction: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class PlatformAdapter(ABC):
+    """Hub-and-spoke adapter implemented by every messaging channel."""
+
+    platform: str = ""
+    max_message_chars: int = 3800
+    supports_edit: bool = False
+
+    @abstractmethod
+    def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
+        """Begin receiving messages and invoke on_message(msg) for each inbound event."""
+
+    @abstractmethod
+    def stop(self) -> None:
+        """Stop receiving messages and release resources."""
+
+    @abstractmethod
+    def send(self, message: OutboundMessage) -> str | None:
+        """Deliver an outbound message and return the platform message ID if available."""
+
+    def edit(self, chat_id: str, message_id: str, text: str) -> bool:
+        """Update a previously sent progress message in place when supported."""
+        return False
+
+    def react(self, chat_id: str, message_id: str, emoji: str) -> bool:
+        """Add lightweight reaction feedback (e.g. THINKING / OK) when supported."""
+        return False
+
+    @abstractmethod
+    def status(self) -> dict[str, Any]:
+        """Return a redacted status snapshot suitable for UI and CLI inspection."""
