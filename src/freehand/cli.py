@@ -20,7 +20,7 @@ from freehand.runtime import auth, providers
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
-SOURCE = "git+https://github.com/microsoft/FreeHand"     # where install.sh builds it from; not on PyPI yet
+SOURCE = "git+https://github.com/22-ai-00/FreeHand-wx"     # where install.sh builds it from; not on PyPI yet
 CHECK_MODEL = "gpt-6.1-sol"          # live checks use this model by default, not the benchmark model (gpt-6-astra)
 # `freehand login <service>` saves an API key under the variable the provider reads it from.
 KEY_SERVICES = {
@@ -1782,7 +1782,7 @@ def cmd_cron(args: argparse.Namespace) -> int:
         if as_json:
             print(json.dumps(data, indent=2, ensure_ascii=False))
             return 0
-        flag = " [TRIPPED]" if data.get("tripped") else ""
+        flag = " [TRIPPED]" if data.get("tripped") else (" [WIND-DOWN]" if data.get("wind_down") else "")
         print(f"Autonomous budget ({data.get('day')}){flag}")
         print(f"  Cost:  ${float(data.get('cost_usd') or 0):.4f} / ${float(data.get('daily_max_cost_usd') or 0):.2f}")
         print(f"  Turns: {data.get('turns', 0)} / {data.get('daily_max_turns', 0)}")
@@ -1790,6 +1790,35 @@ def cmd_cron(args: argparse.Namespace) -> int:
               f"(blocked: {data.get('blocked_runs', 0)})")
         if data.get("trip_reason"):
             print(f"  Reason: {data['trip_reason']}")
+        elif data.get("wind_down") and data.get("wind_down_by"):
+            print(f"  Wind-down active (>=85% of {data['wind_down_by']}); speculative exploration paused.")
+        return 0
+
+    if action == "_check-idle-explore":
+        return sched_mod.check_idle_explore()
+
+    if action == "install-living":
+        enable = bool(getattr(args, "enable", False))
+        client = _try_hub()
+        if client is not None:
+            try:
+                res = client.request("/api/assistant/schedules/install-living", {"enable": enable})
+            except AttachError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        else:
+            res = sched_mod.SchedulerManager(None).install_living_presets(enable=enable)
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            state_lbl = "enabled" if enable else "paused"
+            print(
+                f"Installed {len(res.get('created') or [])} living preset(s) ({state_lbl}); "
+                f"{len(res.get('existing') or [])} already existed."
+            )
+            for s in (res.get("created") or []) + (res.get("existing") or []):
+                spec = s.get("expr") or (f"every {s['interval_s']:g}s" if s.get("interval_s") else s["kind"])
+                print(f"  {s['id']}  [{'on' if s['enabled'] else 'paused'}]  {s['name']} ({spec})")
         return 0
 
     if action == "install-reflection":
@@ -2357,7 +2386,7 @@ def main(argv: list[str] | None = None) -> int:
             "Run Freehand inside WSL2 instead:\n"
             "  1. PowerShell: wsl --install\n"
             "  2. Inside WSL2: "
-            "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh",
+            "curl -LsSf https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | sh",
             file=sys.stderr,
         )
         return 2
@@ -2646,6 +2675,10 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--json", action="store_true")
     cp = cr.add_parser("install-reflection", help="create paused-by-default daily and weekly reflection schedules")
     cp.add_argument("--json", action="store_true")
+    cp = cr.add_parser("install-living", help="install idle-explore heartbeat and daily-reflection presets")
+    cp.add_argument("--enable", action="store_true", help="enable both presets immediately (default: paused)")
+    cp.add_argument("--json", action="store_true")
+    cr.add_parser("_check-idle-explore", help=argparse.SUPPRESS)
     p = sub.add_parser("ideas", help="manage lightweight idea pool (~/.ray-fh/ideas.sqlite)")
     p.add_argument("--home", default=None, help="override assistant home path")
     p.set_defaults(func=cmd_ideas)

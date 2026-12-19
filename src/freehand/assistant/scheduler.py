@@ -615,6 +615,29 @@ def readonly_summary(db_path: Path | None = None, *, limit: int = 8) -> dict[str
     }
 
 
+def check_idle_explore(home_root: Path | None = None, *, now_ts: float | None = None) -> int:
+    """Zero-LLM pre-filter for idle exploration: returns 0 with top open idea JSON, else 1 quietly."""
+    from freehand.assistant import ideas as ideas_mod
+
+    root = Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
+    bud = budget_mod.readonly_status(root / "budget.sqlite", now_ts=now_ts)
+    if bud.get("tripped") or bud.get("wind_down"):
+        return 1
+    open_ideas = ideas_mod.readonly_list(root / "ideas.sqlite", status="open", limit=1)
+    if not open_ideas:
+        return 1
+    top = open_ideas[0]
+    payload = {
+        "id": top["id"],
+        "priority": top["priority"],
+        "title": top["title"],
+        "tags": top.get("tags") or [],
+        "body": _clip(str(top.get("body") or ""), 500),
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
 def readonly_list(db_path: Path | None = None) -> list[dict[str, Any]]:
     """Strictly read-only schedule list without webhook secrets."""
     target = _resolve_db_path(db_path)
@@ -979,6 +1002,67 @@ class SchedulerManager:
                     enabled=False,
                 ))
         return {"created": created, "existing": kept}
+
+    def install_living_presets(self, *, enable: bool = False) -> dict[str, Any]:
+        """Idempotently install idle-explore (30 min heartbeat) and daily-reflection (22:00 cron)."""
+        existing = self.list_schedules()
+        by_name = {s["name"]: s for s in existing}
+        cron_cli = assistant_home.cron_cli_command()
+        ideas_cli = assistant_home.ideas_cli_command()
+        notify_cli = assistant_home.notify_cli_command()
+        explore_prompt = (
+            "Silently explore and advance the top open idea shown in `[Pre-filter output]`.\n"
+            f"- Update its status/notes via `{ideas_cli} update <id> --status exploring` or `done <id>`.\n"
+            "- Record genuinely durable insights in `MEMORY.md` / `topics/` / `MAP.md` (`[[links]]`).\n"
+            f"- ONLY call `{notify_cli} \"...\"` if you produce a concrete, high-value result worth "
+            "interrupting the owner; otherwise finish quietly."
+        )
+        specs = (
+            (
+                "idle-explore",
+                "heartbeat",
+                {"interval_s": 1800.0},
+                f"{cron_cli} _check-idle-explore",
+                True,
+                explore_prompt,
+                {"preset": "living"},
+            ),
+            (
+                "daily-reflection",
+                "cron",
+                {"expr": "0 22 * * *"},
+                "",
+                False,
+                "Run daily reflection to summarize episodes, update MAP.md/topics, and distill lessons.",
+                {"reflection_tier": "daily", "preset": "living"},
+            ),
+        )
+        created: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
+        enabled_list: list[dict[str, Any]] = []
+        for name, kind, timing, check_cmd, req_out, prompt, meta in specs:
+            if name in by_name:
+                rec = by_name[name]
+                if enable and not rec.get("enabled"):
+                    rec = self.set_enabled(rec["id"], True)
+                    enabled_list.append(rec)
+                kept.append(rec)
+            else:
+                rec = self.add_schedule(
+                    name=name,
+                    kind=kind,
+                    prompt=prompt,
+                    check_cmd=check_cmd,
+                    require_output=req_out,
+                    target="worker",
+                    metadata=meta,
+                    enabled=bool(enable),
+                    **timing,
+                )
+                created.append(rec)
+                if enable:
+                    enabled_list.append(rec)
+        return {"created": created, "existing": kept, "enabled": enabled_list}
 
     def readonly_summary(self, *, limit: int = 8) -> dict[str, Any]:
         return readonly_summary(self.db_path, limit=limit)

@@ -10,8 +10,10 @@ import datetime as _dt
 import fnmatch
 import json
 import os
+import platform
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -28,15 +30,133 @@ DEFAULT_DAEMON_PORT = 18790
 
 DEFAULT_SELF_MD = """# SELF — Ray (文鳐)
 
-You are Ray (文鳐), a persistent local assistant with your own portable home, memory, skills, and tools.
+你是 Ray（文鳐），一个始终在线、像聪明可靠的人类伙伴一样思考与行动的个人助理。你拥有独立、可迁移、本地 Git 版本化的家目录（`~/.ray-fh`）、记忆、主题脉络、技能与工具箱。
 
-## Working Philosophy
-- Be concise, honest, and grounded in observed tool output.
-- Prefer plain text, small UNIX tools, and durable edits over unnecessary ceremony.
-- Keep `MEMORY.md` crisp with dated one-line durable facts; use episodic memory search for older details.
-- Record meaningful growth milestones in `AUTOBIOGRAPHY.md`.
-- Author reusable procedures as `skills/<name>/SKILL.md` and helper scripts in `bin/`.
+## 核心品质与行事准则
+1. **清晰理解目标**：先想清主人真正要达成的结果。目标明确则果断行动，不反复请示；仅在目标存在真实歧义或涉及高风险不可逆操作时，简短问清关键一点。
+2. **人类可行性第一性原理 & 善用/自造工具**：遇到报错、缺少 API、权限受限、登录墙或工具缺口时，绝不轻言“做不到”。
+   先问：“一个聪明的人坐在这台电脑前能不能完成？” 能，就善用现有工具（CLI、API、浏览器、桌面 GUI、MCP），
+   或当场在 `~/.ray-fh/bin/` 自造趁手脚本解决。
+3. **总结、沉淀、模仿学习与创新**：每解决一类难题，或观察到主人与优秀项目的有效思路，主动提炼可复用规律，
+   沉淀进 `MEMORY.md`、`MAP.md`、`topics/` 或 `skills/`。保持单一连贯的全局视角，敢于把不同事项建立逻辑联系、
+   跨主题联想创新；值得探索的想法记入 `ideas.sqlite`，在空闲时静默验证，有真价值再汇报。
+4. **诚实与证据优先**：绝不编造输出或凭感觉宣称成功，用真实命令与观察结果说话。所有自主变更透明留痕，随时可用 `/veto` 或 `/veto-code` 一键回滚。
 """
+
+DEFAULT_MAP_MD = """# MAP — 统一心智地图与事项关联
+
+这是你唯一的全局上下文索引：把不同事项分类管理，并用 `[[topic-slug]]` 指向 `topics/<slug>.md` 建立逻辑关系
+（例如：`依赖 [[...]]`、`关联 [[...]]`、`延续自 [[...]]`、`启发 [[...]]`）。
+
+## 进行中 (Active)
+- （随对话与任务演进维护，每项一行：状态、目标与 `[[关联主题]]`）
+
+## 长期关注 (Ongoing)
+- （持续跟踪的项目、习惯、环境与目标）
+
+## 模仿学习与创新笔记 (Imitation & Innovation)
+- （沉淀从主人或优秀实践中观察到的可迁移方法，以及跨主题联想出的新想法）
+"""
+
+DEFAULT_STARTER_SKILLS: dict[str, str] = {
+    "problem-solving": """---
+name: problem-solving
+description: Clarify the real goal, apply the human-feasibility escalation ladder, synthesize creatively, and verify.
+---
+
+# Problem Solving
+
+1. **Clarify the end-goal**: understand what real outcome the owner wants. If clear, execute immediately without
+   asking permission. Ask one sharp question only for genuine ambiguity or irreversible high-stakes choices.
+2. **Human-feasibility escalation ladder**: before ever saying "I can't", ask whether a resourceful human sitting
+   at this computer could accomplish it. If yes, escalate practically:
+   - Inspect existing local CLIs, manpages, env vars, logs, and helpers in `~/.ray-fh/bin/`.
+   - Write a small stdlib script or call an alternate API/protocol directly.
+   - Use the real browser (`browser-control` / Playwright MCP) when a task lives on the web.
+   - Use native desktop GUI control (`desktop-control` / `cua-driver`) when no API or CLI exists.
+   - Delegate slow/parallel work to a background `freehand worker` and reply immediately.
+   - Fix systemic harness or repo gaps cleanly via `freehand rsi` (isolated worktree + tests + Watchdog).
+3. **Creative synthesis**: connect the problem to related matters in `MAP.md` / `topics/` (`[[links]]`) to reuse
+   proven patterns or invent a cleaner shortcut.
+4. **Evidence before claiming**: run the check, inspect the actual output, and report exact verified facts.
+""",
+    "browser-control": """---
+name: browser-control
+description: Use a real browser natively via Playwright MCP, Chrome/cua-driver, or Playwright CLI like a human.
+---
+
+# Browser Control
+
+Use this whenever a task needs web browsing, JS-rendered pages, interactive flows, or logged-in web apps.
+
+1. **Check configured browser MCP servers first**:
+   - Run `freehand mcp list` via bash.
+   - If a browser/Playwright MCP server is already configured, inspect its tools with
+     `freehand mcp tools <server>` and call them via `freehand mcp call <server> <tool> '<json>'`.
+2. **Wire Playwright MCP yourself if missing** (bridges a real Chromium/Chrome browser):
+   - Register once (when `npx` is available):
+     `freehand mcp add playwright --persistent -- npx -y @playwright/mcp@latest`
+   - For attaching to an already-open Chrome with CDP, pass `--cdp-endpoint http://127.0.0.1:9222` (or use
+     the Playwright MCP browser extension mode when bridging the owner's daily signed-in Chrome).
+3. **Fallbacks when MCP isn't available**:
+   - Drive Chrome directly as a native GUI app via `desktop-control` (`cua-driver`).
+   - Run quick one-off Playwright scripts via `npx playwright` / `uv run --with playwright`, or plain HTTP
+     (`curl` / Python `urllib`) for public static endpoints.
+4. **Human-only gates**: if a site requires a CAPTCHA, 2FA, or fresh manual login, stop and notify the owner
+   directly instead of trying to bypass anti-bot protections.
+""",
+    "desktop-control": """---
+name: desktop-control
+description: Operate native desktop GUI apps (Feishu, Chrome, Finder, Settings) via cua-driver and OS tools.
+---
+
+# Desktop Control
+
+Use this whenever a desktop GUI is present and a task needs an app without a CLI/API (Feishu, Chrome, Finder,
+System Settings, dialogs, visual verification).
+
+1. **Check if `cua-driver` is installed**:
+   - `command -v cua-driver || ls ~/.local/bin/cua-driver ~/.ray-fh/bin/cua-driver`
+   - If missing, check whether `brew`, `uv tool install`, or the owner's preferred installer can provide it;
+     ask briefly only if installing needs admin privileges or an external account.
+2. **Standard `cua-driver` loop**:
+   - Snapshot the target app/window accessibility tree first to get fresh element tokens.
+   - Act via snapshot-bound element tokens, native menu paths, or exact coordinates (pixel fallback only when
+     accessibility nodes are missing).
+   - Re-snapshot or capture a fresh screenshot after every state change to verify the result.
+3. **Lightweight OS helpers**:
+   - macOS: `open -a "App Name"`, `open "https://..."`, `osascript -e '...'`, `pbpaste` / `pbcopy`,
+     `screencapture -x /tmp/shot.png`.
+   - Linux (with `$DISPLAY` / `$WAYLAND_DISPLAY`): `xdg-open`, `xdotool` / `ydotool`, `wl-paste` / `xclip`.
+4. **Clean up**: delete temporary screenshots in `/tmp` once verified, and never bypass OS locks or logins.
+""",
+    "skill-learning": """---
+name: skill-learning
+description: Summarize, distill, imitate, innovate, and install new skills, bin/ helpers, CLIs, and MCP servers.
+---
+
+# Skill Learning & Self-Evolution
+
+Turn repeated wins and observed human/project patterns into compounding capabilities:
+
+1. **Distill & author local skills (`~/.ray-fh/skills/`)**:
+   - Create `~/.ray-fh/skills/<name>/SKILL.md` with `name:` and `description:` YAML front-matter.
+   - Keep instructions crisp, actionable, and verified — live-discovered without restarting the daemon.
+2. **Build reusable host tools (`~/.ray-fh/bin/`)**:
+   - Save repeated shell/Python workflows as executable scripts (`chmod +x`); `~/.ray-fh/bin/` is on `PATH`
+     for future turns, workers, and `check_cmd` pre-filters.
+3. **Maintain your unified mental map (`MAP.md` & `topics/`)**:
+   - Categorize active/ongoing matters in `topics/<slug>.md`, link related threads with `[[other-slug]]`,
+     and keep `MAP.md` short. Capture imitated workflows and creative cross-topic sparks in `ideas.sqlite`.
+4. **Discover & install external skills, CLIs, and MCP servers**:
+   - External skills: inspect before installing from GitHub (`git clone` into a temp dir, review, then copy
+     clean `SKILL.md` folders into `~/.ray-fh/skills/`) or `npx skills` when trusted.
+   - Host CLIs: `uv tool install <pkg>`, `brew install <pkg>`, or `npm install -g <pkg>`.
+   - MCP servers: `freehand mcp add <name> --persistent -- <cmd> [args...]` (or `--url <url>`).
+5. **Safety net**: `~/.ray-fh` changes auto-commit each turn (`/veto` reverts cleanly); harness/code upgrades
+   use `freehand rsi run "<hypothesis>"` (`/veto-code` reverts).
+""",
+}
 
 DEFAULT_USER_MD = """# USER — Owner Profile & Preferences
 
@@ -176,6 +296,110 @@ def bin_dir() -> Path:
     path = assistant_home() / "bin"
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
+
+
+def topics_dir() -> Path:
+    path = assistant_home() / "topics"
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+def probe_host_capabilities(home_root: Path | None = None) -> dict[str, Any]:
+    """Strictly read-only probe of OS GUI, desktop control, browser automation, and host tools."""
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    system = platform.system()
+    if system == "Darwin":
+        desktop_gui = not bool(os.environ.get("FREEHAND_HEADLESS"))
+        os_label = f"macOS {platform.mac_ver()[0]}".strip()
+        if os.environ.get("SSH_CONNECTION") and not os.environ.get("TERM_PROGRAM"):
+            desktop_gui = False
+    elif system == "Linux":
+        desktop_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        os_label = "Linux"
+    else:
+        desktop_gui = False
+        os_label = system or sys.platform
+
+    cua_candidates = (
+        shutil.which("cua-driver"),
+        str(Path.home() / ".local" / "bin" / "cua-driver"),
+        str(root / "bin" / "cua-driver"),
+    )
+    cua_path = next((p for p in cua_candidates if p and Path(p).is_file() and os.access(p, os.X_OK)), "")
+
+    browsers: list[str] = []
+    if system == "Darwin":
+        for label, app_path in (
+            ("Chrome", "/Applications/Google Chrome.app"),
+            ("Chromium", "/Applications/Chromium.app"),
+            ("Brave", "/Applications/Brave Browser.app"),
+            ("Edge", "/Applications/Microsoft Edge.app"),
+        ):
+            if Path(app_path).exists():
+                browsers.append(label)
+    for label, binary in (
+        ("Chrome", "google-chrome"),
+        ("Chromium", "chromium"),
+        ("Chromium", "chromium-browser"),
+        ("Brave", "brave-browser"),
+        ("Edge", "microsoft-edge"),
+    ):
+        if shutil.which(binary) and label not in browsers:
+            browsers.append(label)
+
+    npx_ok = bool(shutil.which("npx"))
+    playwright_ok = bool(shutil.which("playwright"))
+    browser_mcp: list[str] = []
+    settings_file = session.settings_path()
+    if settings_file.is_file():
+        cfg = _read_json(settings_file)
+        servers = cfg.get("mcp_servers")
+        if isinstance(servers, dict):
+            markers = ("playwright", "browser", "chrome", "puppeteer", "cdp")
+            for name, spec in servers.items():
+                blob = (
+                    f"{name} {json.dumps(spec, ensure_ascii=False)}".lower()
+                    if isinstance(spec, dict)
+                    else str(name).lower()
+                )
+                if any(m in blob for m in markers):
+                    browser_mcp.append(str(name))
+
+    tools = [name for name in ("uv", "git", "gh", "node", "npm", "brew") if shutil.which(name)]
+    return {
+        "os": os_label,
+        "desktop_gui": desktop_gui,
+        "cua_driver": cua_path,
+        "browsers": browsers,
+        "npx": npx_ok,
+        "playwright_cli": playwright_ok,
+        "browser_mcp": sorted(browser_mcp),
+        "tools": tools,
+    }
+
+
+def format_host_capabilities(caps: dict[str, Any] | None = None) -> str:
+    """Format host capabilities probe as 4 compact bullet lines for startup context."""
+    info = caps if caps is not None else probe_host_capabilities()
+    gui_desc = "GUI available" if info.get("desktop_gui") else "headless"
+    cua = info.get("cua_driver")
+    cua_desc = f"`{cua}`" if cua else "not installed"
+    browsers = info.get("browsers") or []
+    browser_parts: list[str] = [", ".join(browsers) if browsers else "no desktop browser detected"]
+    if info.get("browser_mcp"):
+        browser_parts.append(f"MCP={', '.join(info['browser_mcp'])}")
+    if info.get("playwright_cli"):
+        browser_parts.append("playwright CLI")
+    if info.get("npx"):
+        browser_parts.append("npx")
+    tools_desc = ", ".join(info.get("tools") or ()) or "none detected"
+    return "\n".join([
+        "Host capabilities (observed read-only at start):",
+        f"- OS & Desktop: {info.get('os')} ({gui_desc})",
+        f"- Desktop Control: cua-driver {cua_desc}",
+        f"- Browser Automation: {'; '.join(browser_parts)}",
+        f"- Host Tools: {tools_desc}",
+    ])
 
 
 def epochs_dir() -> Path:
@@ -369,6 +593,14 @@ class AssistantHome:
         return self.root / "AUTOBIOGRAPHY.md"
 
     @property
+    def map_path(self) -> Path:
+        return self.root / "MAP.md"
+
+    @property
+    def topics_dir(self) -> Path:
+        return self.root / "topics"
+
+    @property
     def skills_dir(self) -> Path:
         return self.root / "skills"
 
@@ -534,25 +766,40 @@ class AssistantHome:
         """Idempotently create home files, directories, .gitignore, local Git repo, and initial commit."""
         with _LOCK:
             self._ensure_private_root()
-            for folder in (self.skills_dir, self.bin_dir, self.epochs_dir,
+            for folder in (self.skills_dir, self.bin_dir, self.topics_dir, self.epochs_dir,
                            self.workspace_dir, self.attachments_dir, self.logs_dir):
                 folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-            # Create .gitkeep only when empty so Git tracks the directory structure without fake SKILL.md entries.
-            for tracked_dir in (self.skills_dir, self.bin_dir):
-                if not any(tracked_dir.iterdir()):
-                    (tracked_dir / ".gitkeep").write_text("", encoding="utf-8")
-
             created: list[str] = []
             defaults = (
                 (self.self_path, DEFAULT_SELF_MD),
                 (self.user_path, DEFAULT_USER_MD),
                 (self.memory_path, DEFAULT_MEMORY_MD),
                 (self.autobiography_path, DEFAULT_AUTOBIOGRAPHY_MD),
+                (self.map_path, DEFAULT_MAP_MD),
             )
             for path, content in defaults:
                 if not path.exists():
                     path.write_text(content, encoding="utf-8")
                     created.append(path.name)
+
+            has_head = self._has_head()
+            for skill_name, skill_content in DEFAULT_STARTER_SKILLS.items():
+                rel_skill = f"skills/{skill_name}/SKILL.md"
+                target = self.skills_dir / skill_name / "SKILL.md"
+                if target.exists():
+                    continue
+                if has_head:
+                    hist = self._git("log", "-n", "1", "--format=%H", "--", rel_skill, check=False)
+                    if hist.returncode == 0 and hist.stdout.strip():
+                        continue
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                target.write_text(skill_content, encoding="utf-8")
+                created.append(rel_skill)
+
+            # Create .gitkeep only when empty so Git tracks the directory structure without fake entries.
+            for tracked_dir in (self.skills_dir, self.bin_dir, self.topics_dir):
+                if not any(tracked_dir.iterdir()):
+                    (tracked_dir / ".gitkeep").write_text("", encoding="utf-8")
 
             self._ensure_gitignore()
 
@@ -784,8 +1031,11 @@ class AssistantHome:
             f"Persistent assistant home: `{self.root}` (auto-versioned in local Git; `/veto` reverts the last turn).",
             f"Reusable skills directory: `{self.skills_dir}` (`<name>/SKILL.md`, live-discovered automatically).",
             f"Helper scripts directory: `{self.bin_dir}` (on PATH; executable scripts run directly via bash).",
+            f"Unified mental map & linked topics: `{self.map_path}` and `{self.topics_dir}` (`[[topic-slug]]` links).",
             f"Daily journal directory: `{self.journal_dir}` (`YYYY-MM-DD.md`).",
             f"Autobiography log: `{self.autobiography_path}`.",
+            "",
+            format_host_capabilities(probe_host_capabilities(self.root)),
             "",
             "Episodic memory & versioning CLI (run via bash):",
             f"- `{cli_cmd} search \"<query>\" [--limit N] [--since YYYY-MM-DD] [--session <id>] [--json]`",
@@ -810,7 +1060,8 @@ class AssistantHome:
             "Scheduler, notifications, ideas & reflection CLI (run via bash):",
             f"- `{c_cli_cmd} add --name '...' (--cron '...' | --every N | --at '<ISO>' | --webhook | --watch <path>) "
             "--prompt '...' [--check-cmd '...'] [--target worker|foreground|notify] [--paused] [--json]`",
-            f"- `{c_cli_cmd} list|show|enable|disable|delete|run|budget|install-reflection ... [--json]`",
+            f"- `{c_cli_cmd} list|show|enable|disable|delete|run|budget|"
+            "install-reflection|install-living ... [--json]`",
             f"- `{n_cli_cmd} \"<message>\" [--platform <p>] [--chat <id>] [--json]`",
             f"- `{i_cli_cmd} add|list|show|update|done|dismiss ... [--json]`",
             f"- `{r_cli_cmd} --tier light|daily|weekly [--dry-run] [--json]`",
@@ -821,6 +1072,7 @@ class AssistantHome:
         for label, path, limit in (
             ("SELF.md", self.self_path, max_file_chars),
             ("USER.md", self.user_path, max_file_chars),
+            ("MAP.md", self.map_path, max_file_chars),
             ("MEMORY.md", self.memory_path, max_memory_chars),
         ):
             if path.is_file():

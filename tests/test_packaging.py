@@ -127,7 +127,7 @@ def test_update_uses_the_installer(tmp_path):
     pkg = tmp_path / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
     pkg.parent.mkdir(parents=True)
     pip = [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall"]
-    assert cli.update_command(tmp_path, pkg) == pip + ["git+https://github.com/microsoft/FreeHand"]
+    assert cli.update_command(tmp_path, pkg) == pip + ["git+https://github.com/22-ai-00/FreeHand-wx"]
     (tmp_path / "pipx_metadata.json").write_text("{}")
     assert cli.update_command(tmp_path, pkg) == ["pipx", "upgrade", "freehand-ai"]
     (tmp_path / "uv-receipt.toml").write_text("")
@@ -156,7 +156,6 @@ def test_install_sh_says_how_to_reach_freehand_when_its_directory_is_not_on_path
 
 
 def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path):
-    # Freehand is not on PyPI yet, so the one-line install must not ask uv for a package it cannot find there.
     import os
     import subprocess
     fake = tmp_path / "fake-bin"
@@ -167,10 +166,17 @@ def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path
     uv.chmod(0o755)
     script = Path(__file__).resolve().parents[1] / "install.sh"
     env = {k: v for k, v in os.environ.items() if k != "FREEHAND_INSTALL_SPEC"}
-    run = lambda **extra: subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True, check=True,
-                                         env={**env, "PATH": f"{fake}:/usr/bin:/bin", **extra})
-    run()
-    assert "tool install --upgrade --python 3.12 git+https://github.com/microsoft/FreeHand" in log.read_text()
+    run = lambda *args, **extra: subprocess.run(["/bin/sh", str(script), *args], capture_output=True, text=True,
+                                                check=True, env={**env, "PATH": f"{fake}:/usr/bin:/bin", **extra})
+    run("--github")
+    assert "tool install --force freehand-ai[feishu] @ git+https://github.com/22-ai-00/FreeHand-wx.git" in (
+        log.read_text()
+    )
+    log.unlink()
+    run("--github", "--no-feishu")
+    assert "tool install --force git+https://github.com/22-ai-00/FreeHand-wx.git" in log.read_text()
     log.unlink()
     run(FREEHAND_INSTALL_SPEC=str(tmp_path / "checkout"))
-    assert f"tool install --upgrade --python 3.12 {tmp_path / 'checkout'}" in log.read_text()
+    assert f"tool install --force {tmp_path / 'checkout'}[feishu]" in log.read_text()
+    dry = run("--dry-run", "--editable", "--no-feishu")
+    assert "--editable" in dry.stdout and "[feishu]" not in dry.stdout

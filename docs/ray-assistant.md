@@ -3,15 +3,23 @@
 FreeHand-wx adds a minimalist, local-first persistent assistant layer anchored at `~/.ray-fh`
 (overridable via `FREEHAND_ASSISTANT_HOME`), keeping upstream `~/.freehand` and the core runtime untouched.
 
+Install with `./install.sh` (or `uv tool install --force "freehand-ai[feishu] @ git+https://github.com/22-ai-00/FreeHand-wx.git"`),
+which provides both `freehand-wx` and `freehand` commands with Feishu WebSocket support (`[feishu]` extra) enabled by default.
+
 ## Quick Overview
 
 - **Persistent Daemon & Gateway**: always-on loopback Hub (`127.0.0.1:18790` by default) hosting the canonical
   assistant session (`主生命流 · Ray`), Feishu WebSocket / Telegram / Local messaging adapters, background workers,
   and the proactive scheduler.
-- **Portable Memory Home (`~/.ray-fh`)**: `SELF.md`, `USER.md`, `MEMORY.md`, `AUTOBIOGRAPHY.md`, `journal/`,
-  `skills/`, `bin/` — auto-versioned in a local Git repo with 1-turn `/veto` rollback. Runtime DBs (`*.sqlite`),
-  tokens, `channels.json`, `daemon.json`, `assistant.json`, and `reflection.json` are excluded via `.gitignore`
-  and defense-in-depth unstaging.
+- **Portable Memory Home (`~/.ray-fh`)**: `SELF.md`, `USER.md`, `MAP.md`, `topics/`, `MEMORY.md`,
+  `AUTOBIOGRAPHY.md`, `journal/`, `skills/` (4 pre-seeded starter skills: `problem-solving`, `browser-control`,
+  `desktop-control`, `skill-learning`), and `bin/` — auto-versioned in a local Git repo with 1-turn `/veto`
+  rollback. Runtime DBs (`*.sqlite`), tokens, `channels.json`, `daemon.json`, `assistant.json`, and
+  `reflection.json` are excluded via `.gitignore` and defense-in-depth unstaging.
+- **Unified Context & Auto-Recall**: startup `<assistant-context>` includes a read-only host capability probe
+  (OS/GUI, `cua-driver`, browser/Playwright MCP, host tools) plus `MAP.md`. Each incoming canonical turn runs
+  prompt-cache-safe auto-recall over `episodes.sqlite` FTS5 and 1-hop `[[topic-slug]]` links across `topics/`,
+  stripping `<recalled-memory>` before persisting new episodes.
 - **Background Workers (`workers.sqlite`)**: non-blocking isolated FreeHand sessions with concurrency caps and
   coalesced `[worker-handback]` wakeup.
 - **Proactive Scheduler (`schedules.sqlite`) & Budget Guard (`budget.sqlite`)**: cron, one-shot, heartbeat,
@@ -69,8 +77,7 @@ freehand gateway service-config --platform linux --install
 Set credentials via environment variables (or `*_env` references in `~/.ray-fh/channels.json`):
 
 ```sh
-# Feishu (WebSocket long connection — requires optional `lark-oapi`)
-# Run with `uv run --with lark-oapi freehand daemon start` or install with `uv pip install lark-oapi`.
+# Feishu (WebSocket long connection — included in default `[feishu]` extra / ./install.sh)
 # In Feishu Open Platform: enable Bot capability, Event Subscription -> Long Connection (长连接),
 # and subscribe to `im.message.receive_v1` (plus `im:message` permissions).
 # Outbound Markdown replies render as schema 2.0 interactive cards with automatic plain-text fallback;
@@ -223,7 +230,8 @@ export FREEHAND_DAILY_AUTONOMOUS_MAX_RUNS=30      # default 30 (protects $0 loca
 ```
 
 When a cap trips, new autonomous LLM runs are recorded as `budget_exceeded` and at most one deduplicated daily
-notice is sent to the owner DM.
+notice is sent to the owner DM. At `>= 85%` of any cap (`wind_down=true`), speculative idle exploration and
+automatic light savoring pause while leaving headroom for remaining scheduled runs.
 
 ---
 
@@ -246,11 +254,17 @@ freehand reflect --tier weekly
 
 # Install paused-by-default daily (22:00) & weekly (Sun 10:00) reflection cron presets
 freehand cron install-reflection
+
+# Install turnkey living presets: idle-explore (30 min heartbeat w/ zero-cost check_cmd) + daily-reflection
+freehand cron install-living
+freehand cron install-living --enable
 ```
 
-Reflection updates `MEMORY.md`, `USER.md`, `AUTOBIOGRAPHY.md`, and `journal/YYYY-MM-DD.md`, advances its cursor
-in `~/.ray-fh/reflection.json` only on success, and auto-commits to `~/.ray-fh` Git so `/veto` reverts any
-unwanted edit in one step.
+Reflection updates `MEMORY.md`, `USER.md`, `MAP.md`, `topics/<slug>.md`, `AUTOBIOGRAPHY.md`, and
+`journal/YYYY-MM-DD.md`, advances its cursor in `~/.ray-fh/reflection.json` only on success, and auto-commits
+to `~/.ray-fh` Git so `/veto` reverts any unwanted edit in one step. After substantive canonical turns
+(default `min_turns=4`, `idle_s=600`, configurable via `assistant.json["savoring"]` or
+`FREEHAND_SAVORING_*` env vars), an automatic idle `light` savoring pass runs when budget is not in `wind_down`.
 
 ---
 

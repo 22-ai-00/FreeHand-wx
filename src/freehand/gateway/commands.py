@@ -37,7 +37,7 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
     bud = info.get("budget") or {}
     ideas = info.get("ideas") or {}
     rsi_info = info.get("rsi") or {}
-    bud_flag = " [TRIPPED]" if bud.get("tripped") else ""
+    bud_flag = " [TRIPPED]" if bud.get("tripped") else (" [WIND-DOWN]" if bud.get("wind_down") else "")
     lines = [
         f"Daemon: {'persistent' if getattr(hub, 'persistent', False) else 'ephemeral'}",
         f"Adapters: {summary['connected']}/{summary['total']} connected",
@@ -209,7 +209,7 @@ def _handle_cron(manager: Any, rest: str) -> str:
 
     if sub == "budget":
         bud = bt.status() if bt is not None else budget_mod.readonly_status()
-        flag = " [TRIPPED]" if bud.get("tripped") else ""
+        flag = " [TRIPPED]" if bud.get("tripped") else (" [WIND-DOWN]" if bud.get("wind_down") else "")
         return (
             f"Autonomous budget ({bud.get('day', 'today')}){flag}:\n"
             f"- Cost: ${float(bud.get('cost_usd') or 0):.4f} / ${float(bud.get('daily_max_cost_usd') or 0):.2f}\n"
@@ -271,7 +271,7 @@ def _handle_cron(manager: Any, rest: str) -> str:
 
     items = sm.list_schedules() if sm is not None else sched_mod.readonly_list()
     bud = bt.status() if bt is not None else budget_mod.readonly_status()
-    flag = " [TRIPPED]" if bud.get("tripped") else ""
+    flag = " [TRIPPED]" if bud.get("tripped") else (" [WIND-DOWN]" if bud.get("wind_down") else "")
     header = (
         f"Schedules ({sum(1 for s in items if s['enabled'])} enabled, "
         f"{sum(1 for s in items if not s['enabled'])} paused) · "

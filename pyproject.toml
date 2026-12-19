@@ -3,16 +3,15 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-# Published as freehand-ai because "freehand" is taken on PyPI; the command, the import package and the harness are
-# all called freehand.
+# Standalone living assistant & minimalist agent harness built on the single-bash philosophy.
 name = "freehand-ai"
 dynamic = ["version"]
-description = "An agent harness that leaves the decisions to the model, including what stays in its context."
+description = "FreeHand-wx: an always-on, self-evolving local personal assistant and minimalist coding harness."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
-authors = [{ name = "Microsoft Corporation" }]
-keywords = ["agent", "coding-agent", "llm", "cli", "chatgpt", "openai", "anthropic", "claude"]
+authors = [{ name = "FreeHand-wx Contributors" }, { name = "Microsoft Corporation" }]
+keywords = ["agent", "assistant", "autonomous", "coding-agent", "llm", "cli", "feishu", "telegram"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -34,14 +33,18 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/microsoft/FreeHand"
-Issues = "https://github.com/microsoft/FreeHand/issues"
+Homepage = "https://github.com/22-ai-00/FreeHand-wx"
+Repository = "https://github.com/22-ai-00/FreeHand-wx"
+Issues = "https://github.com/22-ai-00/FreeHand-wx/issues"
 
 [project.scripts]
 freehand = "freehand.cli:main"
+freehand-wx = "freehand.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyflakes>=3"]
+feishu = ["lark-oapi>=1.4"]
+all = ["lark-oapi>=1.4"]
 copilot = ["microsoft-copilot-sdk==2.0.6; python_version >= '3.11'"]
 vertex = ["google-auth[requests]>=2,<3"]
 

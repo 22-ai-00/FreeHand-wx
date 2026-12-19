@@ -820,18 +820,23 @@ class Controller:
         for _, data in images:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
+        turn_source = self._turn_source
         if not self.fresh:
             assistant_lifecycle.before_turn(self)
+        recall_block = assistant_lifecycle.prepare_turn_recall(self, asked, source=turn_source)
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
             extra = assistant_lifecycle.prepare_first_context(self.dir) or None
-            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names,
-                                         extra_blocks=extra) + text
+            prefix = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names,
+                                           extra_blocks=extra)
+            text = prefix + (f"{recall_block}\n\n" if recall_block else "") + text
             self.fresh = False
         elif self.mcp_refresh is not None:
-            text = self.mcp_refresh + "\n\n" + text
+            lead = f"{recall_block}\n\n" if recall_block else ""
+            text = lead + self.mcp_refresh + "\n\n" + text
+        elif recall_block:
+            text = f"{recall_block}\n\n{text}"
         self.mcp_refresh = None
-        turn_source = self._turn_source
         t0 = time.time()
         kept: dict[str, Any] | None = None
 

@@ -1383,6 +1383,11 @@ class Handler(BaseHTTPRequestHandler):
             return {"schedule": rec, "id": rec["id"]}
         if parts == ["api", "assistant", "schedules", "install-reflection"]:
             return hub.scheduler.install_reflection_presets()
+        if parts == ["api", "assistant", "schedules", "install-living"]:
+            res = hub.scheduler.install_living_presets(enable=data.get("enable") is True)
+            if res.get("enabled"):
+                hub.scheduler.start()
+            return res
         if len(parts) == 5 and parts[:3] == ["api", "assistant", "schedules"]:
             from freehand.assistant.scheduler import ScheduleError, ScheduleNotFoundError
             sched_id, action = parts[3], parts[4]

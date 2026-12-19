@@ -1,43 +1,171 @@
 #!/bin/sh
-# Install Freehand with uv, which also provides the Python it runs on; nothing else needs to be installed first.
+# Install FreeHand-wx (Ray / 文鳐) with uv.
 #
-#   curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
+# Local checkout:
+#   ./install.sh                  # installs with Feishu WS support ([feishu]) by default
+#   ./install.sh --editable       # editable install for local development
+#   ./install.sh --no-feishu      # omit optional lark-oapi dependency
 #
-# Freehand is built from its source on GitHub; it is not published on PyPI yet. FREEHAND_INSTALL_SPEC picks something
-# else to install, for example a local checkout. Run it again, or `freehand update`, to upgrade.
+# Directly from GitHub:
+#   curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
+#
+# Override the package source with FREEHAND_INSTALL_SPEC=<path-or-git-url>.
 set -eu
 
-spec="${FREEHAND_INSTALL_SPEC:-git+https://github.com/microsoft/FreeHand}"
-caller_path="$PATH"     # the PATH of the shell that ran this, which is where `freehand` is typed next
+REPO_URL="git+https://github.com/22-ai-00/FreeHand-wx.git"
+DIST_NAME="freehand-ai"
+WITH_FEISHU=1
+EDITABLE=0
+FORCE_GITHUB=0
+DRY_RUN=0
 
-if ! command -v uv >/dev/null 2>&1; then
-    echo "Installing uv (https://docs.astral.sh/uv/), which manages Freehand's Python environment..."
-    if command -v curl >/dev/null 2>&1; then
-        curl -LsSf https://astral.sh/uv/install.sh | sh
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO- https://astral.sh/uv/install.sh | sh
+usage() {
+    cat <<'EOF'
+Usage: install.sh [options]
+
+Options:
+  --feishu      Include Feishu WebSocket support (lark-oapi) [default]
+  --no-feishu   Skip optional Feishu WebSocket dependency
+  --editable    Install a local checkout in editable mode
+  --github      Install from GitHub instead of the current checkout
+  --dry-run     Print the resolved install command and exit
+  -h, --help    Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --feishu) WITH_FEISHU=1 ;;
+        --no-feishu) WITH_FEISHU=0 ;;
+        --editable) EDITABLE=1 ;;
+        --github) FORCE_GITHUB=1 ;;
+        --dry-run) DRY_RUN=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            echo "error: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+caller_path="${PATH:-}"
+spec="${FREEHAND_INSTALL_SPEC:-}"
+if [ -z "$spec" ]; then
+    if [ "$FORCE_GITHUB" -eq 1 ]; then
+        spec="$REPO_URL"
+    elif [ -f "$0" ]; then
+        script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+        if [ -f "$script_dir/pyproject.toml" ] && [ -f "$script_dir/src/freehand/__init__.py" ]; then
+            spec="$script_dir"
+        else
+            spec="$REPO_URL"
+        fi
     else
-        echo "error: neither curl nor wget is available to download uv" >&2
-        exit 1
+        spec="$REPO_URL"
     fi
-    PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$HOME/.cargo/bin:$PATH"
-    export PATH
 fi
 
-uv tool install --upgrade --python 3.12 "$spec"     # warns, with the fix, if the command directory is not on PATH
+is_remote=0
+case "$spec" in
+    git+*|http://*|https://*|ssh://*) is_remote=1 ;;
+esac
 
-bin_dir="$(uv tool dir --bin 2>/dev/null || echo "$HOME/.local/bin")"
+if [ "$EDITABLE" -eq 1 ] && [ "$is_remote" -eq 1 ]; then
+    echo "error: --editable requires a local checkout path, got: $spec" >&2
+    exit 2
+fi
+
+install_spec="$spec"
+if [ "$WITH_FEISHU" -eq 1 ]; then
+    case "$install_spec" in
+        *"["*"]"*) ;;
+        *)
+            if [ "$is_remote" -eq 1 ]; then
+                install_spec="${DIST_NAME}[feishu] @ ${spec}"
+            else
+                install_spec="${spec}[feishu]"
+            fi
+            ;;
+    esac
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$EDITABLE" -eq 1 ]; then
+        echo "uv tool install --force --editable \"$install_spec\""
+    else
+        echo "uv tool install --force \"$install_spec\""
+    fi
+    exit 0
+fi
+
+if ! command -v uv >/dev/null 2>&1; then
+    echo "error: uv is required to install FreeHand-wx." >&2
+    echo "Install uv first with:" >&2
+    echo "  curl -LsSf https://astral.sh/uv/install.sh | sh" >&2
+    exit 1
+fi
+
+if [ "$EDITABLE" -eq 1 ]; then
+    uv tool install --force --editable "$install_spec"
+else
+    uv tool install --force "$install_spec"
+fi
+
+bin_dir="$(uv tool dir --bin 2>/dev/null || echo "${XDG_BIN_HOME:-$HOME/.local/bin}")"
 echo
-echo "Freehand is installed. Next:"
+echo "FreeHand-wx installed into $bin_dir."
+
+if [ -x "$bin_dir/freehand-wx" ]; then
+    "$bin_dir/freehand-wx" --version || true
+fi
+if [ -x "$bin_dir/freehand" ]; then
+    "$bin_dir/freehand" --version || true
+fi
+
 case ":$caller_path:" in
     *":$bin_dir:"*) ;;
     *)
-        # uv's own installer adds the directory to the shell's startup files, which only new shells read
+        echo
         if [ -f "$bin_dir/env" ]; then
             echo "  . \"$bin_dir/env\"     # or open a new terminal: $bin_dir is not on this shell's PATH yet"
         else
-            echo "  uv tool update-shell   # then open a new terminal: $bin_dir is not on PATH yet"
-        fi ;;
+            echo "  uv tool update-shell   # then open a new terminal: $bin_dir is not on this shell's PATH yet"
+        fi
+        ;;
 esac
-echo "  freehand login      # Continue with ChatGPT (or an API key: freehand login openai | anthropic)"
-echo "  cd your/project && freehand"
+
+echo
+echo "Host capabilities check:"
+os_name="$(uname -s 2>/dev/null || echo unknown)"
+if [ "$os_name" = "Darwin" ]; then
+    echo "  - Desktop: macOS GUI available"
+elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    echo "  - Desktop: Linux GUI available"
+else
+    echo "  - Desktop: headless ($os_name)"
+fi
+if command -v cua-driver >/dev/null 2>&1 || [ -x "$HOME/.local/bin/cua-driver" ]; then
+    echo "  - Desktop control: cua-driver found"
+else
+    echo "  - Desktop control: cua-driver not installed (optional for native GUI automation)"
+fi
+browser_note=""
+if [ -d "/Applications/Google Chrome.app" ] || command -v google-chrome >/dev/null 2>&1 \
+    || command -v chromium >/dev/null 2>&1; then
+    browser_note="Chrome/Chromium found"
+else
+    browser_note="no Chrome/Chromium detected"
+fi
+if command -v npx >/dev/null 2>&1; then
+    browser_note="$browser_note; npx ready (add Playwright MCP with: freehand mcp add playwright --persistent -- npx -y @playwright/mcp@latest)"
+fi
+echo "  - Browser: $browser_note"
+
+echo
+echo "Quickstart (4 steps):"
+echo "  1. Configure a model:   freehand login   # or export FREEHAND_PROVIDER/API_BASE/API_KEY/MODEL"
+echo "  2. Messaging env vars:  export FEISHU_APP_ID=... FEISHU_APP_SECRET=...  # or TELEGRAM_BOT_TOKEN=..."
+echo "  3. Start 24x7 daemon:   freehand daemon start && freehand gateway service-config --install"
+echo "  4. Pair & live loop:    freehand gateway allow feishu <your-open-id> && freehand cron install-living --enable"

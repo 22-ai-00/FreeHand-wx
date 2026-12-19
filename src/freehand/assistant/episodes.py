@@ -229,6 +229,8 @@ def extract_turn_fields(items: list[dict[str, Any]], *, fallback_assistant: str 
             else:
                 raw_text = content if isinstance(content, str) else ""
             cleaned = export.user_text(raw_text)
+            if cleaned.startswith("<recalled-memory>") and "</recalled-memory>" in cleaned:
+                cleaned = cleaned.split("</recalled-memory>", 1)[1].strip()
             if cleaned and not cleaned.startswith("[harness]"):
                 user_parts.append(cleaned)
             continue
@@ -450,9 +452,16 @@ class EpisodeStore:
         limit: int = 10,
         since: str | float | int | None = None,
         session_id: str | None = None,
+        match_any: bool = False,
+        query_tokens: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Full-text BM25 search across CJK and English episodes with readable snippets."""
-        match_expr = build_fts_match(query)
+        if query_tokens is not None:
+            cleaned_tokens = [str(t).strip() for t in query_tokens if str(t).strip()]
+            joiner = " OR " if match_any else " AND "
+            match_expr = joiner.join('"' + t.replace('"', '""') + '"' for t in cleaned_tokens)
+        else:
+            match_expr = build_fts_match(query)
         if not match_expr:
             return []
         since_ts = parse_since(since)

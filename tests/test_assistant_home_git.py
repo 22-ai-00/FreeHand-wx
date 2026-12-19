@@ -29,10 +29,12 @@ def test_bootstrap_idempotent_and_gitignore_excludes_secrets(tmp_path):
     first = home.bootstrap()
     assert first["git_initialized"] is True
     assert first["bootstrap_commit"]
-    for name in ("SELF.md", "USER.md", "MEMORY.md", "AUTOBIOGRAPHY.md", ".gitignore"):
+    for name in ("SELF.md", "USER.md", "MEMORY.md", "AUTOBIOGRAPHY.md", "MAP.md", ".gitignore"):
         assert (home.root / name).is_file()
-    assert (home.skills_dir / ".gitkeep").is_file()
     assert (home.bin_dir / ".gitkeep").is_file()
+    assert (home.topics_dir / ".gitkeep").is_file()
+    for skill_name in ("problem-solving", "browser-control", "desktop-control", "skill-learning"):
+        assert (home.skills_dir / skill_name / "SKILL.md").is_file()
 
     # Customize files; re-bootstrap must not overwrite them.
     home.memory_path.write_text("# MEMORY\n- 2026-12-19: keep me\n", encoding="utf-8")
@@ -181,8 +183,9 @@ def test_assistant_skills_discovered_only_when_present(tmp_path):
     )
 
     found = session.skills(tmp_path, project=False)
-    assert [s["name"] for s in found] == ["wenyao-notes"]
-    assert found[0]["path"] == str(skill_file)
+    by_name = {s["name"]: s for s in found}
+    assert {"problem-solving", "browser-control", "desktop-control", "skill-learning", "wenyao-notes"} <= set(by_name)
+    assert by_name["wenyao-notes"]["path"] == str(skill_file)
     ctx = session.context_block(tmp_path, project=False)
     assert "wenyao-notes: Organize Ray field notes" in ctx
     assert "wenyao-notes" in [c["name"] for c in usercommands.available(tmp_path, project=False)]

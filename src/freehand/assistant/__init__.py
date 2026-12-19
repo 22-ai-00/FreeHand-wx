@@ -21,6 +21,7 @@ from freehand.assistant.home import (
     episodes_db_path,
     epochs_dir,
     existing_assistant_skills_dir,
+    format_host_capabilities,
     get_canonical_session_id,
     ideas_cli_command,
     ideas_db_path,
@@ -31,6 +32,7 @@ from freehand.assistant.home import (
     logs_dir,
     memory_cli_command,
     notify_cli_command,
+    probe_host_capabilities,
     reflect_cli_command,
     rotate_canonical_session,
     rsi_cli_command,
@@ -40,11 +42,13 @@ from freehand.assistant.home import (
     schedules_db_path,
     skills_dir,
     state_path,
+    topics_dir,
     worker_cli_command,
     workers_db_path,
     workspace_dir,
 )
 from freehand.assistant.ideas import IdeaStore
+from freehand.assistant.recall import build_recall_context, strip_recalled_memory
 from freehand.assistant.rolling import RollingConfig
 from freehand.assistant.rsi import RsiManager
 from freehand.assistant.scheduler import SchedulerManager
@@ -68,6 +72,7 @@ __all__ = [
     "attachments_dir",
     "bin_dir",
     "budget_db_path",
+    "build_recall_context",
     "channels_config_path",
     "cron_cli_command",
     "daemon_config_path",
@@ -77,6 +82,7 @@ __all__ = [
     "episodes_db_path",
     "epochs_dir",
     "existing_assistant_skills_dir",
+    "format_host_capabilities",
     "get_canonical_session_id",
     "ideas_cli_command",
     "ideas_db_path",
@@ -87,6 +93,7 @@ __all__ = [
     "logs_dir",
     "memory_cli_command",
     "notify_cli_command",
+    "probe_host_capabilities",
     "reflect_cli_command",
     "rotate_canonical_session",
     "rsi_cli_command",
@@ -96,6 +103,8 @@ __all__ = [
     "schedules_db_path",
     "skills_dir",
     "state_path",
+    "strip_recalled_memory",
+    "topics_dir",
     "worker_cli_command",
     "workers_db_path",
     "workspace_dir",

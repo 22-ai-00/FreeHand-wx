@@ -56,10 +56,15 @@ def _args(raw: str, known: dict[str, Any] | None = None) -> dict[str, Any]:
 
 def user_text(text: str) -> str:
     """A message as the person wrote it: without the project context Freehand put before the first one (only there;
-    a "</context>" inside a pasted text stays)."""
+    a "</context>" inside a pasted text stays), and without any leading auto-recall block."""
     if text.startswith("<context>"):
         text = text.split("</context>", 1)[1] if "</context>" in text else ""
-    return text.strip()
+    text = text.strip()
+    while text.startswith("<recalled-memory>"):
+        if "</recalled-memory>" not in text:
+            break
+        text = text.split("</recalled-memory>", 1)[1].strip()
+    return text
 
 
 OLD_TEXT_CUT = 4000                                    # before 0.1 the journal kept this many characters of a reply

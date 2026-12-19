@@ -24,6 +24,7 @@ from freehand.assistant import home as assistant_home
 DEFAULT_DAILY_MAX_COST_USD = 2.0
 DEFAULT_DAILY_MAX_TURNS = 80
 DEFAULT_DAILY_MAX_RUNS = 30
+WIND_DOWN_RATIO = 0.85
 
 _COUNTED_STATUSES = ("running", "completed", "failed", "canceled")
 
@@ -233,6 +234,22 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _wind_down_state(used_cost: float, used_turns: int, used_runs: int, cfg: BudgetConfig) -> tuple[bool, str]:
+    if used_cost >= cfg.daily_max_cost_usd or (
+        cfg.daily_max_cost_usd > 0 and used_cost + 1e-9 >= cfg.daily_max_cost_usd * WIND_DOWN_RATIO
+    ):
+        return True, "daily_max_cost_usd"
+    if used_turns >= cfg.daily_max_turns or (
+        cfg.daily_max_turns > 0 and used_turns >= cfg.daily_max_turns * WIND_DOWN_RATIO
+    ):
+        return True, "daily_max_turns"
+    if used_runs >= cfg.daily_max_runs or (
+        cfg.daily_max_runs > 0 and used_runs >= cfg.daily_max_runs * WIND_DOWN_RATIO
+    ):
+        return True, "daily_max_runs"
+    return False, ""
+
+
 def _build_snapshot(
     *,
     exists: bool,
@@ -247,6 +264,9 @@ def _build_snapshot(
     recent: list[dict[str, Any]],
 ) -> dict[str, Any]:
     tripped_by, reason = _trip_reason(used_cost, used_turns, used_runs, cfg)
+    wind_down, wind_down_by = _wind_down_state(used_cost, used_turns, used_runs, cfg)
+    if tripped_by:
+        wind_down, wind_down_by = True, tripped_by
     return {
         "exists": exists,
         "db_path": str(target),
@@ -261,6 +281,8 @@ def _build_snapshot(
         "remaining_cost_usd": max(0.0, round(cfg.daily_max_cost_usd - used_cost, 6)),
         "remaining_turns": max(0, cfg.daily_max_turns - used_turns),
         "remaining_runs": max(0, cfg.daily_max_runs - used_runs),
+        "wind_down": bool(wind_down),
+        "wind_down_by": wind_down_by,
         "tripped": bool(tripped_by),
         "tripped_by": tripped_by,
         "trip_reason": reason,
