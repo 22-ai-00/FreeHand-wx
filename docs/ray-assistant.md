@@ -69,7 +69,10 @@ freehand gateway service-config --platform linux --install
 Set credentials via environment variables (or `*_env` references in `~/.ray-fh/channels.json`):
 
 ```sh
-# Feishu (WebSocket long connection)
+# Feishu (WebSocket long connection — requires optional `lark-oapi`)
+# Run with `uv run --with lark-oapi freehand daemon start` or install with `uv pip install lark-oapi`.
+# In Feishu Open Platform: enable Bot capability, Event Subscription -> Long Connection (长连接),
+# and subscribe to `im.message.receive_v1` (plus `im:message` permissions).
 export FEISHU_APP_ID=...
 export FEISHU_APP_SECRET=...
 export FEISHU_DOMAIN=feishu   # or lark

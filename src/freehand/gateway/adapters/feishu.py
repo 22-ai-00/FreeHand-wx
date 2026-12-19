@@ -5,11 +5,15 @@ without installing `lark-oapi`; the SDK is imported lazily only when starting th
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import io
 import json
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from typing import Any, Callable
 
 from freehand.gateway.base import ReconnectLoop
@@ -19,6 +23,31 @@ from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, 
 
 MAX_MESSAGE_CHARS = 3800
 _MENTION_RE = re.compile(r"@_user_\d+\s*")
+_WS_LOOP_LOCK = threading.Lock()
+
+
+class FeishuApiError(RuntimeError):
+    """Raised when a Feishu Open Platform HTTP or WebSocket negotiation call fails."""
+
+    def __init__(self, msg: str, *, code: int | None = None) -> None:
+        super().__init__(msg)
+        self.code = code
+        self.msg = msg
+
+
+def _format_ws_error(exc: Exception) -> str:
+    code = getattr(exc, "code", None)
+    raw = str(exc).strip() or type(exc).__name__
+    detail = f"{type(exc).__name__} (code={code}): {raw}" if code is not None else f"{type(exc).__name__}: {raw}"
+    low = raw.lower()
+    if any(k in low for k in ("long connection", "长连接", "event", "subscription", "subscribe", "ws", "callback")):
+        return (
+            f"{detail} — enable Event Subscription -> Long Connection (长连接) "
+            "and subscribe to `im.message.receive_v1` in Feishu Open Platform."
+        )
+    if code in (10003, 10014, 10200, 1000040350, 1000040351) or "app_secret" in low or "invalid app" in low:
+        return f"{detail} — check FEISHU_APP_ID / FEISHU_APP_SECRET and app activation status."
+    return detail
 
 
 def extract_post_content(raw_json: dict[str, Any]) -> tuple[str, list[Attachment]]:
@@ -204,7 +233,14 @@ class FeishuAdapter(PlatformAdapter):
     max_message_chars = MAX_MESSAGE_CHARS
     supports_edit = False
 
-    def __init__(self, config: dict[str, Any] | None = None, *, client: Any = None, lark_module: Any = None) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any] | None = None,
+        *,
+        client: Any = None,
+        lark_module: Any = None,
+        opener: Any = None,
+    ) -> None:
         self.config = dict(config or {})
         self.app_id = resolve_secret(self.config, "app_id", "app_id_env")
         self.app_secret = resolve_secret(self.config, "app_secret", "app_secret_env")
@@ -214,11 +250,106 @@ class FeishuAdapter(PlatformAdapter):
         self.bot_open_id = str(self.config.get("bot_open_id") or "")
         self._client = client
         self._lark = lark_module
+        self._opener = opener or urllib.request.urlopen
+        self._tenant_token: str = ""
+        self._tenant_token_expires_at: float = 0.0
+        self._bot_info: dict[str, Any] = {}
         self._on_message: Callable[[InboundMessage], Any] | None = None
         self._loop: ReconnectLoop | None = None
         self._static_state = "stopped"
         self._static_error: str | None = None
         self._lock = threading.Lock()
+
+    def _base_url(self) -> str:
+        if self._lark is not None:
+            return self._domain_url(self._lark).rstrip("/")
+        if self.domain == "lark":
+            return "https://open.larksuite.com"
+        return "https://open.feishu.cn"
+
+    def _http_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        bearer: str = "",
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        url = f"{self._base_url()}{path}"
+        headers: dict[str, str] = {}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        if bearer:
+            headers["Authorization"] = f"Bearer {bearer}"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with self._opener(req, timeout=timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read().decode("utf-8", errors="replace")
+            code: int | None = None
+            msg = raw_err[:240] or str(exc)
+            try:
+                parsed_err = json.loads(raw_err)
+                if isinstance(parsed_err, dict):
+                    code = parsed_err.get("code")
+                    msg = str(parsed_err.get("msg") or msg)
+            except ValueError:
+                pass
+            raise FeishuApiError(f"Feishu HTTP {exc.code}: {msg}", code=code) from None
+        except (OSError, urllib.error.URLError) as exc:
+            raise FeishuApiError(f"Feishu request failed: {exc}") from None
+        try:
+            parsed = json.loads((raw or b"{}").decode("utf-8"))
+        except ValueError as exc:
+            raise FeishuApiError(f"Feishu returned invalid JSON: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise FeishuApiError("Feishu returned unexpected non-object JSON response.")
+        code_val = parsed.get("code")
+        if code_val not in (None, 0):
+            raise FeishuApiError(str(parsed.get("msg") or f"code={code_val}"), code=int(code_val))
+        return parsed
+
+    def get_tenant_access_token(self, *, force_refresh: bool = False) -> str:
+        """Fetch and cache the app's tenant_access_token via pure stdlib HTTP."""
+        if not self.app_id or not self.app_secret:
+            raise FeishuApiError("Feishu adapter requires app_id and app_secret.")
+        now = time.time()
+        with self._lock:
+            if not force_refresh and self._tenant_token and now < self._tenant_token_expires_at:
+                return self._tenant_token
+        data = self._http_json(
+            "POST",
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            body={"app_id": self.app_id, "app_secret": self.app_secret},
+        )
+        token = str(data.get("tenant_access_token") or "").strip()
+        if not token:
+            raise FeishuApiError("Feishu token response omitted tenant_access_token.")
+        try:
+            expire_s = float(data.get("expire") or 7200.0)
+        except (TypeError, ValueError):
+            expire_s = 7200.0
+        ttl = max(60.0, expire_s - 60.0)
+        with self._lock:
+            self._tenant_token = token
+            self._tenant_token_expires_at = time.time() + ttl
+        return token
+
+    def fetch_bot_info(self) -> dict[str, Any]:
+        """Fetch bot identity from GET /open-apis/bot/v3/info and populate bot_open_id when unset."""
+        token = self.get_tenant_access_token()
+        data = self._http_json("GET", "/open-apis/bot/v3/info", bearer=token)
+        bot = data.get("bot") if isinstance(data.get("bot"), dict) else {}
+        with self._lock:
+            self._bot_info = dict(bot)
+            open_id = str(bot.get("open_id") or "").strip()
+            if open_id and not self.bot_open_id:
+                self.bot_open_id = open_id
+        return dict(bot)
 
     def _load_lark(self) -> Any:
         if self._lark is not None:
@@ -271,16 +402,25 @@ class FeishuAdapter(PlatformAdapter):
 
     def status(self) -> dict[str, Any]:
         if self._loop is not None:
-            return self._loop.status()
+            st = self._loop.status()
+        else:
+            with self._lock:
+                st = {
+                    "platform": self.platform,
+                    "state": self._static_state,
+                    "error": self._static_error,
+                    "started_at": None,
+                    "last_event_at": None,
+                    "reconnects": 0,
+                }
         with self._lock:
-            return {
-                "platform": self.platform,
-                "state": self._static_state,
-                "error": self._static_error,
-                "started_at": None,
-                "last_event_at": None,
-                "reconnects": 0,
-            }
+            bot_name = str(self._bot_info.get("app_name") or "").strip()
+            bot_open_id = self.bot_open_id
+        if bot_name:
+            st["bot_name"] = bot_name
+        if bot_open_id:
+            st["bot_open_id"] = bot_open_id
+        return st
 
     def _download_resource(self, message_id: str, attachment: Attachment) -> None:
         if not attachment.url or not message_id or self._client is None:
@@ -333,20 +473,84 @@ class FeishuAdapter(PlatformAdapter):
     def _run_ws(self, stop_event: threading.Event, set_state: Callable[[str], None]) -> None:
         lark = self._load_lark()
         self._ensure_client()
+        if not self.bot_open_id or not self._bot_info:
+            try:
+                self.fetch_bot_info()
+            except FeishuApiError:
+                pass
         handler = (
             lark.EventDispatcherHandler.builder("", "")
             .register_p2_im_message_receive_v1(self._handle_raw_event)
             .build()
         )
-        ws_client = lark.ws.Client(
+        ws_mod = getattr(getattr(lark, "ws", None), "client", None)
+        ws_probe = lark.ws.Client
+        if not (hasattr(ws_probe, "_connect") and inspect.iscoroutinefunction(ws_probe._connect)):
+            ws_client = ws_probe(
+                self.app_id,
+                self.app_secret,
+                event_handler=handler,
+                domain=self._domain_url(lark),
+                auto_reconnect=False,
+            )
+            set_state("connected")
+            ws_client.start()
+            return
+
+        run_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(run_loop)
+        ws_client = ws_probe(
             self.app_id,
             self.app_secret,
             event_handler=handler,
             domain=self._domain_url(lark),
-            auto_reconnect=True,
+            auto_reconnect=False,
         )
-        set_state("connected")
-        ws_client.start()
+        prev_loop = None
+
+        async def _drive() -> None:
+            ping_task: asyncio.Task[Any] | None = None
+            try:
+                try:
+                    await ws_client._connect()
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(_format_ws_error(exc)) from None
+                if stop_event.is_set():
+                    return
+                set_state("connected")
+                if hasattr(ws_client, "_ping_loop"):
+                    ping_task = run_loop.create_task(ws_client._ping_loop())
+                while not stop_event.is_set():
+                    if getattr(ws_client, "_conn", None) is None:
+                        raise ConnectionError("Feishu WebSocket connection closed.")
+                    await asyncio.sleep(0.1)
+            finally:
+                if ping_task is not None:
+                    ping_task.cancel()
+                if hasattr(ws_client, "_disconnect"):
+                    try:
+                        await ws_client._disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
+                current = asyncio.current_task(loop=run_loop)
+                pending = [t for t in asyncio.all_tasks(loop=run_loop) if t is not current and not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+        # Hold for the full loop lifetime because lark_oapi's receive loop references module-global `ws_mod.loop`.
+        with _WS_LOOP_LOCK:
+            if ws_mod is not None and hasattr(ws_mod, "loop"):
+                prev_loop = ws_mod.loop
+                ws_mod.loop = run_loop
+            try:
+                run_loop.run_until_complete(_drive())
+            finally:
+                if ws_mod is not None and hasattr(ws_mod, "loop") and prev_loop is not None:
+                    ws_mod.loop = prev_loop
+                asyncio.set_event_loop(None)
+                run_loop.close()
 
     def _upload_image(self, lark: Any, client: Any, data: bytes) -> str | None:
         req = (

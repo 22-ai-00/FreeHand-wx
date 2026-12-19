@@ -8,9 +8,15 @@ import time
 import urllib.error
 from types import SimpleNamespace
 
-from freehand.gateway.adapters.feishu import FeishuAdapter, extract_post_content, parse_feishu_event
+from freehand.gateway.adapters.feishu import (
+    FeishuAdapter,
+    FeishuApiError,
+    extract_post_content,
+    parse_feishu_event,
+)
 from freehand.gateway.adapters.telegram import TelegramAdapter, encode_multipart_formdata, parse_telegram_update
 from freehand.gateway.types import Attachment, OutboundMessage
+import pytest
 
 
 def test_feishu_parse_text_post_image_file_mentions_and_filters():
@@ -173,6 +179,140 @@ def test_feishu_adapter_mocked_send_chunk_and_react():
     assert sum(1 for k, _ in calls if k == "create") >= 2
     assert any(k == "img" for k, _ in calls)
     assert adapter.react("oc_1", "om_orig", "THINKING") is True
+
+
+def test_feishu_token_cache_refresh_errors_and_bot_info():
+    calls = []
+
+    def fake_opener(req, timeout=15.0):
+        calls.append(req.full_url)
+        if req.full_url.endswith("/open-apis/auth/v3/tenant_access_token/internal"):
+            return _FakeResp(json.dumps({
+                "code": 0,
+                "msg": "ok",
+                "tenant_access_token": f"fake-tok-{len(calls)}",
+                "expire": 7200,
+            }).encode("utf-8"))
+        if req.full_url.endswith("/open-apis/bot/v3/info"):
+            return _FakeResp(json.dumps({
+                "code": 0,
+                "msg": "ok",
+                "bot": {"app_name": "lobe-test", "open_id": "ou_bot_123", "activate_status": 2},
+            }).encode("utf-8"))
+        raise urllib.error.HTTPError(req.full_url, 404, "not found", {}, None)
+
+    adapter = FeishuAdapter({"app_id": "a", "app_secret": "s"}, opener=fake_opener)
+    t1 = adapter.get_tenant_access_token()
+    t2 = adapter.get_tenant_access_token()
+    assert t1 == t2 and len(calls) == 1
+    t3 = adapter.get_tenant_access_token(force_refresh=True)
+    assert t3 != t1 and len(calls) == 2
+
+    bot = adapter.fetch_bot_info()
+    assert bot["app_name"] == "lobe-test"
+    assert adapter.bot_open_id == "ou_bot_123"
+    st = adapter.status()
+    assert st["bot_name"] == "lobe-test" and st["bot_open_id"] == "ou_bot_123"
+
+    # Non-zero code raises FeishuApiError with code attached.
+    def err_opener(req, timeout=15.0):
+        return _FakeResp(json.dumps({"code": 10014, "msg": "app secret invalid"}).encode("utf-8"))
+
+    bad = FeishuAdapter({"app_id": "a", "app_secret": "bad"}, opener=err_opener)
+    with pytest.raises(FeishuApiError) as exc_info:
+        bad.get_tenant_access_token()
+    assert exc_info.value.code == 10014 and "app secret invalid" in str(exc_info.value)
+
+
+def test_feishu_async_ws_lifecycle_error_formatting_and_restart():
+    import asyncio
+
+    # 1. Connect failure must NOT report "connected" and must format actionable diagnostics.
+    class _FakeWsFail:
+        def __init__(self, *args, **kwargs):
+            self._conn = None
+
+        async def _connect(self):
+            exc = RuntimeError("event subscription long connection disabled")
+            exc.code = 1000040350
+            raise exc
+
+        async def _disconnect(self):
+            self._conn = None
+
+    def _bot_ok(req, timeout=15.0):
+        if req.full_url.endswith("/tenant_access_token/internal"):
+            return _FakeResp(json.dumps({"code": 0, "tenant_access_token": "tok", "expire": 7200}).encode())
+        return _FakeResp(json.dumps({
+            "code": 0,
+            "bot": {"app_name": "lobe-mock", "open_id": "ou_mock", "activate_status": 2},
+        }).encode())
+
+    def _make_mock_lark(ws_cls):
+        ws_client_mod = SimpleNamespace(loop=None)
+        return SimpleNamespace(
+            FEISHU_DOMAIN="https://open.feishu.cn",
+            Client=SimpleNamespace(builder=lambda: SimpleNamespace(
+                app_id=lambda v: SimpleNamespace(
+                    app_secret=lambda v: SimpleNamespace(
+                        domain=lambda v: SimpleNamespace(build=lambda: SimpleNamespace())
+                    )
+                )
+            )),
+            EventDispatcherHandler=SimpleNamespace(builder=lambda a, b: SimpleNamespace(
+                register_p2_im_message_receive_v1=lambda fn: SimpleNamespace(build=lambda: object())
+            )),
+            ws=SimpleNamespace(Client=ws_cls, client=ws_client_mod),
+        )
+
+    fail_lark = _make_mock_lark(_FakeWsFail)
+    adapter = FeishuAdapter({"app_id": "a", "app_secret": "s"}, lark_module=fail_lark, opener=_bot_ok)
+    adapter.start(lambda m: None)
+    end = time.time() + 5.0
+    while time.time() < end and not adapter.status().get("error"):
+        time.sleep(0.05)
+    st = adapter.status()
+    assert st["state"] == "reconnecting"
+    assert "1000040350" in (st["error"] or "")
+    assert "Long Connection" in (st["error"] or "")
+    adapter.stop()
+    assert adapter.status()["state"] == "stopped"
+
+    # 2. Successful connect transitions to connected, stops fast, and restarts cleanly.
+    connects = []
+    disconnects = []
+
+    class _FakeWsOk:
+        def __init__(self, *args, **kwargs):
+            self._conn = None
+
+        async def _connect(self):
+            connects.append(1)
+            self._conn = object()
+
+        async def _ping_loop(self):
+            while True:
+                await asyncio.sleep(0.05)
+
+        async def _disconnect(self):
+            if self._conn is not None:
+                disconnects.append(1)
+            self._conn = None
+
+    ok_lark = _make_mock_lark(_FakeWsOk)
+    adapter2 = FeishuAdapter({"app_id": "a", "app_secret": "s"}, lark_module=ok_lark, opener=_bot_ok)
+    for expected in (1, 2):
+        adapter2.start(lambda m: None)
+        end2 = time.time() + 5.0
+        while time.time() < end2 and adapter2.status()["state"] != "connected":
+            time.sleep(0.05)
+        assert adapter2.status()["state"] == "connected"
+        assert len(connects) == expected
+        t0 = time.monotonic()
+        adapter2.stop()
+        assert time.monotonic() - t0 < 2.0
+        assert adapter2.status()["state"] == "stopped"
+        assert len(disconnects) == expected
 
 
 def test_telegram_parse_updates_and_multipart():
