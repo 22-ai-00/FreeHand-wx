@@ -249,12 +249,14 @@ class Hub:
         self.gateway: Any = None
         from freehand.assistant.budget import BudgetTracker
         from freehand.assistant.ideas import IdeaStore
+        from freehand.assistant.rsi import RsiManager
         from freehand.assistant.scheduler import SchedulerManager
         from freehand.assistant.workers import WorkerManager
         self.budget = BudgetTracker()
         self.ideas = IdeaStore()
         self.workers = WorkerManager(self)
         self.scheduler = SchedulerManager(self, budget=self.budget)
+        self.rsi = RsiManager(self, budget=self.budget)
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
         self.html_previews = HTMLPreviews()
@@ -966,6 +968,17 @@ class Handler(BaseHTTPRequestHandler):
                        "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid(),
                        "persistent": hub.persistent,
                        "gateway": hub.gateway.summary() if hub.gateway is not None else None})
+        elif parts == ["api", "health"]:
+            self.json({
+                "ok": True,
+                "status": "ok",
+                "version": __version__,
+                "build": hub.build,
+                "pid": os.getpid(),
+                "persistent": hub.persistent,
+                "busy": hub.busy() or hub.workbench.terminals_running(),
+                "gateway": hub.gateway.summary() if hub.gateway is not None else None,
+            })
         elif parts == ["api", "assistant"]:
             self.json(hub.assistant_summary())
         elif parts == ["api", "assistant", "workers"]:
@@ -1017,6 +1030,25 @@ class Handler(BaseHTTPRequestHandler):
             except IdeaError as exc:
                 raise ApiError(400, str(exc)) from None
             self.json({"ideas": items, "count": len(items), "summary": hub.ideas.readonly_summary(limit=5)})
+        elif parts == ["api", "assistant", "rsi"]:
+            from freehand.assistant.rsi import RsiError
+            raw_limit = query.get("limit") or "30"
+            limit = int(raw_limit) if raw_limit.isdigit() else 30
+            try:
+                items = hub.rsi.list_experiments(status=query.get("status") or "all", limit=limit)
+            except RsiError as exc:
+                raise ApiError(400, str(exc)) from None
+            self.json({"experiments": items, "count": len(items), "summary": hub.rsi.readonly_summary(limit=5)})
+        elif parts == ["api", "assistant", "rsi", "status"]:
+            self.json(hub.rsi.status())
+        elif len(parts) == 4 and parts[:3] == ["api", "assistant", "rsi"]:
+            from freehand.assistant.rsi import RsiError, RsiNotFoundError
+            try:
+                self.json({"experiment": hub.rsi.get_experiment(parts[3])})
+            except RsiNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except RsiError as exc:
+                raise ApiError(400, str(exc)) from None
         elif parts == ["api", "gateway", "status"]:
             if hub.gateway is not None:
                 self.json(hub.gateway.status())
@@ -1424,6 +1456,63 @@ class Handler(BaseHTTPRequestHandler):
             except IdeaError as exc:
                 raise ApiError(400, str(exc)) from None
             return {"idea": rec, "id": rec["id"]}
+        if parts == ["api", "assistant", "rsi", "run"]:
+            from freehand.assistant.rsi import RsiError
+            try:
+                return hub.rsi.run_experiment(
+                    str(data.get("hypothesis") or ""),
+                    repo_path=data.get("repo_path") or data.get("repo"),
+                    mode=data.get("mode"),
+                    source=str(data.get("source") or "manual"),
+                    eval_cmd=str(data.get("eval_cmd") or ""),
+                    model=data.get("model"),
+                    provider=data.get("provider"),
+                    max_turns=data.get("max_turns"),
+                    max_cost_usd=data.get("max_cost_usd"),
+                    allow_protected=data.get("allow_protected") is True,
+                    no_restart=data.get("no_restart") is True,
+                    wait=data.get("wait") is True,
+                    timeout=float(data.get("timeout") or 300.0),
+                )
+            except (RsiError, ValueError) as exc:
+                raise ApiError(400, str(exc)) from None
+        if parts == ["api", "assistant", "rsi", "veto"]:
+            from freehand.assistant.rsi import RsiError
+            try:
+                return hub.rsi.veto_last_code_change(
+                    repo_path=data.get("repo_path") or data.get("repo"),
+                    dry_run=data.get("dry_run") is True,
+                    no_restart=data.get("no_restart") is True,
+                    health_timeout_s=float(data.get("timeout") or 30.0),
+                    detach=(data.get("detach", True) is not False and data.get("dry_run") is not True
+                            and data.get("no_restart") is not True),
+                )
+            except (RsiError, ValueError) as exc:
+                raise ApiError(400, str(exc)) from None
+        if len(parts) == 5 and parts[:3] == ["api", "assistant", "rsi"]:
+            from freehand.assistant.rsi import RsiError, RsiNotFoundError
+            exp_id, action = parts[3], parts[4]
+            try:
+                if action == "verify":
+                    return hub.rsi.verify_experiment(
+                        exp_id,
+                        eval_cmd=str(data.get("eval_cmd") or ""),
+                        allow_protected=data.get("allow_protected") is True,
+                    )
+                if action == "promote":
+                    return hub.rsi.promote_experiment(
+                        exp_id,
+                        no_restart=data.get("no_restart") is True,
+                        health_timeout_s=float(data.get("timeout") or 30.0),
+                        health_cmd=str(data.get("health_cmd") or ""),
+                        detach=(data.get("detach", True) is not False and data.get("no_restart") is not True),
+                    )
+                if action == "reject":
+                    return hub.rsi.reject_experiment(exp_id, reason=str(data.get("reason") or ""))
+            except RsiNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except (RsiError, ValueError) as exc:
+                raise ApiError(400, str(exc)) from None
         if len(parts) >= 3 and parts[:2] == ["api", "gateway"]:
             from freehand.gateway.security import ChannelStore
             store = hub.gateway.store if hub.gateway is not None else ChannelStore()

@@ -73,6 +73,8 @@ Set credentials via environment variables (or `*_env` references in `~/.ray-fh/c
 # Run with `uv run --with lark-oapi freehand daemon start` or install with `uv pip install lark-oapi`.
 # In Feishu Open Platform: enable Bot capability, Event Subscription -> Long Connection (长连接),
 # and subscribe to `im.message.receive_v1` (plus `im:message` permissions).
+# Outbound Markdown replies render as schema 2.0 interactive cards with automatic plain-text fallback;
+# reaction events are handled quietly; transient progress stubs are patched in place and deleted on reply.
 export FEISHU_APP_ID=...
 export FEISHU_APP_SECRET=...
 export FEISHU_DOMAIN=feishu   # or lark
@@ -261,3 +263,39 @@ unwanted edit in one step.
 - **Instant rollback**: every turn and reflection commits tracked edits under `~/.ray-fh` (`SELF.md`, `USER.md`,
   `MEMORY.md`, `AUTOBIOGRAPHY.md`, `journal/`, `skills/`, `bin/`). Run `/veto` or `freehand memory veto` to
   undo the latest commit cleanly.
+
+---
+
+## 11. Level 3 Code-Level RSI (`freehand rsi`, Watchdog & `/veto-code`)
+
+FreeHand-wx includes a minimalist, stdlib-only Level 3 code-level self-improvement loop anchored at
+`~/.ray-fh/rsi.sqlite` (ledger), `~/.ray-fh/rsi-state.json`, and `~/.ray-fh/rsi-worktrees/` (all gitignored):
+
+- **Default `auto` mode**: maximum autonomy with zero approval popups (`FREEHAND_RSI_MODE=confirm` or
+  `assistant.json["rsi"]["mode"] = "confirm"` opts into manual promotion approval).
+- **Hard invariants before promotion**: edits happen in an isolated git worktree on branch `rsi/<exp_id>`,
+  cannot touch protected files (`src/freehand/runtime/`, `src/freehand/prompt.md`, `gateway/security.py`,
+  `assistant/budget.py`, `assistant/rsi.py`, `assistant/watchdog.py`, `pyproject.toml`, `uv.lock`,
+  `CHANGELOG.md`) unless `--allow-protected` is explicitly passed, and pass a secret-leak diff scanner plus
+  `py_compile`, imports, `pyflakes`, `node --check`, targeted `pytest`, and optional `--eval-cmd`.
+- **External Watchdog (`python -m freehand.assistant.watchdog`)**: merges the verified candidate onto the live
+  branch, restarts the daemon outside the daemon process, and probes `/api/health` + `/api/gateway/status`.
+  If startup or the health probe fails, Watchdog automatically executes `git reset --hard <rollback_commit>`,
+  restarts on the stable commit, marks the experiment `rolled_back`, and alerts the owner.
+
+```sh
+freehand rsi run "Add compact summary formatting helper with unit test" --wait
+freehand rsi run "Optimize parser" --mode confirm --eval-cmd "pytest -q tests/test_parser.py"
+freehand rsi list
+freehand rsi show <id>
+freehand rsi verify <id>
+freehand rsi promote <id>
+freehand rsi reject <id> --reason "Not needed"
+freehand rsi status
+freehand rsi veto --dry-run
+freehand rsi veto
+```
+
+In gateway chats, use `/rsi`, `/rsi run <hypothesis>`, `/rsi promote <id>`, `/rsi reject <id>`, `/rsi veto`,
+or `/veto-code`.
+

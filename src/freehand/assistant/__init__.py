@@ -33,6 +33,10 @@ from freehand.assistant.home import (
     notify_cli_command,
     reflect_cli_command,
     rotate_canonical_session,
+    rsi_cli_command,
+    rsi_db_path,
+    rsi_state_path,
+    rsi_worktrees_dir,
     schedules_db_path,
     skills_dir,
     state_path,
@@ -42,6 +46,7 @@ from freehand.assistant.home import (
 )
 from freehand.assistant.ideas import IdeaStore
 from freehand.assistant.rolling import RollingConfig
+from freehand.assistant.rsi import RsiManager
 from freehand.assistant.scheduler import SchedulerManager
 from freehand.assistant.workers import WorkerManager
 
@@ -54,6 +59,7 @@ __all__ = [
     "EpisodeStore",
     "IdeaStore",
     "RollingConfig",
+    "RsiManager",
     "SchedulerManager",
     "WorkerManager",
     "assistant_home",
@@ -83,6 +89,10 @@ __all__ = [
     "notify_cli_command",
     "reflect_cli_command",
     "rotate_canonical_session",
+    "rsi_cli_command",
+    "rsi_db_path",
+    "rsi_state_path",
+    "rsi_worktrees_dir",
     "schedules_db_path",
     "skills_dir",
     "state_path",

@@ -1933,6 +1933,195 @@ def cmd_reflect(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+def cmd_rsi(args: argparse.Namespace) -> int:
+    """Manage Level 3 code-level RSI experiments, Watchdog promotion, and /veto-code rollback."""
+    import urllib.parse
+
+    from freehand.assistant import rsi as rsi_mod
+    from freehand.attach import AttachError, discover_hub
+
+    action = getattr(args, "action", None) or "list"
+    as_json = bool(getattr(args, "json", False))
+
+    def _try_hub():
+        try:
+            return discover_hub()
+        except AttachError:
+            return None
+
+    rm = rsi_mod.RsiManager(None)
+    try:
+        if action == "run":
+            client = _try_hub()
+            payload = {
+                "hypothesis": args.hypothesis,
+                "repo_path": str(Path(args.repo).expanduser().resolve()) if args.repo else None,
+                "mode": args.mode,
+                "source": args.source,
+                "eval_cmd": args.eval_cmd or "",
+                "model": args.model,
+                "provider": args.provider,
+                "max_turns": args.max_turns,
+                "max_cost_usd": args.max_cost,
+                "allow_protected": bool(args.allow_protected),
+                "no_restart": bool(args.no_restart),
+                "wait": bool(args.wait),
+                "timeout": float(args.timeout),
+            }
+            if client is not None and not args.no_restart:
+                res = client.request(
+                    "/api/assistant/rsi/run",
+                    payload,
+                    timeout=max(30.0, float(args.timeout) + 30.0),
+                )
+            else:
+                res = rm.run_experiment(
+                    args.hypothesis,
+                    repo_path=payload["repo_path"],
+                    mode=args.mode,
+                    source=args.source,
+                    eval_cmd=payload["eval_cmd"],
+                    model=args.model,
+                    provider=args.provider,
+                    max_turns=args.max_turns,
+                    max_cost_usd=args.max_cost,
+                    allow_protected=bool(args.allow_protected),
+                    no_restart=bool(args.no_restart),
+                    wait=True,
+                    timeout=float(args.timeout),
+                )
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                exp = res.get("experiment") or {}
+                print(f"RSI {exp.get('id')} [{exp.get('status')}] — {exp.get('hypothesis')}")
+                if exp.get("candidate_commit"):
+                    print(f"Candidate: {exp['candidate_commit'][:8]} (base {exp['base_commit'][:8]})")
+                if exp.get("error"):
+                    print(f"Error: {exp['error']}")
+            return 0 if (res.get("experiment") or {}).get("status") not in ("failed", "rejected", "rolled_back") else 1
+
+        if action == "list":
+            items = rm.list_experiments(status=args.status, limit=args.limit)
+            summary = rm.readonly_summary(limit=5)
+            data = {"experiments": items, "count": len(items), "summary": summary}
+            if as_json:
+                print(json.dumps(data, indent=2, ensure_ascii=False))
+                return 0
+            print(
+                f"RSI ({summary['mode']}): {summary['promoted']} promoted, "
+                f"{summary['awaiting_confirm']} awaiting, {summary['rolled_back']} rolled back"
+            )
+            if not items:
+                print("(none)")
+                return 0
+            for e in items:
+                cand = f" {e['candidate_commit'][:8]}" if e.get("candidate_commit") else ""
+                print(f"  {e['id']}  [{e['status']}]{cand}  {e['hypothesis'][:80]}")
+            return 0
+
+        if action == "show":
+            rec = rm.get_experiment(args.id)
+            if as_json:
+                print(json.dumps(rec, indent=2, ensure_ascii=False))
+                return 0
+            print(f"RSI {rec['id']} [{rec['status']}] mode={rec['mode']} source={rec['source']}")
+            print(f"Hypothesis: {rec['hypothesis']}")
+            print(f"Repo: {rec['repo_path']}")
+            print(f"Base: {rec['base_commit'][:8]}  Candidate: {(rec['candidate_commit'] or '')[:8] or '-'}")
+            if rec.get("rollback_commit"):
+                print(f"Rollback: {rec['rollback_commit'][:8]}")
+            if rec.get("summary"):
+                print(f"Summary: {rec['summary']}")
+            if rec.get("error"):
+                print(f"Error: {rec['error']}")
+            return 0
+
+        if action == "verify":
+            res = rm.verify_experiment(
+                args.id,
+                eval_cmd=args.eval_cmd or "",
+                allow_protected=bool(args.allow_protected),
+            )
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                exp = res["experiment"]
+                print(f"RSI {exp['id']} verify -> {exp['status']}" + (f": {exp['error']}" if exp.get("error") else ""))
+            return 0 if res["verification"]["ok"] else 1
+
+        if action == "promote":
+            res = rm.promote_experiment(
+                args.id,
+                no_restart=bool(args.no_restart),
+                health_timeout_s=float(args.timeout),
+                health_cmd=args.health_cmd or "",
+                detach=False,
+            )
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(f"RSI {res.get('exp_id', args.id)} -> {res.get('status')}"
+                      + (f": {res['error']}" if res.get("error") else ""))
+            return 0 if res.get("ok") else 1
+
+        if action == "reject":
+            client = _try_hub()
+            if client is not None:
+                res = client.request(
+                    f"/api/assistant/rsi/{urllib.parse.quote(args.id, safe='')}/reject",
+                    {"reason": args.reason or ""},
+                )
+            else:
+                res = rm.reject_experiment(args.id, reason=args.reason or "")
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(f"Rejected RSI {res['experiment']['id']}.")
+            return 0
+
+        if action == "veto":
+            res = rm.veto_last_code_change(
+                repo_path=args.repo,
+                dry_run=bool(args.dry_run),
+                no_restart=bool(args.no_restart),
+                health_timeout_s=float(args.timeout),
+                detach=False,
+            )
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            elif not res.get("ok"):
+                print(str(res.get("error") or "veto-code failed."), file=sys.stderr)
+            else:
+                verb = "Would revert" if args.dry_run else "Reverted"
+                print(
+                    f"{verb} RSI {res.get('exp_id')} "
+                    f"({str(res.get('reverted_commit') or '')[:8]} -> {str(res.get('rollback_commit') or '')[:8]})."
+                )
+            return 0 if res.get("ok") else 1
+
+        if action == "status":
+            st = rm.status()
+            if as_json:
+                print(json.dumps(st, indent=2, ensure_ascii=False))
+                return 0
+            print(f"RSI mode: {st['mode']}")
+            print(
+                f"Experiments: {st['promoted']} promoted, {st['awaiting_confirm']} awaiting, "
+                f"{st['running']} active, {st['rolled_back']} rolled back, {st['rejected']} rejected"
+            )
+            if st.get("latest_promoted"):
+                lp = st["latest_promoted"]
+                print(f"Latest promoted: {lp['id']} ({lp['candidate_commit'][:8]}) — {lp['hypothesis'][:80]}")
+            return 0
+    except (rsi_mod.RsiError, AttachError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+        return 1
+
+    print(f"Unknown rsi action {action!r}", file=sys.stderr)
+    return 2
+
+
 def _dir_bytes(path: Path) -> int:
     total = 0
     if not path.exists():
@@ -2500,6 +2689,54 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--home", default=None, help="override assistant home path")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_reflect)
+    p = sub.add_parser("rsi", help="Level 3 code-level self-improvement experiments, Watchdog, and /veto-code")
+    p.set_defaults(func=cmd_rsi)
+    rp = p.add_subparsers(dest="action")
+    ra = rp.add_parser("run", help="run an isolated RSI experiment in a git worktree")
+    ra.add_argument("hypothesis")
+    ra.add_argument("--repo", default=None)
+    ra.add_argument("--mode", default=None, choices=["auto", "confirm"])
+    ra.add_argument("--source", default="manual")
+    ra.add_argument("--eval-cmd", default="")
+    ra.add_argument("--model", default=None)
+    ra.add_argument("--provider", default=None, choices=list(providers.PROVIDERS))
+    ra.add_argument("--max-turns", type=int, default=None)
+    ra.add_argument("--max-cost", type=float, default=None)
+    ra.add_argument("--allow-protected", action="store_true")
+    ra.add_argument("--no-restart", action="store_true")
+    ra.add_argument("--wait", action="store_true")
+    ra.add_argument("--timeout", type=float, default=300.0)
+    ra.add_argument("--json", action="store_true")
+    ra = rp.add_parser("list", help="list RSI experiments")
+    ra.add_argument("--status", default="all")
+    ra.add_argument("--limit", type=int, default=30)
+    ra.add_argument("--json", action="store_true")
+    ra = rp.add_parser("show", help="show details for one RSI experiment")
+    ra.add_argument("id")
+    ra.add_argument("--json", action="store_true")
+    ra = rp.add_parser("verify", help="re-run invariant and objective verification checks on a worktree")
+    ra.add_argument("id")
+    ra.add_argument("--eval-cmd", default="")
+    ra.add_argument("--allow-protected", action="store_true")
+    ra.add_argument("--json", action="store_true")
+    ra = rp.add_parser("promote", help="promote a verified RSI experiment via external Watchdog")
+    ra.add_argument("id")
+    ra.add_argument("--no-restart", action="store_true")
+    ra.add_argument("--health-cmd", default="")
+    ra.add_argument("--timeout", type=float, default=30.0)
+    ra.add_argument("--json", action="store_true")
+    ra = rp.add_parser("reject", help="reject an RSI experiment and remove its worktree")
+    ra.add_argument("id")
+    ra.add_argument("--reason", default="")
+    ra.add_argument("--json", action="store_true")
+    ra = rp.add_parser("veto", help="revert the latest promoted RSI code commit (/veto-code)")
+    ra.add_argument("--repo", default=None)
+    ra.add_argument("--dry-run", action="store_true")
+    ra.add_argument("--no-restart", action="store_true")
+    ra.add_argument("--timeout", type=float, default=30.0)
+    ra.add_argument("--json", action="store_true")
+    ra = rp.add_parser("status", help="show RSI mode, counts, and watchdog state")
+    ra.add_argument("--json", action="store_true")
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")

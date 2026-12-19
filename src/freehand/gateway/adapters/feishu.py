@@ -24,6 +24,24 @@ from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, 
 MAX_MESSAGE_CHARS = 3800
 _MENTION_RE = re.compile(r"@_user_\d+\s*")
 _WS_LOOP_LOCK = threading.Lock()
+_MARKDOWN_RE = re.compile(
+    r"(```|`[^`\n]+`|^\s{0,3}#{1,6}\s+|^\s*(?:[-*+]|\d+\.)\s+|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?://|^\s*>\s+)",
+    re.MULTILINE,
+)
+
+
+def has_markdown_formatting(text: str) -> bool:
+    """True when *text* uses Markdown syntax that benefits from Feishu interactive card rendering."""
+    return bool(text and _MARKDOWN_RE.search(text))
+
+
+def build_markdown_card(text: str) -> dict[str, Any]:
+    """Build a Feishu schema 2.0 interactive card containing a single markdown element."""
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True},
+        "body": {"elements": [{"tag": "markdown", "content": text}]},
+    }
 
 
 class FeishuApiError(RuntimeError):
@@ -231,7 +249,7 @@ class FeishuAdapter(PlatformAdapter):
 
     platform = "feishu"
     max_message_chars = MAX_MESSAGE_CHARS
-    supports_edit = False
+    supports_edit = True
 
     def __init__(
         self,
@@ -258,6 +276,8 @@ class FeishuAdapter(PlatformAdapter):
         self._loop: ReconnectLoop | None = None
         self._static_state = "stopped"
         self._static_error: str | None = None
+        self._progress_ids: dict[str, list[str]] = {}
+        self._deleted_ids: list[str] = []
         self._lock = threading.Lock()
 
     def _base_url(self) -> str:
@@ -478,11 +498,16 @@ class FeishuAdapter(PlatformAdapter):
                 self.fetch_bot_info()
             except FeishuApiError:
                 pass
-        handler = (
+        builder = (
             lark.EventDispatcherHandler.builder("", "")
             .register_p2_im_message_receive_v1(self._handle_raw_event)
-            .build()
         )
+        # Register lightweight no-op handlers so reaction events stop logging processor-not-found errors.
+        if hasattr(builder, "register_p2_im_message_reaction_created_v1"):
+            builder = builder.register_p2_im_message_reaction_created_v1(lambda _data: None)
+        if hasattr(builder, "register_p2_im_message_reaction_deleted_v1"):
+            builder = builder.register_p2_im_message_reaction_deleted_v1(lambda _data: None)
+        handler = builder.build()
         ws_mod = getattr(getattr(lark, "ws", None), "client", None)
         ws_probe = lark.ws.Client
         if not (hasattr(ws_probe, "_connect") and inspect.iscoroutinefunction(ws_probe._connect)):
@@ -620,20 +645,53 @@ class FeishuAdapter(PlatformAdapter):
             return str(getattr(resp.data, "message_id", "") or "") or None
         return None
 
+    def _record_progress_id(self, chat_id: str, message_id: str) -> None:
+        if not chat_id or not message_id:
+            return
+        with self._lock:
+            bucket = self._progress_ids.setdefault(chat_id, [])
+            if message_id not in bucket:
+                bucket.append(message_id)
+
+    def _pop_progress_ids(self, chat_id: str) -> list[str]:
+        with self._lock:
+            return self._progress_ids.pop(chat_id, [])
+
+    def _remove_progress_id(self, chat_id: str, message_id: str) -> None:
+        with self._lock:
+            bucket = self._progress_ids.get(chat_id)
+            if bucket and message_id in bucket:
+                bucket.remove(message_id)
+                if not bucket:
+                    self._progress_ids.pop(chat_id, None)
+
+    def _deliver_text_chunk(self, chat_id: str, chunk: str, reply_to: str | None, *, prefer_card: bool) -> str | None:
+        if prefer_card:
+            try:
+                mid = self._deliver_raw(chat_id, "interactive", build_markdown_card(chunk), reply_to)
+                if mid:
+                    return mid
+            except Exception:  # noqa: BLE001
+                pass
+        return self._deliver_raw(chat_id, "text", {"text": chunk}, reply_to)
+
     def send(self, message: OutboundMessage) -> str | None:
         lark = self._load_lark()
         client = self._ensure_client()
         last_id: str | None = None
         if message.text:
             for idx, chunk in enumerate(chunk_markdown(message.text, self.max_message_chars)):
-                mid = self._deliver_raw(
+                prefer_card = bool(message.progress or has_markdown_formatting(chunk))
+                mid = self._deliver_text_chunk(
                     message.chat_id,
-                    "text",
-                    {"text": chunk},
+                    chunk,
                     message.reply_to if idx == 0 else None,
+                    prefer_card=prefer_card,
                 )
                 if mid:
                     last_id = mid
+                    if message.progress:
+                        self._record_progress_id(message.chat_id, mid)
         for att in message.attachments:
             if not att.data:
                 continue
@@ -645,7 +703,87 @@ class FeishuAdapter(PlatformAdapter):
                 key = self._upload_file(lark, client, att.name, att.data)
                 if key:
                     last_id = self._deliver_raw(message.chat_id, "file", {"file_key": key}, None) or last_id
+        if not message.progress:
+            for pid in self._pop_progress_ids(message.chat_id):
+                self.delete(message.chat_id, pid)
         return last_id
+
+    def edit(self, chat_id: str, message_id: str, text: str) -> bool:
+        """Update an in-flight Feishu interactive progress card in place via PATCH."""
+        if not message_id:
+            return False
+        encoded = json.dumps(build_markdown_card(text), ensure_ascii=False)
+        try:
+            lark = self._load_lark()
+            client = self._ensure_client()
+            im_v1 = getattr(getattr(lark, "api", None), "im", None)
+            v1_mod = getattr(im_v1, "v1", None) if im_v1 is not None else None
+            msg_svc = getattr(getattr(getattr(client, "im", None), "v1", None), "message", None)
+            if (
+                v1_mod is not None
+                and hasattr(v1_mod, "PatchMessageRequest")
+                and hasattr(v1_mod, "PatchMessageRequestBody")
+                and msg_svc is not None
+                and hasattr(msg_svc, "patch")
+            ):
+                req = (
+                    v1_mod.PatchMessageRequest.builder()
+                    .message_id(message_id)
+                    .request_body(v1_mod.PatchMessageRequestBody.builder().content(encoded).build())
+                    .build()
+                )
+                resp = msg_svc.patch(req)
+                return bool(resp.success())
+            if self.app_id and self.app_secret:
+                token = self.get_tenant_access_token()
+                self._http_json(
+                    "PATCH",
+                    f"/open-apis/im/v1/messages/{message_id}",
+                    body={"content": encoded},
+                    bearer=token,
+                )
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
+
+    def delete(self, chat_id: str, message_id: str) -> bool:
+        """Withdraw/delete a transient Feishu progress message, ignoring missing-scope failures."""
+        if not message_id:
+            return False
+        self._remove_progress_id(chat_id, message_id)
+        with self._lock:
+            if message_id in self._deleted_ids:
+                return False
+            self._deleted_ids.append(message_id)
+            if len(self._deleted_ids) > 200:
+                del self._deleted_ids[: len(self._deleted_ids) - 200]
+        try:
+            lark = self._load_lark()
+            client = self._ensure_client()
+            im_v1 = getattr(getattr(lark, "api", None), "im", None)
+            v1_mod = getattr(im_v1, "v1", None) if im_v1 is not None else None
+            msg_svc = getattr(getattr(getattr(client, "im", None), "v1", None), "message", None)
+            if (
+                v1_mod is not None
+                and hasattr(v1_mod, "DeleteMessageRequest")
+                and msg_svc is not None
+                and hasattr(msg_svc, "delete")
+            ):
+                req = v1_mod.DeleteMessageRequest.builder().message_id(message_id).build()
+                resp = msg_svc.delete(req)
+                return bool(resp.success())
+            if self.app_id and self.app_secret:
+                token = self.get_tenant_access_token()
+                self._http_json(
+                    "DELETE",
+                    f"/open-apis/im/v1/messages/{message_id}",
+                    bearer=token,
+                )
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
 
     def react(self, chat_id: str, message_id: str, emoji: str) -> bool:
         if not message_id:

@@ -11,7 +11,9 @@ from types import SimpleNamespace
 from freehand.gateway.adapters.feishu import (
     FeishuAdapter,
     FeishuApiError,
+    build_markdown_card,
     extract_post_content,
+    has_markdown_formatting,
     parse_feishu_event,
 )
 from freehand.gateway.adapters.telegram import TelegramAdapter, encode_multipart_formdata, parse_telegram_update
@@ -313,6 +315,125 @@ def test_feishu_async_ws_lifecycle_error_formatting_and_restart():
         assert time.monotonic() - t0 < 2.0
         assert adapter2.status()["state"] == "stopped"
         assert len(disconnects) == expected
+
+
+def test_feishu_reaction_handlers_markdown_cards_fallback_and_progress_cleanup():
+    # 1. Reaction event no-op handlers registered on EventDispatcherHandler builder.
+    registered = []
+
+    class _Builder:
+        def register_p2_im_message_receive_v1(self, fn):
+            registered.append("receive_v1")
+            return self
+
+        def register_p2_im_message_reaction_created_v1(self, fn):
+            registered.append("reaction_created_v1")
+            return self
+
+        def register_p2_im_message_reaction_deleted_v1(self, fn):
+            registered.append("reaction_deleted_v1")
+            return self
+
+        def build(self):
+            return object()
+
+    class _FakeWsNoop:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    mock_lark = SimpleNamespace(
+        FEISHU_DOMAIN="https://open.feishu.cn",
+        Client=SimpleNamespace(builder=lambda: SimpleNamespace(
+            app_id=lambda v: SimpleNamespace(
+                app_secret=lambda v: SimpleNamespace(
+                    domain=lambda v: SimpleNamespace(build=lambda: SimpleNamespace())
+                )
+            )
+        )),
+        EventDispatcherHandler=SimpleNamespace(builder=lambda a, b: _Builder()),
+        ws=SimpleNamespace(Client=_FakeWsNoop),
+    )
+    ad_reg = FeishuAdapter({"app_id": "a", "app_secret": "s", "bot_open_id": "ou_b"}, lark_module=mock_lark)
+    ad_reg.start(lambda m: None)
+    time.sleep(0.15)
+    ad_reg.stop()
+    assert "receive_v1" in registered
+    assert "reaction_created_v1" in registered
+    assert "reaction_deleted_v1" in registered
+
+    # 2. Markdown card detection & schema 2.0 payload + automatic plain-text fallback.
+    assert has_markdown_formatting("plain text only") is False
+    assert has_markdown_formatting("use `ls -la`") is True
+    assert has_markdown_formatting("```py\nprint(1)\n```") is True
+    assert has_markdown_formatting("# Heading") is True
+    assert has_markdown_formatting("**bold**") is True
+    card = build_markdown_card("`hello`")
+    assert card["schema"] == "2.0" and card["body"]["elements"][0]["tag"] == "markdown"
+
+    sent = []
+    patched = []
+    deleted = []
+    fail_card = [False]
+
+    def _deliver(cid, mtype, content, reply_to):
+        if mtype == "interactive" and fail_card[0]:
+            raise RuntimeError("card rejected")
+        sent.append((cid, mtype, content, reply_to))
+        return f"om_{len(sent)}"
+
+    class _ReqBuilder:
+        def __init__(self):
+            self._d = {}
+
+        def __getattr__(self, name):
+            def setter(v):
+                self._d[name] = v
+                return self
+            return setter
+
+        def build(self):
+            return SimpleNamespace(**self._d)
+
+    fake_client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace(
+            patch=lambda req: (patched.append(req), SimpleNamespace(success=lambda: True))[1],
+            delete=lambda req: (deleted.append(req.message_id), SimpleNamespace(success=lambda: True))[1],
+        )))
+    )
+    fake_lark = SimpleNamespace(api=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(
+        PatchMessageRequest=SimpleNamespace(builder=_ReqBuilder),
+        PatchMessageRequestBody=SimpleNamespace(builder=_ReqBuilder),
+        DeleteMessageRequest=SimpleNamespace(builder=_ReqBuilder),
+    ))))
+    ad = FeishuAdapter({"app_id": "a", "app_secret": "s"}, client=fake_client, lark_module=fake_lark)
+    ad._deliver_raw = _deliver
+
+    # Progress message sends as interactive card, records ID, and supports in-place PATCH edit.
+    pid = ad.send(OutboundMessage(chat_id="oc_1", text="Running `bash`…", progress=True))
+    assert pid == "om_1" and sent[0][1] == "interactive"
+    assert ad.edit("oc_1", pid, "Finished `bash`") is True
+    assert len(patched) == 1
+    assert json.loads(patched[0].request_body.content)["body"]["elements"][0]["content"] == "Finished `bash`"
+
+    # Final Markdown reply renders as interactive card AND deletes the transient progress stub once!
+    final_id = ad.send(OutboundMessage(chat_id="oc_1", text="Result: `ok`", reply_to="om_user"))
+    assert final_id == "om_2" and sent[1][1] == "interactive"
+    assert deleted == ["om_1"]
+    assert ad.delete("oc_1", "om_1") is False  # deduplicated
+
+    # When card delivery fails, falls back gracefully to msg_type="text".
+    fail_card[0] = True
+    fb_id = ad.send(OutboundMessage(chat_id="oc_1", text="Fallback `code`"))
+    assert fb_id == "om_3" and sent[2][1] == "text" and sent[2][2]["text"] == "Fallback `code`"
+
+    # Delete permission error is swallowed cleanly and never raises.
+    fake_client.im.v1.message.delete = lambda req: (_ for _ in ()).throw(RuntimeError("no delete scope"))
+    p2 = ad.send(OutboundMessage(chat_id="oc_1", text="Running `bash`", progress=True))
+    assert p2 is not None
+    assert ad.send(OutboundMessage(chat_id="oc_1", text="All done")) is not None
 
 
 def test_telegram_parse_updates_and_multipart():

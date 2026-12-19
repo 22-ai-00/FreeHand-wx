@@ -19,6 +19,8 @@ HELP_TEXT = (
     "- `/rollover [--keep N]` (alias `/compact`) — archive current epoch and roll transcript safely\n"
     "- `/workers [status <id>|cancel <id>]` — list, inspect, or cancel background workers\n"
     "- `/cron [list|run <id>|pause <id>|resume <id>|del <id>|budget]` — manage schedules and daily budget\n"
+    "- `/rsi [list|status|run <hypothesis>|promote <id>|reject <id>|veto]` — manage code-level RSI experiments\n"
+    "- `/veto-code [--dry-run]` — revert the latest promoted RSI code commit and restart cleanly\n"
     "- `/bind <path|canonical>` — bind a group chat to a directory or the canonical session\n"
     "- `/unbind` — remove the group chat binding"
 )
@@ -34,6 +36,7 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
     sch = info.get("schedules") or {}
     bud = info.get("budget") or {}
     ideas = info.get("ideas") or {}
+    rsi_info = info.get("rsi") or {}
     bud_flag = " [TRIPPED]" if bud.get("tripped") else ""
     lines = [
         f"Daemon: {'persistent' if getattr(hub, 'persistent', False) else 'ephemeral'}",
@@ -46,6 +49,8 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
         f"{bud.get('turns', 0)}/{bud.get('daily_max_turns', 0)} turns, "
         f"{bud.get('runs', 0)}/{bud.get('daily_max_runs', 0)} runs{bud_flag}",
         f"Ideas: {ideas.get('open', 0)} open, {ideas.get('exploring', 0)} exploring",
+        f"RSI ({rsi_info.get('mode', 'auto')}): {rsi_info.get('promoted', 0)} promoted, "
+        f"{rsi_info.get('awaiting_confirm', 0)} awaiting, {rsi_info.get('rolled_back', 0)} rolled back",
         f"Epoch: {mem.get('epoch_id', 1)} (rollovers: {mem.get('rollovers', 0)})",
         f"Memory: {mem.get('episodes', 0)} episodes across {mem.get('sessions', 0)} session(s)",
     ]
@@ -285,6 +290,101 @@ def _handle_cron(manager: Any, rest: str) -> str:
     return "\n".join(lines)
 
 
+def _handle_veto_code(manager: Any, rest: str) -> str:
+    from freehand.assistant import rsi as rsi_mod
+
+    rm = getattr(manager.hub, "rsi", None)
+    if rm is None:
+        return "RSI manager is not active."
+    tokens = rest.split()
+    dry_run = "--dry-run" in tokens or "dry-run" in tokens
+    try:
+        res = rm.veto_last_code_change(dry_run=dry_run, detach=not dry_run)
+    except rsi_mod.RsiError as exc:
+        return str(exc)
+    if not res.get("ok"):
+        return str(res.get("error") or "veto-code failed.")
+    rev = str(res.get("reverted_commit") or "")[:8]
+    rb = str(res.get("rollback_commit") or "")[:8]
+    if dry_run:
+        return f"Would revert RSI `{res.get('exp_id')}` (`{rev}` → `{rb}`)."
+    return f"Rolling back RSI `{res.get('exp_id')}` (`{rev}` → `{rb}`) via external Watchdog."
+
+
+def _handle_rsi(manager: Any, rest: str) -> str:
+    from freehand.assistant import rsi as rsi_mod
+
+    rm = getattr(manager.hub, "rsi", None)
+    tokens = rest.split()
+    sub = tokens[0].lower() if tokens else "list"
+
+    if sub == "veto":
+        return _handle_veto_code(manager, " ".join(tokens[1:]))
+
+    if sub == "status":
+        st = rm.status() if rm is not None else rsi_mod.readonly_summary()
+        return (
+            f"RSI mode: `{st.get('mode', 'auto')}`\n"
+            f"Experiments: {st.get('promoted', 0)} promoted, {st.get('awaiting_confirm', 0)} awaiting, "
+            f"{st.get('running', 0)} active, {st.get('rolled_back', 0)} rolled back, "
+            f"{st.get('rejected', 0)} rejected"
+        )
+
+    if sub == "run":
+        hypothesis = rest[len(tokens[0]):].strip()
+        if not hypothesis:
+            return "Usage: `/rsi run <hypothesis>`"
+        if rm is None:
+            return "RSI manager is not active."
+        try:
+            res = rm.run_experiment(hypothesis, source="owner:gateway", wait=False)
+        except rsi_mod.RsiError as exc:
+            return str(exc)
+        exp = res["experiment"]
+        return (
+            f"Started RSI experiment `{exp['id']}` (mode=`{exp['mode']}`, base=`{exp['base_commit'][:8]}`).\n"
+            "Working in isolated git worktree; results and verification will be reported automatically."
+        )
+
+    if sub == "promote":
+        if len(tokens) < 2:
+            return "Usage: `/rsi promote <id>`"
+        if rm is None:
+            return "RSI manager is not active."
+        try:
+            res = rm.promote_experiment(tokens[1], detach=True)
+        except rsi_mod.RsiError as exc:
+            return str(exc)
+        return f"Promoting RSI `{res.get('exp_id', tokens[1])}` via external Watchdog."
+
+    if sub == "reject":
+        if len(tokens) < 2:
+            return "Usage: `/rsi reject <id>`"
+        if rm is None:
+            return "RSI manager is not active."
+        try:
+            res = rm.reject_experiment(tokens[1], reason="Rejected via gateway.")
+        except rsi_mod.RsiError as exc:
+            return str(exc)
+        return f"Rejected RSI `{res['experiment']['id']}` and cleaned up worktree."
+
+    if sub != "list":
+        return "Usage: `/rsi [list|status|run <hypothesis>|promote <id>|reject <id>|veto]`"
+
+    items = rm.list_experiments(limit=10) if rm is not None else rsi_mod.readonly_list(limit=10)
+    st = rm.readonly_summary(limit=5) if rm is not None else rsi_mod.readonly_summary(limit=5)
+    header = (
+        f"RSI ({st.get('mode', 'auto')}): {st.get('promoted', 0)} promoted, "
+        f"{st.get('awaiting_confirm', 0)} awaiting, {st.get('rolled_back', 0)} rolled back"
+    )
+    if not items:
+        return f"{header}\n(none)"
+    lines = [header]
+    for e in items:
+        lines.append(f"- `{e['id']}` [{e['status']}] {e['hypothesis'][:80]}")
+    return "\n".join(lines)
+
+
 def handle_command(manager: Any, msg: InboundMessage) -> str | None:
     """Handle a leading slash command in Python. Return reply text, or None to route to the LLM."""
     text = (msg.text or "").strip()
@@ -308,6 +408,10 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         return _handle_workers(manager, rest)
     if cmd == "/cron":
         return _handle_cron(manager, rest)
+    if cmd == "/rsi":
+        return _handle_rsi(manager, rest)
+    if cmd == "/veto-code":
+        return _handle_veto_code(manager, rest)
     if cmd == "/stop":
         controller = manager.peek_controller(msg)
         if controller is None or not controller.busy:

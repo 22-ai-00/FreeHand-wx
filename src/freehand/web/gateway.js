@@ -266,6 +266,74 @@
       wrap.append(ideaSec);
     }
 
+    const rsi = info.rsi || null;
+    if (rsi) {
+      const rsiSec = el("div", "gw-section");
+      rsiSec.append(
+        el("h3", "", tr("Self-Evolution (RSI)", "代码级自进化 (RSI)")),
+        kvRow(tr("Mode", "模式"), rsi.mode || "auto"),
+        kvRow(
+          tr("Summary", "概况"),
+          `${rsi.promoted || 0} ${tr("promoted", "已发布")}, `
+          + `${rsi.awaiting_confirm || 0} ${tr("awaiting", "待确认")}, `
+          + `${rsi.rolled_back || 0} ${tr("rolled back", "已回滚")}`,
+        ),
+      );
+      if (rsi.latest_promoted) {
+        const vetoBtn = el("button", "btn", tr("Veto last code", "回滚上次代码改动"));
+        vetoBtn.type = "button";
+        vetoBtn.addEventListener("click", guard(async () => {
+          await api("/api/assistant/rsi/veto", {});
+          toast(tr("Rollback initiated via Watchdog", "已通过 Watchdog 发起代码回滚"));
+          await renderDrawer(body);
+        }));
+        rsiSec.append(vetoBtn);
+      }
+      const recentRsi = Array.isArray(rsi.recent) ? rsi.recent : [];
+      if (!recentRsi.length) {
+        rsiSec.append(el("p", "empty", tr("No RSI experiments yet.", "暂无 RSI 实验记录。")));
+      } else {
+        for (const e of recentRsi) {
+          const card = el("div", "gw-item");
+          const head = el("div", "gw-item-head");
+          const dotCls = e.status === "promoted" ? "ok"
+            : (e.status === "awaiting_confirm" || e.status === "running" || e.status === "verifying")
+              ? "warn" : "err";
+          head.append(
+            el("span", "gw-state-dot " + dotCls),
+            el("strong", "", e.hypothesis || e.id),
+            el("span", "gw-badge", e.status || "planned"),
+          );
+          card.append(head);
+          const metaParts = [e.id];
+          if (e.candidate_commit) metaParts.push(e.candidate_commit.slice(0, 8));
+          if (e.error) metaParts.push(e.error);
+          card.append(el("div", "gw-meta", metaParts.join(" · ")));
+          if (e.status === "awaiting_confirm") {
+            const actions = el("div", "gw-actions");
+            const promoBtn = el("button", "btn", tr("Promote", "发布"));
+            promoBtn.type = "button";
+            promoBtn.addEventListener("click", guard(async () => {
+              await api(`/api/assistant/rsi/${encodeURIComponent(e.id)}/promote`, {});
+              toast(tr(`Promoting ${e.id}`, `正在发布 ${e.id}`));
+              await renderDrawer(body);
+            }));
+            const rejBtn = el("button", "btn", tr("Reject", "拒绝"));
+            rejBtn.type = "button";
+            rejBtn.addEventListener("click", guard(async () => {
+              await api(`/api/assistant/rsi/${encodeURIComponent(e.id)}/reject`, {});
+              toast(tr(`Rejected ${e.id}`, `已拒绝 ${e.id}`));
+              await renderDrawer(body);
+            }));
+            actions.append(promoBtn, rejBtn);
+            card.append(actions);
+          }
+          rsiSec.append(card);
+        }
+      }
+      wrap.append(rsiSec);
+    }
+
     const adaptersSec = el("div", "gw-section");
     adaptersSec.append(el("h3", "", tr("Adapters", "通道适配器")));
     const adapters = data.adapters || [];

@@ -92,7 +92,9 @@ def isolated_home(tmp_path, monkeypatch):
                 "FREEHAND_ROLLING_ENABLED", "FREEHAND_ROLLING_MAX_TOKENS", "FREEHAND_ROLLING_KEEP_TURNS",
                 "FREEHAND_ROLLING_IDLE_HOURS", "FREEHAND_ROLLING_CROSS_DAY_MIN_TURNS",
                 "FREEHAND_MAX_WORKERS", "FREEHAND_DAILY_AUTONOMOUS_BUDGET_USD",
-                "FREEHAND_DAILY_AUTONOMOUS_MAX_TURNS", "FREEHAND_DAILY_AUTONOMOUS_MAX_RUNS"):
+                "FREEHAND_DAILY_AUTONOMOUS_MAX_TURNS", "FREEHAND_DAILY_AUTONOMOUS_MAX_RUNS",
+                "FREEHAND_RSI_MODE", "FREEHAND_RSI_REPO",
+                "FREEHAND_WATCHDOG_HEALTH_TIMEOUT_S", "FREEHAND_WATCHDOG_STABILITY_S"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)      # tests talk to fake servers only
     # naming a session takes a model call of its own, which scripted fake servers do not expect; tests of it turn it on

@@ -70,6 +70,10 @@ class PlatformAdapter(ABC):
         """Update a previously sent progress message in place when supported."""
         return False
 
+    def delete(self, chat_id: str, message_id: str) -> bool:
+        """Delete/withdraw a transient message (e.g. progress stub) when supported."""
+        return False
+
     def react(self, chat_id: str, message_id: str, emoji: str) -> bool:
         """Add lightweight reaction feedback (e.g. THINKING / OK) when supported."""
         return False

@@ -59,6 +59,7 @@ GITIGNORE_ENTRIES: tuple[str, ...] = (
     "web.json",
     "assistant.json",
     "reflection.json",
+    "rsi-state.json",
     "*token*",
     "*secret*",
     "*.key",
@@ -76,18 +77,20 @@ GITIGNORE_ENTRIES: tuple[str, ...] = (
     "sessions/",
     "epochs/",
     "workspace/",
+    "rsi-worktrees/",
     "__pycache__/",
     "*.pyc",
     ".DS_Store",
 )
 
-_FORBIDDEN_DIRS = frozenset({"attachments", "logs", "sessions", "epochs", "workspace", "__pycache__"})
+_FORBIDDEN_DIRS = frozenset({"attachments", "logs", "sessions", "epochs", "workspace", "rsi-worktrees", "__pycache__"})
 _FORBIDDEN_FILE_PATTERNS = (
     "channels.json",
     "daemon.json",
     "web.json",
     "assistant.json",
     "reflection.json",
+    "rsi-state.json",
     "*token*",
     "*secret*",
     "*.key",
@@ -201,6 +204,20 @@ def budget_db_path() -> Path:
     return assistant_home() / "budget.sqlite"
 
 
+def rsi_db_path() -> Path:
+    return assistant_home() / "rsi.sqlite"
+
+
+def rsi_state_path() -> Path:
+    return assistant_home() / "rsi-state.json"
+
+
+def rsi_worktrees_dir() -> Path:
+    path = assistant_home() / "rsi-worktrees"
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
 def journal_dir() -> Path:
     path = assistant_home() / "journal"
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -257,6 +274,11 @@ def ideas_cli_command() -> str:
 def reflect_cli_command() -> str:
     """Return an absolute command for this FreeHand installation's `reflect` CLI, safe under `bash -lc`."""
     return _cli_command("reflect")
+
+
+def rsi_cli_command() -> str:
+    """Return an absolute command for this FreeHand installation's `rsi` CLI, safe under `bash -lc`."""
+    return _cli_command("rsi")
 
 
 def atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
@@ -389,6 +411,18 @@ class AssistantHome:
     @property
     def budget_db_path(self) -> Path:
         return self.root / "budget.sqlite"
+
+    @property
+    def rsi_db_path(self) -> Path:
+        return self.root / "rsi.sqlite"
+
+    @property
+    def rsi_state_path(self) -> Path:
+        return self.root / "rsi-state.json"
+
+    @property
+    def rsi_worktrees_dir(self) -> Path:
+        return self.root / "rsi-worktrees"
 
     @property
     def reflection_state_path(self) -> Path:
@@ -733,6 +767,7 @@ class AssistantHome:
         notify_cli: str | None = None,
         ideas_cli: str | None = None,
         reflect_cli: str | None = None,
+        rsi_cli: str | None = None,
         max_file_chars: int = 4000,
         max_memory_chars: int = 8000,
     ) -> str:
@@ -743,6 +778,7 @@ class AssistantHome:
         n_cli_cmd = notify_cli or notify_cli_command()
         i_cli_cmd = ideas_cli or ideas_cli_command()
         r_cli_cmd = reflect_cli or reflect_cli_command()
+        rsi_cli_cmd = rsi_cli or rsi_cli_command()
         lines = [
             f'<assistant-context home="{self.root}">',
             f"Persistent assistant home: `{self.root}` (auto-versioned in local Git; `/veto` reverts the last turn).",
@@ -778,6 +814,9 @@ class AssistantHome:
             f"- `{n_cli_cmd} \"<message>\" [--platform <p>] [--chat <id>] [--json]`",
             f"- `{i_cli_cmd} add|list|show|update|done|dismiss ... [--json]`",
             f"- `{r_cli_cmd} --tier light|daily|weekly [--dry-run] [--json]`",
+            f"- `{rsi_cli_cmd} run \"<hypothesis>\" [--mode auto|confirm] [--eval-cmd \"...\"] [--json]` "
+            "(code-level self-evolution in isolated worktree; `/veto-code` reverts)",
+            f"- `{rsi_cli_cmd} list|show|verify|promote|reject|veto|status ... [--json]`",
         ]
         for label, path, limit in (
             ("SELF.md", self.self_path, max_file_chars),
@@ -961,8 +1000,19 @@ def _readonly_ideas_summary(hub: Any = None) -> dict[str, Any]:
     return ideas.readonly_summary(root / "ideas.sqlite", limit=5)
 
 
+def _readonly_rsi_summary(hub: Any = None) -> dict[str, Any]:
+    """Read-only summary of Level 3 RSI experiments (never creates rsi.sqlite)."""
+    from freehand.assistant import rsi
+
+    manager = getattr(hub, "rsi", None) if hub is not None else None
+    if manager is not None:
+        return manager.readonly_summary(limit=5)
+    root = _resolve_home_path()
+    return rsi.readonly_summary(root / "rsi.sqlite", limit=5)
+
+
 def assistant_info(hub: Any = None) -> dict[str, Any]:
-    """Read-only summary of the canonical assistant, gateway, memory, epoch, workers, schedules, budget, and ideas."""
+    """Read-only summary of canonical assistant, gateway, memory, workers, schedules, budget, ideas, and RSI."""
     root = _resolve_home_path()
     sid = get_canonical_session_id()
     busy = False
@@ -986,4 +1036,5 @@ def assistant_info(hub: Any = None) -> dict[str, Any]:
         "schedules": _readonly_schedules_summary(hub),
         "budget": _readonly_budget_summary(hub),
         "ideas": _readonly_ideas_summary(hub),
+        "rsi": _readonly_rsi_summary(hub),
     }

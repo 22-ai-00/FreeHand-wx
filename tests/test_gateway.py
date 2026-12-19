@@ -240,10 +240,29 @@ def test_gateway_end_to_end_pairing_tool_call_steer_attachments_and_commands(tmp
         # 8. Hub /api/assistant and /api/gateway/status report canonical session & local adapter.
         st, asst = _hub_request(base, hub.token, "/api/assistant")
         assert st == 200 and asst["session_id"] == sid and asst["persistent"] is True
+        assert asst["rsi"]["exists"] is False and asst["rsi"]["mode"] == "auto"
+        st, hl = _hub_request(base, hub.token, "/api/health")
+        assert st == 200 and hl["ok"] is True and hl["status"] == "ok"
         st, gws = _hub_request(base, hub.token, "/api/gateway/status")
         assert st == 200 and gws["enabled"] is True and gws["owners"]["local"] == ["owner-1"]
         st, outbox = _hub_request(base, hub.token, "/api/gateway/local/outbox?chat_id=dm-1")
         assert st == 200 and len(outbox["items"]) >= 3
+
+        # 9. Gateway /status includes RSI summary; /rsi and /veto-code work offline with zero LLM calls.
+        st_s, s_res = _hub_request(base, hub.token, "/api/gateway/local/inbound", {
+            "text": "/status", "chat_id": "dm-1", "sender_id": "owner-1", "is_dm": True, "wait": True, "timeout": 10,
+        })
+        assert st_s == 200 and "RSI (auto):" in s_res["outbox"][-1]["text"]
+        st_r, r_res = _hub_request(base, hub.token, "/api/gateway/local/inbound", {
+            "text": "/rsi status", "chat_id": "dm-1", "sender_id": "owner-1",
+            "is_dm": True, "wait": True, "timeout": 10,
+        })
+        assert st_r == 200 and "RSI mode:" in r_res["outbox"][-1]["text"]
+        st_v, v_res = _hub_request(base, hub.token, "/api/gateway/local/inbound", {
+            "text": "/veto-code --dry-run", "chat_id": "dm-1", "sender_id": "owner-1",
+            "is_dm": True, "wait": True, "timeout": 10,
+        })
+        assert st_v == 200 and "No promoted RSI experiment" in v_res["outbox"][-1]["text"]
     finally:
         httpd.shutdown()
         httpd.server_close()

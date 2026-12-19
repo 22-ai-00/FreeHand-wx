@@ -111,6 +111,7 @@ class _DeliveryStream:
         step_text = ""
         last_text = ""
         progress_id: str | None = None
+        progress_ids: list[str] = []
         last_progress_at = 0.0
         reacted_thinking = False
         in_handback = False
@@ -132,6 +133,7 @@ class _DeliveryStream:
                         step_text = ""
                         last_text = ""
                         progress_id = None
+                        progress_ids.clear()
                         last_progress_at = 0.0
                         reacted_thinking = False
                     elif not ev.get("queued"):
@@ -170,12 +172,16 @@ class _DeliveryStream:
                                     progress_id = self._safe_send(
                                         OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
                                     )
+                                    if progress_id and progress_id not in progress_ids:
+                                        progress_ids.append(progress_id)
                             except Exception:  # noqa: BLE001
                                 pass
                         else:
                             progress_id = self._safe_send(
                                 OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
                             )
+                            if progress_id and progress_id not in progress_ids:
+                                progress_ids.append(progress_id)
                 elif kind == "turn_end":
                     if in_handback or ev_source.startswith(_PROACTIVE_SOURCES):
                         # Proactive sources deliver their own replies to avoid duplicate messages.
@@ -183,6 +189,7 @@ class _DeliveryStream:
                         step_text = ""
                         last_text = ""
                         progress_id = None
+                        progress_ids.clear()
                         last_progress_at = 0.0
                         reacted_thinking = False
                         continue
@@ -204,6 +211,12 @@ class _DeliveryStream:
                             reply_to=self.reply_to,
                         )
                     )
+                    for pid in progress_ids:
+                        try:
+                            self.adapter.delete(self.chat_id, pid)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    progress_ids.clear()
                     if self.reply_to and status in ("replied", "done"):
                         try:
                             self.adapter.react(self.chat_id, self.reply_to, "OK")
