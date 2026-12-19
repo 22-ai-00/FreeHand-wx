@@ -33,6 +33,29 @@ def _sanitize_filename(name: str) -> str:
     return cleaned[:100] or "attachment"
 
 
+def _extract_controller_images(controller: Controller | None, text: str) -> list[Attachment]:
+    if controller is None:
+        return []
+    found: list[Attachment] = []
+    seen: set[str] = set()
+    for match in _IMAGE_REF_RE.finditer(text or ""):
+        raw_path = match.group(2).strip()
+        if raw_path.startswith(("http://", "https://", "data:")) or raw_path in seen:
+            continue
+        seen.add(raw_path)
+        try:
+            data, mime = controller.image_file(raw_path)
+            found.append(
+                Attachment(kind="image", name=Path(raw_path).name or "image.png", mime=mime, data=data,
+                           size=len(data))
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if len(found) >= 4:
+            break
+    return found
+
+
 class _DeliveryStream:
     """Consumes one Controller's event stream on a background thread without blocking emit()."""
 
@@ -81,24 +104,7 @@ class _DeliveryStream:
             return None
 
     def _extract_images(self, text: str) -> list[Attachment]:
-        found: list[Attachment] = []
-        seen: set[str] = set()
-        for match in _IMAGE_REF_RE.finditer(text or ""):
-            raw_path = match.group(2).strip()
-            if raw_path.startswith(("http://", "https://", "data:")) or raw_path in seen:
-                continue
-            seen.add(raw_path)
-            try:
-                data, mime = self.controller.image_file(raw_path)
-                found.append(
-                    Attachment(kind="image", name=Path(raw_path).name or "image.png", mime=mime, data=data,
-                               size=len(data))
-                )
-            except Exception:  # noqa: BLE001
-                continue
-            if len(found) >= 4:
-                break
-        return found
+        return _extract_controller_images(self.controller, text)
 
     def _run(self) -> None:
         step_text = ""
@@ -106,6 +112,7 @@ class _DeliveryStream:
         progress_id: str | None = None
         last_progress_at = 0.0
         reacted_thinking = False
+        in_handback = False
         try:
             while not self._closed:
                 try:
@@ -117,7 +124,20 @@ class _DeliveryStream:
                 if ev is None:
                     break
                 kind = ev.get("type")
-                if kind == "model_call":
+                ev_source = str(ev.get("source") or "")
+                if kind == "user":
+                    if ev_source.startswith("worker-handback:"):
+                        in_handback = True
+                        step_text = ""
+                        last_text = ""
+                        progress_id = None
+                        last_progress_at = 0.0
+                        reacted_thinking = False
+                    elif not ev.get("queued"):
+                        in_handback = False
+                elif kind == "model_call":
+                    if in_handback:
+                        continue
                     if step_text.strip():
                         last_text = step_text
                     step_text = ""
@@ -128,8 +148,11 @@ class _DeliveryStream:
                         except Exception:  # noqa: BLE001
                             pass
                 elif kind == "text":
-                    step_text += str(ev.get("delta") or "")
+                    if not in_handback:
+                        step_text += str(ev.get("delta") or "")
                 elif kind in ("tool_start", "tool_end"):
+                    if in_handback:
+                        continue
                     now = time.monotonic()
                     if now - last_progress_at >= self.progress_interval_s:
                         last_progress_at = now
@@ -153,6 +176,15 @@ class _DeliveryStream:
                                 OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
                             )
                 elif kind == "turn_end":
+                    if in_handback or ev_source.startswith("worker-handback:"):
+                        # WorkerManager delivers handback turns proactively to avoid duplicate replies.
+                        in_handback = False
+                        step_text = ""
+                        last_text = ""
+                        progress_id = None
+                        last_progress_at = 0.0
+                        reacted_thinking = False
+                        continue
                     final = step_text.strip() or last_text.strip()
                     status = str(ev.get("status") or "")
                     summary = str(ev.get("summary") or "").strip()
@@ -431,6 +463,11 @@ class GatewayManager:
                 images=images,
                 mode="steer",
                 source=f"gateway:{msg.platform}",
+                origin={
+                    "platform": msg.platform,
+                    "chat_id": msg.chat_id,
+                    "reply_to": msg.message_id or "",
+                },
             )
         except ControlError as exc:
             if created_stream is not None:
@@ -444,6 +481,39 @@ class GatewayManager:
             "session_id": controller.dir.name,
             "async": True,
         }
+
+    def deliver_proactive(
+        self,
+        platform: str,
+        chat_id: str,
+        text: str,
+        *,
+        reply_to: str | None = None,
+        controller: Controller | None = None,
+    ) -> bool:
+        """Send a proactive message (such as a background worker handback) to an origin gateway chat."""
+        adapter = self.adapters.get(platform)
+        if adapter is None or not chat_id or not (text or "").strip():
+            return False
+        attachments = _extract_controller_images(controller, text)
+        chunks = chunk_markdown(text.strip(), adapter.max_message_chars)
+        sent = False
+        for idx, chunk in enumerate(chunks):
+            try:
+                adapter.send(
+                    OutboundMessage(
+                        chat_id=chat_id,
+                        text=chunk,
+                        attachments=attachments if idx == len(chunks) - 1 else [],
+                        reply_to=reply_to if idx == 0 and reply_to else None,
+                    )
+                )
+                sent = True
+            except Exception:  # noqa: BLE001
+                continue
+        if isinstance(adapter, LocalAdapter):
+            adapter.notify_done(chat_id)
+        return sent
 
     def local_adapter(self) -> LocalAdapter | None:
         adapter = self.adapters.get("local")

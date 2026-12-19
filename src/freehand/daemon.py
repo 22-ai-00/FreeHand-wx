@@ -259,6 +259,7 @@ def serve(
     try:
         httpd.serve_forever()
     finally:
+        hub.workers.shutdown()
         if hub.gateway is not None:
             hub.gateway.stop()
         for c in list(hub.controllers.values()):         # stop what is running so every transcript is left closed

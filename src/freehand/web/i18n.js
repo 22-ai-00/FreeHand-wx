@@ -14,6 +14,8 @@
     "Approve": "批准", "Open Ray session": "打开主生命流",
     "Memory & Epoch": "记忆与纪元", "Epoch": "当前纪元", "Episodes": "记忆条数", "Snapshots": "快照提交",
     "rollovers": "次滚动", "Not initialized": "未初始化",
+    "Background Workers": "后台 Worker 池", "Pool": "并发池", "Open session": "打开会话",
+    "No background workers yet.": "暂无后台 Worker 任务。", "running": "运行中", "queued": "排队",
     "Through your gateway": "通过你的网关", "Authentication": "认证方式",
     "Endpoint key": "接口密钥", "Available models": "可用模型",
     "Collapse queued message": "收起排队消息",

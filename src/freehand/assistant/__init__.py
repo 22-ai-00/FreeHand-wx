@@ -26,9 +26,12 @@ from freehand.assistant.home import (
     rotate_canonical_session,
     skills_dir,
     state_path,
+    worker_cli_command,
+    workers_db_path,
     workspace_dir,
 )
 from freehand.assistant.rolling import RollingConfig
+from freehand.assistant.workers import WorkerManager
 
 __all__ = [
     "AssistantHome",
@@ -37,6 +40,7 @@ __all__ = [
     "DEFAULT_DAEMON_PORT",
     "EpisodeStore",
     "RollingConfig",
+    "WorkerManager",
     "assistant_home",
     "assistant_info",
     "atomic_write_json",
@@ -58,5 +62,7 @@ __all__ = [
     "rotate_canonical_session",
     "skills_dir",
     "state_path",
+    "worker_cli_command",
+    "workers_db_path",
     "workspace_dir",
 ]

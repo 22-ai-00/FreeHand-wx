@@ -93,11 +93,20 @@ class HubClient:
                 stop_event.wait(0.5)
 
 
+def _read_hub_state() -> dict[str, Any] | None:
+    from freehand.runtime import auth
+    try:
+        state = json.loads((auth.home() / "hub.json").read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) and state.get("url") and state.get("token") else None
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+
+
 def discover_hub() -> HubClient:
-    state = daemon.read_state()
-    if state is None or daemon.ping(state) is None:
-        raise AttachError("No running FreeHand daemon found. Start one with `freehand daemon start`.")
-    return HubClient(str(state["url"]), str(state["token"]))
+    for state in (daemon.read_state(), _read_hub_state()):
+        if state is not None and daemon.ping(state) is not None:
+            return HubClient(str(state["url"]), str(state["token"]))
+    raise AttachError("No running FreeHand daemon found. Start one with `freehand daemon start`.")
 
 
 def resolve_session_id(client: HubClient, target: str | None) -> str:

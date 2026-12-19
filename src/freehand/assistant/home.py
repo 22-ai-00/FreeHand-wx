@@ -183,6 +183,10 @@ def episodes_db_path() -> Path:
     return assistant_home() / "episodes.sqlite"
 
 
+def workers_db_path() -> Path:
+    return assistant_home() / "workers.sqlite"
+
+
 def memory_cli_command() -> str:
     """Return an absolute command for this FreeHand installation's `memory` CLI, safe under `bash -lc`."""
     if getattr(sys, "frozen", False):
@@ -191,6 +195,16 @@ def memory_cli_command() -> str:
     if sibling.is_file() and os.access(sibling, os.X_OK):
         return f"{shlex.quote(str(sibling))} memory"
     return f"{shlex.quote(sys.executable)} -m freehand memory"
+
+
+def worker_cli_command() -> str:
+    """Return an absolute command for this FreeHand installation's `worker` CLI, safe under `bash -lc`."""
+    if getattr(sys, "frozen", False):
+        return f"{shlex.quote(sys.executable)} worker"
+    sibling = Path(sys.executable).resolve().parent / "freehand"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return f"{shlex.quote(str(sibling))} worker"
+    return f"{shlex.quote(sys.executable)} -m freehand worker"
 
 
 def atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
@@ -307,6 +321,10 @@ class AssistantHome:
     @property
     def episodes_db_path(self) -> Path:
         return self.root / "episodes.sqlite"
+
+    @property
+    def workers_db_path(self) -> Path:
+        return self.root / "workers.sqlite"
 
     @property
     def gitignore_path(self) -> Path:
@@ -638,11 +656,13 @@ class AssistantHome:
         *,
         handoff: str = "",
         memory_cli: str | None = None,
+        worker_cli: str | None = None,
         max_file_chars: int = 4000,
         max_memory_chars: int = 8000,
     ) -> str:
         """Build a concise prompt-cache-friendly <assistant-context> block for session or epoch start."""
         cli_cmd = memory_cli or memory_cli_command()
+        w_cli_cmd = worker_cli or worker_cli_command()
         lines = [
             f'<assistant-context home="{self.root}">',
             f"Persistent assistant home: `{self.root}` (auto-versioned in local Git; `/veto` reverts the last turn).",
@@ -658,6 +678,17 @@ class AssistantHome:
             f"- `{cli_cmd} history [--limit N] [--json]`",
             f"- `{cli_cmd} veto [--dry-run] [--json]`",
             f"- `{cli_cmd} rollover [--force] [--json]`",
+            "",
+            "Background worker pool CLI (run via bash; non-blocking):",
+            f"- `{w_cli_cmd} spawn \"<task>\" [--title \"...\"] [--cwd <path>] [--model <m>] "
+            "[--max-turns N] [--max-cost USD] [--json]`",
+            f"- `{w_cli_cmd} list [--status all|active|done] [--limit N] [--json]`",
+            f"- `{w_cli_cmd} status <id> [--json]`",
+            f"- `{w_cli_cmd} result <id> [--full] [--json]`",
+            f"- `{w_cli_cmd} send <id> \"<message>\" [--json]`",
+            f"- `{w_cli_cmd} cancel <id> [--json]`",
+            "Finished workers wake you automatically with a `[worker-handback]` message; "
+            "reply right away after spawning.",
         ]
         for label, path, limit in (
             ("SELF.md", self.self_path, max_file_chars),
@@ -797,8 +828,19 @@ def _readonly_memory_summary(sid: str | None) -> dict[str, Any]:
     }
 
 
+def _readonly_workers_summary(hub: Any = None) -> dict[str, Any]:
+    """Read-only summary of background worker pool state (never creates workers.sqlite)."""
+    from freehand.assistant import workers
+
+    manager = getattr(hub, "workers", None) if hub is not None else None
+    if manager is not None:
+        return manager.readonly_summary(limit=8)
+    root = _resolve_home_path()
+    return workers.readonly_summary(root / "workers.sqlite", limit=8)
+
+
 def assistant_info(hub: Any = None) -> dict[str, Any]:
-    """Read-only summary of the canonical assistant, gateway, memory, and epoch state."""
+    """Read-only summary of the canonical assistant, gateway, memory, epoch, and worker state."""
     root = _resolve_home_path()
     sid = get_canonical_session_id()
     busy = False
@@ -818,4 +860,5 @@ def assistant_info(hub: Any = None) -> dict[str, Any]:
         "gateway_active": bool(gw_summary is not None),
         "gateway": gw_summary,
         "memory": _readonly_memory_summary(sid),
+        "workers": _readonly_workers_summary(hub),
     }

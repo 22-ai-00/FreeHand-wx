@@ -325,7 +325,9 @@ class Controller:
         self.waiting: list[dict[str, Any]] = []
         self.deferred: list[tuple[str, list[tuple[str, bytes]]]] = []
         self._deferred_sources: list[str] = []
+        self._deferred_origins: list[dict[str, str] | None] = []
         self._turn_source: str = ""
+        self._turn_origin: dict[str, str] | None = None
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
@@ -627,8 +629,13 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
+    def active_origin(self) -> dict[str, str] | None:
+        """Return the gateway origin metadata for the currently running turn, if any."""
+        with self.lock:
+            return dict(self._turn_origin) if self._turn_origin else None
+
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
-             *, source: str = "") -> str:
+             *, source: str = "", origin: dict[str, str] | None = None) -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
@@ -647,7 +654,10 @@ class Controller:
                 if mode == "queue":
                     self.deferred.append((text, list(images or [])))
                     self._deferred_sources.append(source)
+                    self._deferred_origins.append(dict(origin) if origin else None)
                 else:
+                    if origin:
+                        self._turn_origin = dict(origin)
                     self.agent.queue_message(text, [p for p in parts if p])
                 self.emit({"type": "queue_changed", "state": self.state()})
                 return "queued"
@@ -663,8 +673,10 @@ class Controller:
             self.stopping = False
             self.busy = True
             self._turn_source = source
+            self._turn_origin = dict(origin) if origin else None
             self.asked_at = time.time()
-        self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
+        self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked()),
+                   **({"source": source} if source else {})})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
@@ -694,6 +706,8 @@ class Controller:
                     del self.deferred[index]
                     if index < len(self._deferred_sources):
                         del self._deferred_sources[index]
+                    if index < len(self._deferred_origins):
+                        del self._deferred_origins[index]
                     removed = deferred[index] if index < len(deferred) else None
                     if removed:
                         self.waiting.remove(removed)
@@ -735,6 +749,7 @@ class Controller:
                     if message is None and self.deferred:
                         message, images = self.deferred.pop(0)
                         self._turn_source = self._deferred_sources.pop(0) if self._deferred_sources else ""
+                        self._turn_origin = self._deferred_origins.pop(0) if self._deferred_origins else None
                         mode = "queue"
                         parts = [image_part(data) for _, data in images]
                         parts = [p for p in parts if p]
@@ -742,7 +757,8 @@ class Controller:
                         entry = self.forget_waiting(message, mode)
                         self.emit({"type": "user", "text": message, "images": len(images),
                                    "queue_id": entry.get("id") if entry else None,
-                                   "pics": [p["image_url"] for p in parts], "n": len(self.asked())})
+                                   "pics": [p["image_url"] for p in parts], "n": len(self.asked()),
+                                   **({"source": self._turn_source} if self._turn_source else {})})
                     else:
                         break
         finally:
@@ -762,7 +778,9 @@ class Controller:
                 self.waiting.clear()
                 self.deferred.clear()
                 self._deferred_sources.clear()
+                self._deferred_origins.clear()
                 self._turn_source = ""
+                self._turn_origin = None
                 problem = self.apply_pending()
                 state = self.state()
                 # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
@@ -841,6 +859,7 @@ class Controller:
             with self.lock:
                 deferred, self.deferred = self.deferred, []
                 self._deferred_sources.clear()
+                self._deferred_origins.clear()
             pending += [(text, [p for _, data in images if (p := image_part(data))]) for text, images in deferred]
             dropped = [text for text, _ in pending]
             returned_images = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
@@ -851,7 +870,8 @@ class Controller:
             # the person's own messages as typed go back to the input (not_sent also holds shared `!` output)
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "",
                                        "not_sent": dropped, "give_back": list(self.queued),
-                                       "returned_images": returned_images, "kept": bool(kept)}
+                                       "returned_images": returned_images, "kept": bool(kept),
+                                       **({"source": turn_source} if turn_source else {})}
             return False
         except SessionBusy:
             ready.wait()
@@ -859,12 +879,14 @@ class Controller:
             self.elsewhere = True
             self.emit({"type": "turn_end", "status": "error", "not_sent": [asked], "give_back": [asked],
                        "summary": "The model is working on this session in another Freehand window or terminal; "
-                                  "your message was not sent."})
+                                  "your message was not sent.",
+                       **({"source": turn_source} if turn_source else {})})
             return False
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.report_changes(snap.get("commit"))
-            self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
+            self.emit({"type": "turn_end", "status": "error", "summary": repr(exc),
+                       **({"source": turn_source} if turn_source else {})})
             return False
         finally:
             self.agent.tools_gate = None
@@ -876,7 +898,7 @@ class Controller:
         except Exception:  # noqa: BLE001  (memory/git bookkeeping must never break a completed turn)
             pass
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s})
+                   "elapsed_s": elapsed_s, **({"source": turn_source} if turn_source else {})})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if status in ("replied", "done") and not self.titling and session.auto_titles():

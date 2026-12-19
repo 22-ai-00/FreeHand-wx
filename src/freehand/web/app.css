@@ -1877,3 +1877,4 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
 .gw-state-dot.ok { background: #22c55e; }
 .gw-state-dot.warn { background: #f59e0b; }
 .gw-state-dot.err { background: #ef4444; }
+.gw-actions { display: flex; gap: 6px; margin-top: 2px; flex-wrap: wrap; }

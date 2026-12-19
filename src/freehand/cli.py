@@ -1351,6 +1351,181 @@ def cmd_memory(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_worker(args: argparse.Namespace) -> int:
+    """Spawn, inspect, steer, or cancel persistent background workers hosted on the Hub."""
+    import urllib.parse
+
+    from freehand.assistant import workers as workers_mod
+    from freehand.attach import AttachError, discover_hub
+
+    action = getattr(args, "action", None) or "list"
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "spawn":
+        try:
+            client = discover_hub()
+        except AttachError as exc:
+            print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        origin_session = ""
+        raw_session = os.environ.get("FREEHAND_SESSION")
+        if raw_session:
+            origin_session = Path(raw_session).name
+        cwd = str(Path(args.cwd).expanduser().resolve()) if args.cwd else str(Path.cwd().resolve())
+        payload: dict[str, Any] = {
+            "prompt": args.task,
+            "title": args.title or "",
+            "cwd": cwd,
+            "origin_session_id": origin_session,
+            "origin_platform": args.origin_platform or "",
+            "origin_chat_id": args.origin_chat_id or "",
+            "origin_reply_to": args.origin_reply_to or "",
+        }
+        if args.model:
+            payload["model"] = args.model
+        if args.provider:
+            payload["provider"] = args.provider
+        if args.max_turns is not None:
+            payload["max_turns"] = args.max_turns
+        if args.max_cost is not None:
+            payload["max_cost_usd"] = args.max_cost
+        try:
+            res = client.request("/api/assistant/workers", payload)
+        except AttachError as exc:
+            print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        rec = res.get("worker") or res
+        if as_json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+        else:
+            print(f"Spawned worker {rec['id']} [{rec['status']}] — {rec['title']}")
+            if rec.get("session_id"):
+                print(f"Session: {rec['session_id']}")
+        return 0
+
+    if action == "list":
+        qs = urllib.parse.urlencode({"status": args.status, "limit": args.limit})
+        try:
+            client = discover_hub()
+            data = client.request(f"/api/assistant/workers?{qs}")
+        except AttachError:
+            try:
+                data = workers_mod.readonly_list(status=args.status, limit=args.limit)
+            except workers_mod.WorkerError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        if as_json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
+        summary = data.get("summary") or {}
+        print(
+            f"Workers: {summary.get('running', 0)} running, {summary.get('queued', 0)} queued, "
+            f"max {summary.get('max_concurrent', 4)}, {summary.get('total', 0)} total"
+        )
+        items = data.get("workers") or []
+        if not items:
+            print("(none)")
+            return 0
+        for rec in items:
+            detail = rec.get("result_summary") or rec.get("error") or ""
+            suffix = (" — " + " ".join(detail.splitlines())[:100]) if detail else ""
+            print(f"  {rec['id']}  [{rec['status']}]  {rec['title']}{suffix}")
+        return 0
+
+    if action in ("status", "result"):
+        full = bool(getattr(args, "full", False))
+        qs = "?full=1" if full else ""
+        try:
+            client = discover_hub()
+            res = client.request(f"/api/assistant/workers/{urllib.parse.quote(args.id, safe='')}{qs}")
+            rec = res.get("worker") or res
+        except AttachError as exc:
+            if "HTTP " in str(exc):
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+            rec = workers_mod.readonly_get(args.id, full=full)
+            if rec is None:
+                msg = f"No worker matches {args.id!r}."
+                print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+                return 1
+        if as_json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+            return 0
+        if action == "result":
+            print(f"Worker {rec['id']} [{rec['status']}] — {rec['title']}")
+            if rec.get("error"):
+                print(f"Error: {rec['error']}")
+            body = rec.get("result_text") or rec.get("result_summary") or ""
+            if body:
+                print("\n" + body)
+            elif not rec.get("error"):
+                print("(no result yet)")
+            if full and rec.get("transcript_tail"):
+                print("\n--- transcript ---")
+                for item in rec["transcript_tail"]:
+                    kind = item.get("kind")
+                    if kind == "bash":
+                        print(f"$ {item.get('command')} [exit {item.get('exit_code')}]")
+                        if item.get("output"):
+                            print(item["output"])
+                    elif kind in ("user", "assistant"):
+                        print(f"[{kind}] {item.get('text')}")
+                    elif kind == "turn_end":
+                        print(f"[turn_end:{item.get('status')}] {item.get('summary') or ''}".strip())
+            return 0
+        print(f"Worker {rec['id']} — {rec['title']}")
+        print(f"Status: {rec['status']}")
+        print(f"CWD: {rec['cwd']}")
+        if rec.get("session_id"):
+            print(f"Session: {rec['session_id']}")
+        if rec.get("origin_platform") or rec.get("origin_chat_id"):
+            print(f"Origin: {rec['origin_platform']}:{rec['origin_chat_id']}")
+        if rec.get("reported_iso"):
+            print(f"Reported: {rec['reported_iso']}")
+        if rec.get("result_summary"):
+            print(f"Summary: {rec['result_summary']}")
+        if rec.get("error"):
+            print(f"Error: {rec['error']}")
+        return 0
+
+    if action == "send":
+        try:
+            client = discover_hub()
+            res = client.request(
+                f"/api/assistant/workers/{urllib.parse.quote(args.id, safe='')}/send",
+                {"message": args.message},
+            )
+        except AttachError as exc:
+            print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            rec = res.get("worker") or {}
+            print(f"Sent to worker {rec.get('id', args.id)} ({res.get('delivery')}, status={rec.get('status')}).")
+        return 0
+
+    if action == "cancel":
+        try:
+            client = discover_hub()
+            res = client.request(f"/api/assistant/workers/{urllib.parse.quote(args.id, safe='')}/cancel", {})
+        except AttachError as exc:
+            print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            rec = res.get("worker") or {}
+            if res.get("already_terminal"):
+                print(f"Worker {rec.get('id', args.id)} is already {rec.get('status')}.")
+            else:
+                print(f"Cancel requested for worker {rec.get('id', args.id)} (status={rec.get('status')}).")
+        return 0
+
+    print(f"Unknown worker action {action!r}", file=sys.stderr)
+    return 2
+
+
 def _dir_bytes(path: Path) -> int:
     total = 0
     if not path.exists():
@@ -1788,6 +1963,39 @@ def main(argv: list[str] | None = None) -> int:
     mp.add_argument("--keep", type=int, default=None, help="number of recent clean turns to keep verbatim")
     mp.add_argument("--session", default=None, help="target session ID or prefix (default: canonical)")
     mp.add_argument("--json", action="store_true")
+    p = sub.add_parser("worker", help="spawn, list, inspect, steer, or cancel persistent background workers")
+    p.set_defaults(func=cmd_worker)
+    wk = p.add_subparsers(dest="action")
+    wp = wk.add_parser("spawn", help="spawn a persistent background worker task")
+    wp.add_argument("task")
+    wp.add_argument("--title", default="")
+    wp.add_argument("--cwd", default=None)
+    wp.add_argument("--model", default=None)
+    wp.add_argument("--provider", default=None, choices=list(providers.PROVIDERS))
+    wp.add_argument("--max-turns", type=int, default=None)
+    wp.add_argument("--max-cost", type=float, default=None)
+    wp.add_argument("--origin-platform", default="")
+    wp.add_argument("--origin-chat-id", default="")
+    wp.add_argument("--origin-reply-to", default="")
+    wp.add_argument("--json", action="store_true")
+    wp = wk.add_parser("list", help="list background workers")
+    wp.add_argument("--status", default="all", choices=["all", "active", "done"])
+    wp.add_argument("--limit", type=int, default=20)
+    wp.add_argument("--json", action="store_true")
+    wp = wk.add_parser("status", help="show status for one background worker")
+    wp.add_argument("id")
+    wp.add_argument("--json", action="store_true")
+    wp = wk.add_parser("result", help="show result (and optional transcript tail) for one worker")
+    wp.add_argument("id")
+    wp.add_argument("--full", action="store_true")
+    wp.add_argument("--json", action="store_true")
+    wp = wk.add_parser("send", help="steer a running worker or resume a finished worker")
+    wp.add_argument("id")
+    wp.add_argument("message")
+    wp.add_argument("--json", action="store_true")
+    wp = wk.add_parser("cancel", help="cancel a queued or running background worker")
+    wp.add_argument("id")
+    wp.add_argument("--json", action="store_true")
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")

@@ -105,6 +105,62 @@
       wrap.append(memSec);
     }
 
+    const wk = info.workers || null;
+    if (wk) {
+      const wkSec = el("div", "gw-section");
+      wkSec.append(
+        el("h3", "", tr("Background Workers", "后台 Worker 池")),
+        kvRow(
+          tr("Pool", "并发池"),
+          `${wk.running || 0} ${tr("running", "运行中")}, ${wk.queued || 0} ${tr("queued", "排队")} `
+          + `(max ${wk.max_concurrent || 4})`,
+        ),
+      );
+      const recent = Array.isArray(wk.recent) ? wk.recent : [];
+      if (!recent.length) {
+        wkSec.append(el("p", "empty", tr("No background workers yet.", "暂无后台 Worker 任务。")));
+      } else {
+        for (const w of recent) {
+          const card = el("div", "gw-item");
+          const head = el("div", "gw-item-head");
+          const dotCls = w.status === "completed" ? "ok"
+            : (w.status === "running" || w.status === "queued") ? "warn" : "err";
+          head.append(
+            el("span", "gw-state-dot " + dotCls),
+            el("strong", "", w.title || w.id),
+            el("span", "gw-badge", w.status || "unknown"),
+          );
+          card.append(head);
+          const snippet = w.result_summary || w.error || w.cwd || "";
+          card.append(el("div", "gw-meta", snippet ? `${w.id} · ${snippet}` : w.id));
+          const actions = el("div", "gw-actions");
+          if (w.session_id) {
+            const jumpBtn = el("button", "btn", tr("Open session", "打开会话"));
+            jumpBtn.type = "button";
+            jumpBtn.addEventListener("click", guard(async () => {
+              $("app").classList.remove("nav");
+              drawSideButtons();
+              await openSession(w.session_id);
+            }));
+            actions.append(jumpBtn);
+          }
+          if (w.status === "running" || w.status === "queued") {
+            const cancelBtn = el("button", "btn", tr("Cancel", "取消"));
+            cancelBtn.type = "button";
+            cancelBtn.addEventListener("click", guard(async () => {
+              await api(`/api/assistant/workers/${encodeURIComponent(w.id)}/cancel`, {});
+              toast(tr(`Canceled ${w.id}`, `已取消 ${w.id}`));
+              await renderDrawer(body);
+            }));
+            actions.append(cancelBtn);
+          }
+          if (actions.childNodes.length) card.append(actions);
+          wkSec.append(card);
+        }
+      }
+      wrap.append(wkSec);
+    }
+
     const adaptersSec = el("div", "gw-section");
     adaptersSec.append(el("h3", "", tr("Adapters", "通道适配器")));
     const adapters = data.adapters || [];

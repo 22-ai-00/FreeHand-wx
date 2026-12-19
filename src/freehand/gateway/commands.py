@@ -17,6 +17,7 @@ HELP_TEXT = (
     "- `/new` — start a fresh session (rotates canonical session in DM)\n"
     "- `/veto [--dry-run]` — revert the most recent assistant-home Git snapshot\n"
     "- `/rollover [--keep N]` (alias `/compact`) — archive current epoch and roll transcript safely\n"
+    "- `/workers [status <id>|cancel <id>]` — list, inspect, or cancel background workers\n"
     "- `/bind <path|canonical>` — bind a group chat to a directory or the canonical session\n"
     "- `/unbind` — remove the group chat binding"
 )
@@ -28,9 +29,12 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
     summary = manager.summary()
     info = assistant_home.assistant_info(hub)
     mem = info.get("memory") or {}
+    wk = info.get("workers") or {}
     lines = [
         f"Daemon: {'persistent' if getattr(hub, 'persistent', False) else 'ephemeral'}",
         f"Adapters: {summary['connected']}/{summary['total']} connected",
+        f"Workers: {wk.get('running', 0)} running, {wk.get('queued', 0)} queued "
+        f"(max {wk.get('max_concurrent', 4)}, {wk.get('total', 0)} total)",
         f"Epoch: {mem.get('epoch_id', 1)} (rollovers: {mem.get('rollovers', 0)})",
         f"Memory: {mem.get('episodes', 0)} episodes across {mem.get('sessions', 0)} session(s)",
     ]
@@ -97,6 +101,87 @@ def _handle_rollover(manager: Any, msg: InboundMessage, rest: str) -> str:
     )
 
 
+def _handle_workers(manager: Any, rest: str) -> str:
+    from freehand.assistant import workers as workers_mod
+
+    wm = getattr(manager.hub, "workers", None)
+    tokens = rest.split()
+    sub = tokens[0].lower() if tokens else "list"
+
+    if sub in ("status", "show"):
+        if len(tokens) < 2:
+            return "Usage: `/workers status <id>`"
+        wid = tokens[1]
+        try:
+            rec = wm.get_worker(wid) if wm is not None else workers_mod.readonly_get(wid)
+        except workers_mod.WorkerError as exc:
+            return str(exc)
+        if rec is None:
+            return f"No worker matches `{wid}`."
+        lines = [
+            f"Worker `{rec['id']}` — **{rec['title']}**",
+            f"Status: `{rec['status']}`",
+            f"Working dir: `{rec['cwd']}`",
+        ]
+        if rec.get("session_id"):
+            lines.append(f"Session: `{rec['session_id']}`")
+        if rec.get("result_summary"):
+            lines.append(f"Summary: {rec['result_summary']}")
+        if rec.get("error"):
+            lines.append(f"Error: {rec['error']}")
+        if rec.get("reported_iso"):
+            lines.append(f"Reported: {rec['reported_iso']}")
+        return "\n".join(lines)
+
+    if sub == "cancel":
+        if len(tokens) < 2:
+            return "Usage: `/workers cancel <id>`"
+        if wm is None:
+            return "Worker manager is not active."
+        wid = tokens[1]
+        try:
+            res = wm.cancel(wid)
+        except workers_mod.WorkerError as exc:
+            return str(exc)
+        rec = res["worker"]
+        if res.get("already_terminal"):
+            return f"Worker `{rec['id']}` is already `{rec['status']}`."
+        return f"Cancel requested for worker `{rec['id']}` (status: `{rec['status']}`)."
+
+    status_filter = "all"
+    if sub == "list" and len(tokens) >= 2:
+        status_filter = tokens[1].lower()
+    elif sub in ("all", "active", "done"):
+        status_filter = sub
+    elif tokens:
+        return "Usage: `/workers [list [all|active|done]|status <id>|cancel <id>]`"
+
+    try:
+        data = (
+            wm.list_workers(status=status_filter, limit=15)
+            if wm is not None
+            else workers_mod.readonly_list(status=status_filter, limit=15)
+        )
+    except workers_mod.WorkerError as exc:
+        return str(exc)
+    items = data.get("workers") or []
+    summary = data.get("summary") or {}
+    header = (
+        f"Workers ({summary.get('running', 0)} running, {summary.get('queued', 0)} queued, "
+        f"max {summary.get('max_concurrent', 4)}, {summary.get('total', 0)} total):"
+    )
+    if not items:
+        return f"{header}\n(none)"
+    lines = [header]
+    for rec in items:
+        detail = rec.get("result_summary") or rec.get("error") or ""
+        if detail:
+            detail = " ".join(detail.splitlines())[:100]
+            detail = f" — {detail}"
+        lines.append(f"- `{rec['id']}` [{rec['status']}] {rec['title']}{detail}")
+    return "\n".join(lines)
+
+
 def handle_command(manager: Any, msg: InboundMessage) -> str | None:
     """Handle a leading slash command in Python. Return reply text, or None to route to the LLM."""
     text = (msg.text or "").strip()
@@ -116,6 +201,8 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         return _handle_veto(rest)
     if cmd in ("/rollover", "/compact"):
         return _handle_rollover(manager, msg, rest)
+    if cmd == "/workers":
+        return _handle_workers(manager, rest)
     if cmd == "/stop":
         controller = manager.peek_controller(msg)
         if controller is None or not controller.busy:

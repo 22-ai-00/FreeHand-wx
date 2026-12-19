@@ -244,8 +244,11 @@ class Hub:
         self._signin_lock = threading.Lock()
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
         self.build = ""                              # set by a background server (daemon.py), for its client
+        self.url = ""
         self.persistent = bool(persistent)
         self.gateway: Any = None
+        from freehand.assistant.workers import WorkerManager
+        self.workers = WorkerManager(self)
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
         self.html_previews = HTMLPreviews()
@@ -290,7 +293,8 @@ class Hub:
 
     def busy(self) -> bool:
         with self.lock:
-            return any(c.busy for c in self.controllers.values())
+            controllers_busy = any(c.busy for c in self.controllers.values())
+        return controllers_busy or self.workers.has_active()
 
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
@@ -939,6 +943,23 @@ class Handler(BaseHTTPRequestHandler):
                        "gateway": hub.gateway.summary() if hub.gateway is not None else None})
         elif parts == ["api", "assistant"]:
             self.json(hub.assistant_summary())
+        elif parts == ["api", "assistant", "workers"]:
+            from freehand.assistant.workers import WorkerError
+            raw_limit = query.get("limit") or "50"
+            limit = int(raw_limit) if raw_limit.isdigit() else 50
+            try:
+                self.json(hub.workers.list_workers(status=query.get("status") or "all", limit=limit))
+            except WorkerError as exc:
+                raise ApiError(400, str(exc)) from None
+        elif len(parts) == 4 and parts[:3] == ["api", "assistant", "workers"]:
+            from freehand.assistant.workers import WorkerError, WorkerNotFoundError
+            full = str(query.get("full") or "").lower() in ("1", "true", "yes")
+            try:
+                self.json({"worker": hub.workers.get_worker(parts[3], full=full)})
+            except WorkerNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except WorkerError as exc:
+                raise ApiError(400, str(exc)) from None
         elif parts == ["api", "gateway", "status"]:
             if hub.gateway is not None:
                 self.json(hub.gateway.status())
@@ -1190,6 +1211,56 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "assistant", "session"]:
             c = hub.ensure_assistant_session(reset=data.get("reset") is True)
             return {"id": c.dir.name, "state": c.state()}
+        if parts == ["api", "assistant", "workers"]:
+            from freehand.assistant.workers import WorkerError
+            origin_sid = str(data.get("origin_session_id") or "")
+            origin_platform = str(data.get("origin_platform") or "")
+            origin_chat_id = str(data.get("origin_chat_id") or "")
+            origin_reply_to = str(data.get("origin_reply_to") or "")
+            with hub.lock:
+                origin_ctrl = hub.controllers.get(origin_sid) if origin_sid else None
+            if origin_ctrl is not None and not (origin_platform and origin_chat_id):
+                active_origin = origin_ctrl.active_origin()
+                if active_origin:
+                    origin_platform = origin_platform or str(active_origin.get("platform") or "")
+                    origin_chat_id = origin_chat_id or str(active_origin.get("chat_id") or "")
+                    origin_reply_to = origin_reply_to or str(active_origin.get("reply_to") or "")
+            raw_cwd = data.get("cwd")
+            if not raw_cwd and origin_ctrl is not None:
+                raw_cwd = str(origin_ctrl.cwd)
+            try:
+                rec = hub.workers.spawn(
+                    str(data.get("prompt") or data.get("task") or ""),
+                    title=str(data.get("title") or ""),
+                    cwd=raw_cwd,
+                    origin_platform=origin_platform,
+                    origin_chat_id=origin_chat_id,
+                    origin_reply_to=origin_reply_to,
+                    origin_session_id=origin_sid,
+                    model=data.get("model"),
+                    provider=data.get("provider"),
+                    max_turns=data.get("max_turns"),
+                    max_cost_usd=data.get("max_cost_usd"),
+                )
+            except (WorkerError, ValueError) as exc:
+                raise ApiError(400, str(exc)) from None
+            return {"worker": rec, "id": rec["id"], "status": rec["status"], "session_id": rec["session_id"]}
+        if len(parts) == 5 and parts[:3] == ["api", "assistant", "workers"] and parts[4] == "send":
+            from freehand.assistant.workers import WorkerError, WorkerNotFoundError
+            try:
+                return hub.workers.send(parts[3], str(data.get("message") or data.get("text") or ""))
+            except WorkerNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except (WorkerError, ValueError) as exc:
+                raise ApiError(400, str(exc)) from None
+        if len(parts) == 5 and parts[:3] == ["api", "assistant", "workers"] and parts[4] == "cancel":
+            from freehand.assistant.workers import WorkerError, WorkerNotFoundError
+            try:
+                return hub.workers.cancel(parts[3])
+            except WorkerNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except WorkerError as exc:
+                raise ApiError(400, str(exc)) from None
         if len(parts) >= 3 and parts[:2] == ["api", "gateway"]:
             from freehand.gateway.security import ChannelStore
             store = hub.gateway.store if hub.gateway is not None else ChannelStore()
@@ -1370,6 +1441,8 @@ def make_server(
     persistent: bool = False,
     start_gateway: bool = False,
 ) -> tuple[ThreadingHTTPServer, Hub]:
+    from freehand.assistant import home as assistant_home
+
     hub = Hub(cwd, token=token, persistent=persistent)
     if start_gateway:
         from freehand.gateway.manager import GatewayManager
@@ -1378,9 +1451,22 @@ def make_server(
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
+    hub.url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    server_url = address(httpd, hub)
+    hub_state_path = auth.home() / "hub.json"
+    try:
+        assistant_home.atomic_write_json(
+            hub_state_path,
+            {"url": server_url, "token": hub.token, "pid": os.getpid()},
+            mode=0o600,
+        )
+    except OSError:
+        pass
+    hub.workers.reconcile_on_startup()
     close = httpd.server_close
 
     def close_workbench() -> None:
+        hub.workers.shutdown()
         if hub.gateway is not None:
             hub.gateway.stop()
         for controller in list(hub.controllers.values()):
@@ -1388,6 +1474,12 @@ def make_server(
             controller.suggestions.cancel()
         hub.workbench.close()
         hub.html_previews.close()
+        try:
+            saved = json.loads(hub_state_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("url") == server_url:
+                hub_state_path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
         close()
 
     httpd.server_close = close_workbench
