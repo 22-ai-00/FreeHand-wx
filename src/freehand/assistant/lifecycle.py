@@ -14,6 +14,7 @@ def prepare_first_context(session_dir: Path) -> list[str]:
         return []
     home = assistant_home.AssistantHome()
     home.bootstrap()
+    assistant_home.ensure_bin_on_path(home.bin_dir)
     return [home.context_block()]
 
 
@@ -21,6 +22,7 @@ def before_turn(controller: Any, *, now_ts: float | None = None) -> dict[str, An
     """Trigger cross-day or threshold rolling epoch before a canonical turn starts (non-fatal)."""
     if not assistant_home.is_canonical_session(controller.dir):
         return None
+    assistant_home.ensure_bin_on_path()
     if getattr(controller, "fresh", False) or not getattr(controller.agent, "items", None):
         return None
     try:

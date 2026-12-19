@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from freehand import export, session
 from freehand.assistant import home as assistant_home
@@ -424,6 +424,7 @@ class WorkerManager:
         self._cancel_requested: set[str] = set()
         self._active_watchers: set[str] = set()
         self._in_flight_handback_ids: set[str] = set()
+        self._finalize_hooks: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._handback_timer: threading.Timer | None = None
         self._shutting_down = False
 
@@ -554,6 +555,7 @@ class WorkerManager:
         provider: str | None = None,
         max_turns: int | None = None,
         max_cost_usd: float | None = None,
+        on_finalize: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Persist a new worker row as queued and start it immediately when a slot is available."""
         clean_prompt = str(prompt or "").strip()
@@ -623,6 +625,8 @@ class WorkerManager:
                         now,
                     ),
                 )
+            if on_finalize is not None:
+                self._finalize_hooks[wid] = on_finalize
         self._drain_queue()
         return self.get_worker(wid)
 
@@ -669,6 +673,7 @@ class WorkerManager:
         return len(to_launch)
 
     def _ensure_worker_session(self, rec: dict[str, Any]) -> str:
+        assistant_home.ensure_bin_on_path()
         sid = str(rec.get("session_id") or "")
         if sid and (session.sessions_dir() / sid / "session.json").is_file():
             return sid
@@ -822,6 +827,7 @@ class WorkerManager:
 
     def _finalize_worker(self, wid: str, generation: int, status: str, summary: str, error: str) -> bool:
         now = time.time()
+        hook: Callable[[dict[str, Any]], None] | None = None
         with self._lock, contextlib.closing(self._connect()) as conn:
             with conn:
                 cur = conn.execute(
@@ -833,6 +839,13 @@ class WorkerManager:
                     (status, _clip_summary(summary), _clip_summary(error, 600), now, wid, generation),
                 )
                 updated = cur.rowcount > 0
+            if updated:
+                hook = self._finalize_hooks.pop(wid, None)
+        if updated and hook is not None:
+            try:
+                hook(self.get_worker(wid))
+            except Exception:  # noqa: BLE001
+                pass
         if updated and status in HANDBACK_STATUSES:
             self._schedule_handback()
         return updated

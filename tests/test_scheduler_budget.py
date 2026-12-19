@@ -1,0 +1,518 @@
+"""Unit and integration tests for Phase 4 scheduler, triggers, pre-filters, notify, and budget guard."""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+from fake_providers import FakeChat
+from freehand import cli, server, session
+from freehand.assistant import budget as budget_mod
+from freehand.assistant import home as assistant_home
+from freehand.assistant import scheduler as sched_mod
+from freehand.gateway.adapters.local import LocalAdapter
+from freehand.gateway.manager import GatewayManager
+from freehand.gateway.security import ChannelStore
+from freehand.runtime import auth
+from repl_driver import wait_until
+
+
+def _hub_req(base: str, token: str | None, path: str, body=None, *, extra_headers=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(
+        base + path,
+        data=data,
+        headers=headers,
+        method="GET" if data is None else "POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        return exc.code, json.loads(raw) if raw.startswith(b"{") else {"text": raw.decode()}
+
+
+def _start_hub_with_local(tmp_path: Path, *, allow_owner: bool = True):
+    httpd, hub = server.make_server(tmp_path, 0, persistent=True)
+    local = LocalAdapter()
+    store = ChannelStore()
+    if allow_owner:
+        store.allow_owner("local", "owner-1")
+    gw = GatewayManager(hub, store=store, adapters={"local": local}, progress_interval_s=999.0)
+    hub.gateway = gw
+    gw.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, hub, local, base
+
+
+def _configure_chat(url: str, model: str = "mock-chat") -> None:
+    session.save_setting("provider", "openai-chat")
+    session.save_setting("model", model)
+    session.save_setting("api_base", url)
+
+
+def _write_hub_json(base: str, token: str) -> None:
+    assistant_home.atomic_write_json(
+        auth.home() / "hub.json",
+        {"url": f"{base}/?token={token}", "token": token, "pid": 1},
+        mode=0o600,
+    )
+
+
+def test_assistant_info_read_only_and_cli_helpers():
+    root = assistant_home._resolve_home_path()
+    assert not root.exists()
+    info = assistant_home.assistant_info(None)
+    assert info["schedules"]["exists"] is False
+    assert info["budget"]["exists"] is False
+    assert info["ideas"]["exists"] is False
+    assert info["workers"]["exists"] is False
+    assert not root.exists()
+    assert not (root / "schedules.sqlite").exists()
+    assert not (root / "budget.sqlite").exists()
+    assert not (root / "ideas.sqlite").exists()
+
+    for cmd in (
+        f"{assistant_home.cron_cli_command()} list --json",
+        f"{assistant_home.cron_cli_command()} budget --json",
+        f"{assistant_home.ideas_cli_command()} list --json",
+    ):
+        proc = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"{cmd} failed: {proc.stderr}"
+    assert not (root / "schedules.sqlite").exists()
+    assert not (root / "budget.sqlite").exists()
+    assert not (root / "ideas.sqlite").exists()
+    assert "freehand" in assistant_home.notify_cli_command() or "-m freehand notify" in (
+        assistant_home.notify_cli_command()
+    )
+    assert "reflect" in assistant_home.reflect_cli_command()
+
+
+def test_cron_expression_parser_and_semantics():
+    utc = _dt.timezone.utc
+    c1 = sched_mod.CronExpression.parse("*/15 9-17 1,15 JAN-DEC MON-FRI")
+    assert c1.matches(_dt.datetime(2026, 1, 15, 9, 30, tzinfo=utc))
+    assert not c1.matches(_dt.datetime(2026, 1, 15, 9, 10, tzinfo=utc))
+    assert not c1.matches(_dt.datetime(2026, 1, 15, 18, 0, tzinfo=utc))
+
+    # Aliases
+    assert sched_mod.CronExpression.parse("@hourly").minutes == frozenset({0})
+    assert sched_mod.CronExpression.parse("@daily").hours == frozenset({0})
+    assert sched_mod.CronExpression.parse("@weekly").dows == frozenset({0})
+    assert sched_mod.CronExpression.parse("@monthly").doms == frozenset({1})
+
+    # DOM + DOW both restricted -> OR semantics (Vixie cron).
+    vixie = sched_mod.CronExpression.parse("0 12 13 * FRI")
+    assert vixie.matches(_dt.datetime(2026, 3, 13, 12, 0, tzinfo=utc))  # Friday the 13th
+    assert vixie.matches(_dt.datetime(2026, 4, 13, 12, 0, tzinfo=utc))  # Monday the 13th (DOM match)
+    assert vixie.matches(_dt.datetime(2026, 3, 20, 12, 0, tzinfo=utc))  # Friday the 20th (DOW match)
+    assert not vixie.matches(_dt.datetime(2026, 3, 14, 12, 0, tzinfo=utc))
+
+    # DOW 7 normalizes to Sunday (0).
+    sun = sched_mod.CronExpression.parse("0 10 * * 7")
+    assert sun.matches(_dt.datetime(2026, 12, 20, 10, 0, tzinfo=utc))  # Sunday
+
+    # Leap day jump-ahead resolves instantaneously.
+    leap = sched_mod.CronExpression.parse("0 0 29 2 *")
+    nxt = leap.next_after(_dt.datetime(2025, 1, 1, 0, 0, tzinfo=utc).timestamp(), tz=utc)
+    nxt_dt = _dt.datetime.fromtimestamp(nxt, tz=utc)
+    assert (nxt_dt.year, nxt_dt.month, nxt_dt.day, nxt_dt.hour, nxt_dt.minute) == (2028, 2, 29, 0, 0)
+
+    for bad in ("", "* * *", "60 * * * *", "*/0 * * * *", "5-2 * * * *", "abc * * * *"):
+        with pytest.raises(sched_mod.ScheduleError):
+            sched_mod.CronExpression.parse(bad)
+
+
+def test_once_heartbeat_and_file_watch_triggers(tmp_path):
+    mgr = sched_mod.SchedulerManager(None, db_path=tmp_path / "schedules.sqlite")
+    now = 1_700_000_000.0
+
+    # Once auto-disables after firing.
+    once = mgr.add_schedule(
+        name="one-shot",
+        kind="once",
+        run_at=now - 5.0,
+        prompt="hello once",
+        target="notify",
+        now_ts=now - 10.0,
+    )
+    assert once["enabled"] is True
+    mgr.tick(now_ts=now)
+    after_once = mgr.get_schedule(once["id"])
+    assert after_once["enabled"] is False
+    assert after_once["next_run_at"] is None
+    assert after_once["run_count"] == 1
+    assert mgr.tick(now_ts=now + 60.0) == []
+
+    # Heartbeat advances next_run_at by interval_s.
+    hb = mgr.add_schedule(
+        name="hb",
+        kind="heartbeat",
+        interval_s=30.0,
+        prompt="beat",
+        target="notify",
+        now_ts=now,
+    )
+    assert mgr.tick(now_ts=now + 10.0) == []
+    fired = mgr.tick(now_ts=now + 31.0)
+    assert len(fired) == 1
+    after_hb = mgr.get_schedule(hb["id"])
+    assert after_hb["next_run_at"] == pytest.approx(now + 61.0)
+    assert after_hb["run_count"] == 1
+
+    # File-watch does not spuriously fire on creation; fires once on change; skips unchanged ticks.
+    watched = tmp_path / "inbox"
+    watched.mkdir()
+    fw = mgr.add_schedule(
+        name="watch-inbox",
+        kind="file_watch",
+        watch_path=str(watched),
+        interval_s=5.0,
+        prompt="check inbox",
+        target="notify",
+        now_ts=now,
+    )
+    assert mgr.tick(now_ts=now + 6.0) == []
+    assert mgr.get_schedule(fw["id"])["run_count"] == 0
+
+    (watched / "note.md").write_text("new event\n", encoding="utf-8")
+    res_fw = mgr.tick(now_ts=now + 12.0)
+    assert len(res_fw) == 1
+    assert mgr.get_schedule(fw["id"])["run_count"] == 1
+    assert mgr.tick(now_ts=now + 18.0) == []
+    assert mgr.get_schedule(fw["id"])["run_count"] == 1
+
+
+def test_check_cmd_prefilter_skip_and_fire_with_worker_and_notify(tmp_path):
+    flag = tmp_path / "trigger.flag"
+    out_flag = tmp_path / "output.txt"
+    llm_calls: list[dict] = []
+
+    def handler(body):
+        llm_calls.append(body)
+        text = json.dumps(body)
+        if "[worker-handback]" in text:
+            return {"content": "HANDBACK: TRIGGERED_ALERT_SUMMARY"}
+        return {"content": "TRIGGERED_ALERT_SUMMARY"}
+
+    srv = FakeChat([handler] * 5)
+    httpd, hub, local, base = _start_hub_with_local(tmp_path)
+    try:
+        _configure_chat(srv.url)
+        # Register primary owner DM.
+        local.submit({"text": "/help", "chat_id": "owner-chat", "sender_id": "owner-1"}, wait=True, timeout=10)
+
+        # 1. Non-zero check_cmd skips at zero LLM cost.
+        sched = hub.scheduler.add_schedule(
+            name="flag-watch",
+            kind="heartbeat",
+            interval_s=3600.0,
+            check_cmd=f"test -f '{flag}' && echo FOUND_FLAG",
+            prompt="Summarize the flag condition.",
+            target="worker",
+            cwd=tmp_path,
+        )
+        skipped = hub.scheduler.trigger_schedule(sched["id"], wait=True)
+        assert skipped["skipped"] is True
+        assert skipped["run"]["status"] == "skipped"
+        assert len(llm_calls) == 0
+        assert hub.budget.status()["runs"] == 0
+        assert hub.scheduler.get_schedule(sched["id"])["skip_count"] == 1
+
+        # 2. require_output=True skips when stdout is empty even on exit 0.
+        sched_empty = hub.scheduler.add_schedule(
+            name="empty-out",
+            kind="heartbeat",
+            interval_s=3600.0,
+            check_cmd=f"cat '{out_flag}' 2>/dev/null || true",
+            require_output=True,
+            prompt="Process output.",
+            target="notify",
+        )
+        out_flag.write_text("   \n", encoding="utf-8")
+        sk2 = hub.scheduler.trigger_schedule(sched_empty["id"], wait=True)
+        assert sk2["skipped"] is True
+        assert len(local.outbox("owner-chat")) == 1  # only the /help reply
+
+        # 3. Once flag exists, check_cmd passes -> worker runs -> budget tracked -> proactive delivery!
+        flag.write_text("ready\n", encoding="utf-8")
+        fired = hub.scheduler.trigger_schedule(sched["id"], wait=True, timeout=20.0)
+        assert fired["run"]["status"] == "completed"
+        assert fired["run"]["turns"] >= 1
+        assert "FOUND_FLAG" in json.dumps(llm_calls[0])
+
+        bud = hub.budget.status()
+        assert bud["runs"] == 1
+        assert bud["turns"] >= 1
+        wait_until(
+            lambda: any("TRIGGERED_ALERT_SUMMARY" in m["text"] for m in local.outbox("owner-chat")),
+            timeout=10.0,
+        )
+
+        # 4. require_output=True notify target fires with zero LLM cost when output is non-empty.
+        calls_before_notify = len(llm_calls)
+        out_flag.write_text("DISK_WARN_90", encoding="utf-8")
+        n_res = hub.scheduler.trigger_schedule(sched_empty["id"], wait=True)
+        assert n_res["run"]["status"] == "completed"
+        assert len(llm_calls) == calls_before_notify
+        assert any("DISK_WARN_90" in m["text"] for m in local.outbox("owner-chat"))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_webhook_auth_and_foreground_non_duplicate_delivery(tmp_path):
+    srv = FakeChat([{"content": "FOREGROUND_HOOK_OK"}])
+    httpd, hub, local, base = _start_hub_with_local(tmp_path)
+    try:
+        _configure_chat(srv.url)
+        local.submit({"text": "/help", "chat_id": "dm-hook", "sender_id": "owner-1"}, wait=True, timeout=10)
+
+        st, created = _hub_req(base, hub.token, "/api/assistant/schedules", {
+            "name": "deploy-hook",
+            "kind": "webhook",
+            "prompt": "Handle incoming deploy event.",
+            "target": "foreground",
+        })
+        assert st == 200
+        sched = created["schedule"]
+        wh_token = sched["webhook_token"]
+        assert wh_token
+
+        # Listing endpoint must NEVER leak webhook_token.
+        st, listed = _hub_req(base, hub.token, "/api/assistant/schedules")
+        assert st == 200
+        assert "webhook_token" not in listed["schedules"][0]
+        assert listed["schedules"][0]["has_webhook_token"] is True
+
+        # Missing or wrong token rejected (403).
+        st_no, _ = _hub_req(base, None, f"/api/assistant/webhooks/{sched['id']}", {"event": "x"})
+        assert st_no == 403
+        st_bad, _ = _hub_req(
+            base,
+            None,
+            f"/api/assistant/webhooks/{sched['id']}",
+            {"event": "x"},
+            extra_headers={"X-Webhook-Token": "wrong-token"},
+        )
+        assert st_bad == 403
+
+        # Valid per-webhook token fires foreground turn and delivers ONCE.
+        before = len(local.outbox("dm-hook"))
+        st_ok, hook_res = _hub_req(
+            base,
+            None,
+            f"/api/assistant/webhooks/{sched['id']}",
+            {"event": "deploy_prod", "wait": True, "timeout": 20},
+            extra_headers={"X-Webhook-Token": wh_token},
+        )
+        assert st_ok == 200
+        assert hook_res["run"]["status"] == "completed"
+        assert "deploy_prod" in json.dumps(srv.requests[0])
+
+        time.sleep(0.3)
+        new_msgs = [m["text"] for m in local.outbox("dm-hook")[before:] if not m["progress"]]
+        assert sum("FOREGROUND_HOOK_OK" in t for t in new_msgs) == 1
+
+        # Hub Bearer token also works.
+        st_hub, _ = _hub_req(
+            base,
+            hub.token,
+            f"/api/assistant/webhooks/{sched['id']}",
+            {"event": "manual_hub", "wait": False},
+        )
+        assert st_hub == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_budget_circuit_breaker_cost_turns_runs_notice_and_manual_bypass(tmp_path, monkeypatch):
+    # 1. Pure unit checks for cost trip, turn trip ($0 local endpoint), day rollover, and single notice.
+    day1 = _dt.datetime(2026, 12, 19, 10, 0, tzinfo=_dt.timezone.utc).timestamp()
+    day2 = _dt.datetime(2026, 12, 20, 10, 0, tzinfo=_dt.timezone.utc).timestamp()
+
+    cost_bt = budget_mod.BudgetTracker(
+        tmp_path / "cost.sqlite",
+        config=budget_mod.BudgetConfig(daily_max_cost_usd=0.50, daily_max_turns=100, daily_max_runs=100),
+    )
+    a1 = cost_bt.try_acquire(kind="cron", source_id="s1", title="c1", now_ts=day1)
+    assert a1["allowed"] is True
+    cost_bt.record_outcome(a1["run_id"], status="completed", cost_usd=0.55, turns=2, now_ts=day1 + 1)
+    b1 = cost_bt.try_acquire(kind="cron", source_id="s1", title="c1", now_ts=day1 + 2)
+    assert b1["allowed"] is False and b1["tripped_by"] == "daily_max_cost_usd" and b1["should_notify"] is True
+    b2 = cost_bt.try_acquire(kind="cron", source_id="s1", title="c1", now_ts=day1 + 3)
+    assert b2["allowed"] is False and b2["should_notify"] is False  # deduplicated
+    assert cost_bt.try_acquire(kind="cron", source_id="s1", title="c1", now_ts=day2)["allowed"] is True
+
+    # Local $0 cost model protected by daily_max_turns.
+    turn_bt = budget_mod.BudgetTracker(
+        tmp_path / "turn.sqlite",
+        config=budget_mod.BudgetConfig(daily_max_cost_usd=10.0, daily_max_turns=3, daily_max_runs=100),
+    )
+    t1 = turn_bt.try_acquire(kind="heartbeat", source_id="h1", title="hb", now_ts=day1)
+    assert t1["allowed"] is True
+    turn_bt.record_outcome(t1["run_id"], status="completed", cost_usd=0.0, cost_known=False, turns=3, now_ts=day1 + 1)
+    t2 = turn_bt.try_acquire(kind="heartbeat", source_id="h1", title="hb", now_ts=day1 + 2)
+    assert t2["allowed"] is False and t2["tripped_by"] == "daily_max_turns" and t2["should_notify"] is True
+
+    # 2. Integration: daily_max_runs=1 blocks 2nd autonomous run (1 notice),
+    #    while manual owner DM AND manual worker spawn remain completely unrestricted!
+    monkeypatch.setenv("FREEHAND_DAILY_AUTONOMOUS_MAX_RUNS", "1")
+    monkeypatch.setenv("FREEHAND_DAILY_AUTONOMOUS_MAX_TURNS", "20")
+    monkeypatch.setenv("FREEHAND_DAILY_AUTONOMOUS_BUDGET_USD", "5.0")
+
+    def handler(body):
+        last_user = ""
+        for msg in reversed(body.get("messages") or []):
+            if msg.get("role") == "user":
+                content = msg.get("content")
+                last_user = content if isinstance(content, str) else json.dumps(content)
+                break
+        payload = last_user.rsplit("</context>", 1)[-1].strip()
+        if payload.startswith("[worker-handback]"):
+            return {"content": "HANDBACK_OK"}
+        if "Manual check from owner" in payload:
+            return {"content": "MANUAL_DM_STILL_WORKS"}
+        if "Manual task" in payload:
+            return {"content": "MANUAL_WORKER_STILL_WORKS"}
+        return {"content": "AUTO_RUN_1_OK"}
+
+    srv = FakeChat([handler] * 10)
+    httpd, hub, local, _base = _start_hub_with_local(tmp_path)
+    try:
+        _configure_chat(srv.url)
+        local.submit({"text": "/help", "chat_id": "owner-dm", "sender_id": "owner-1"}, wait=True, timeout=10)
+        sched = hub.scheduler.add_schedule(
+            name="auto-job",
+            kind="heartbeat",
+            interval_s=3600.0,
+            prompt="Run auto job.",
+            target="worker",
+            cwd=tmp_path,
+        )
+        r1 = hub.scheduler.trigger_schedule(sched["id"], wait=True, timeout=20.0)
+        assert r1["run"]["status"] == "completed"
+
+        # 2nd and 3rd autonomous runs blocked with ONLY ONE daily notice sent to owner DM.
+        r2 = hub.scheduler.trigger_schedule(sched["id"], wait=True)
+        r3 = hub.scheduler.trigger_schedule(sched["id"], wait=True)
+        assert r2["blocked"] is True and r2["run"]["status"] == "budget_exceeded"
+        assert r3["blocked"] is True and r3["run"]["status"] == "budget_exceeded"
+        notices = [m["text"] for m in local.outbox("owner-dm") if "Autonomous budget guard tripped" in m["text"]]
+        assert len(notices) == 1
+
+        # Direct owner DM succeeds despite tripped autonomous budget.
+        dm_res = local.submit(
+            {"text": "Manual check from owner", "chat_id": "owner-dm", "sender_id": "owner-1"},
+            wait=True,
+            timeout=20.0,
+        )
+        assert dm_res["result"]["status"] == "started"
+        assert any("MANUAL_DM_STILL_WORKS" in m["text"] for m in dm_res["outbox"])
+
+        # Manual worker spawn also succeeds despite tripped autonomous budget.
+        mw = hub.workers.spawn("Manual task", title="manual", cwd=tmp_path)
+        wait_until(lambda: hub.workers.get_worker(mw["id"])["status"] == "completed", timeout=15.0)
+        assert "MANUAL_WORKER_STILL_WORKS" in hub.workers.get_worker(mw["id"])["result_summary"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_cli_notify_cron_and_gateway_cron_commands(tmp_path, capsys):
+    httpd, hub, local, base = _start_hub_with_local(tmp_path)
+    try:
+        _write_hub_json(base, hub.token)
+        local.submit({"text": "/help", "chat_id": "dm-cli", "sender_id": "owner-1"}, wait=True, timeout=10)
+
+        # freehand notify
+        assert cli.main(["notify", "PING_OWNER_PROACTIVE", "--json"]) == 0
+        n_out = json.loads(capsys.readouterr().out)
+        assert n_out["delivered"] is True and n_out["chat_id"] == "dm-cli"
+        assert any("PING_OWNER_PROACTIVE" in m["text"] for m in local.outbox("dm-cli"))
+
+        # freehand cron add / list / show / disable / enable / run / budget / delete
+        assert cli.main([
+            "cron", "add", "--name", "cli-hb", "--every", "600",
+            "--prompt", "CLI_HB_MSG", "--target", "notify", "--json",
+        ]) == 0
+        created = json.loads(capsys.readouterr().out)
+        sid = created["id"]
+
+        assert cli.main(["cron", "list", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["count"] == 1
+
+        assert cli.main(["cron", "show", sid, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["name"] == "cli-hb"
+
+        assert cli.main(["cron", "disable", sid, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["schedule"]["enabled"] is False
+
+        assert cli.main(["cron", "enable", sid, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["schedule"]["enabled"] is True
+
+        assert cli.main(["cron", "run", sid, "--wait", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["run"]["status"] == "completed"
+        assert any("CLI_HB_MSG" in m["text"] for m in local.outbox("dm-cli"))
+
+        assert cli.main(["cron", "budget", "--json"]) == 0
+        assert "daily_max_runs" in json.loads(capsys.readouterr().out)
+
+        # Gateway /status and /cron commands
+        st_res = local.submit({"text": "/status", "chat_id": "dm-cli", "sender_id": "owner-1"}, wait=True, timeout=10)
+        st_text = st_res["outbox"][-1]["text"]
+        assert "Schedules:" in st_text and "Autonomous budget" in st_text and "Ideas:" in st_text
+
+        c_res = local.submit({"text": "/cron", "chat_id": "dm-cli", "sender_id": "owner-1"}, wait=True, timeout=10)
+        assert sid in c_res["outbox"][-1]["text"]
+
+        p_res = local.submit(
+            {"text": f"/cron pause {sid}", "chat_id": "dm-cli", "sender_id": "owner-1"},
+            wait=True,
+            timeout=10,
+        )
+        assert "Paused" in p_res["outbox"][-1]["text"]
+
+        r_res = local.submit(
+            {"text": f"/cron resume {sid}", "chat_id": "dm-cli", "sender_id": "owner-1"},
+            wait=True,
+            timeout=10,
+        )
+        assert "Resumed" in r_res["outbox"][-1]["text"]
+
+        b_res = local.submit(
+            {"text": "/cron budget", "chat_id": "dm-cli", "sender_id": "owner-1"},
+            wait=True,
+            timeout=10,
+        )
+        assert "Autonomous budget" in b_res["outbox"][-1]["text"]
+
+        d_res = local.submit(
+            {"text": f"/cron del {sid}", "chat_id": "dm-cli", "sender_id": "owner-1"},
+            wait=True,
+            timeout=10,
+        )
+        assert "Deleted" in d_res["outbox"][-1]["text"]
+        assert hub.scheduler.list_schedules() == []
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

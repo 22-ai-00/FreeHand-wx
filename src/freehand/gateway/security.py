@@ -70,6 +70,8 @@ def _default_data() -> dict[str, Any]:
         "pairings": {},
         "bindings": {},
         "adapters": {},
+        "primary_dm": None,
+        "owner_dms": {},
     }
 
 
@@ -119,9 +121,11 @@ class ChannelStore:
         if not isinstance(raw, dict):
             return
         data = _default_data()
-        for key in ("owners", "pairings", "bindings", "adapters"):
+        for key in ("owners", "pairings", "bindings", "adapters", "owner_dms"):
             if isinstance(raw.get(key), dict):
                 data[key] = raw[key]
+        if isinstance(raw.get("primary_dm"), dict):
+            data["primary_dm"] = dict(raw["primary_dm"])
         self._data = data
         self._mtime_ns = mtime_ns
 
@@ -347,6 +351,46 @@ class ChannelStore:
             self._data.setdefault("adapters", {})[platform] = dict(cfg)
             self._save()
 
+    def record_owner_dm(self, platform: str, chat_id: str, *, user_id: str = "") -> None:
+        plat, cid = str(platform or "").strip(), str(chat_id or "").strip()
+        if not plat or not cid:
+            return
+        now = time.time()
+        entry = {
+            "platform": plat,
+            "chat_id": cid,
+            "user_id": str(user_id or "").strip(),
+            "updated_at": now,
+        }
+        with self._lock:
+            self._reload_if_changed()
+            owner_dms = self._data.setdefault("owner_dms", {})
+            owner_dms[plat] = {
+                "chat_id": cid,
+                "user_id": entry["user_id"],
+                "updated_at": now,
+            }
+            self._data["primary_dm"] = entry
+            self._save()
+
+    def primary_owner_dm(self) -> dict[str, Any] | None:
+        with self._lock:
+            self._reload_if_changed()
+            raw = self._data.get("primary_dm")
+            return dict(raw) if isinstance(raw, dict) and raw.get("platform") and raw.get("chat_id") else None
+
+    def owner_dms(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            self._reload_if_changed()
+            raw = self._data.get("owner_dms")
+            if not isinstance(raw, dict):
+                return {}
+            return {
+                str(k): dict(v)
+                for k, v in raw.items()
+                if isinstance(v, dict) and v.get("chat_id")
+            }
+
     def redacted_status(self) -> dict[str, Any]:
         with self._lock:
             self._reload_if_changed()
@@ -357,10 +401,16 @@ class ChannelStore:
             pairings = [{"code": code, **rec} for code, rec in self._data.get("pairings", {}).items()]
             pairings.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
             adapters_cfg = _redact(self._data.get("adapters", {}))
+            primary_dm = (
+                dict(self._data["primary_dm"])
+                if isinstance(self._data.get("primary_dm"), dict)
+                else None
+            )
         return {
             "config_path": str(self.path),
             "owners": owners,
             "pairings": pairings,
             "bindings": bindings,
             "adapters_config": adapters_cfg,
+            "primary_dm": primary_dm,
         }

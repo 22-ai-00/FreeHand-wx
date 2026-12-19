@@ -247,8 +247,14 @@ class Hub:
         self.url = ""
         self.persistent = bool(persistent)
         self.gateway: Any = None
+        from freehand.assistant.budget import BudgetTracker
+        from freehand.assistant.ideas import IdeaStore
+        from freehand.assistant.scheduler import SchedulerManager
         from freehand.assistant.workers import WorkerManager
+        self.budget = BudgetTracker()
+        self.ideas = IdeaStore()
         self.workers = WorkerManager(self)
+        self.scheduler = SchedulerManager(self, budget=self.budget)
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
         self.html_previews = HTMLPreviews()
@@ -824,6 +830,25 @@ class Handler(BaseHTTPRequestHandler):
             given = bearer[7:]
         return hmac.compare_digest(given.encode(), self.hub.token.encode())
 
+    def webhook_allowed(self, path: str) -> bool:
+        """Allow POST /api/assistant/webhooks/<id> with its per-webhook token."""
+        if not self.own_host():
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in self.own_origin():
+            return False
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
+            return False
+        parts = [p for p in path.split("/") if p]
+        if len(parts) != 4 or parts[:3] != ["api", "assistant", "webhooks"]:
+            return False
+        token = (self.headers.get("X-Webhook-Token") or "").strip()
+        if not token:
+            bearer = self.headers.get("Authorization") or ""
+            if bearer.startswith("Bearer "):
+                token = bearer[7:].strip()
+        return bool(token) and self.hub.scheduler.verify_webhook_token(parts[3], token)
+
     # ---- replies -------------------------------------------------------------------------------------------------- #
     def reply(self, status: int, body: bytes, content_type: str, headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
@@ -960,6 +985,38 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, str(exc), code="not_found") from None
             except WorkerError as exc:
                 raise ApiError(400, str(exc)) from None
+        elif parts == ["api", "assistant", "schedules"]:
+            items = hub.scheduler.list_schedules()
+            self.json({
+                "schedules": items,
+                "count": len(items),
+                "summary": hub.scheduler.readonly_summary(limit=8),
+            })
+        elif len(parts) == 4 and parts[:3] == ["api", "assistant", "schedules"]:
+            from freehand.assistant.scheduler import ScheduleError, ScheduleNotFoundError
+            raw_runs = query.get("runs") or "10"
+            runs_limit = int(raw_runs) if raw_runs.isdigit() else 10
+            try:
+                self.json({"schedule": hub.scheduler.get_schedule(parts[3], runs_limit=runs_limit)})
+            except ScheduleNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except ScheduleError as exc:
+                raise ApiError(400, str(exc)) from None
+        elif parts == ["api", "assistant", "budget"]:
+            self.json(hub.budget.status(recent_limit=20))
+        elif parts == ["api", "assistant", "ideas"]:
+            from freehand.assistant.ideas import IdeaError
+            raw_limit = query.get("limit") or "50"
+            limit = int(raw_limit) if raw_limit.isdigit() else 50
+            try:
+                items = hub.ideas.list(
+                    status=query.get("status") or "all",
+                    tag=query.get("tag") or "",
+                    limit=limit,
+                )
+            except IdeaError as exc:
+                raise ApiError(400, str(exc)) from None
+            self.json({"ideas": items, "count": len(items), "summary": hub.ideas.readonly_summary(limit=5)})
         elif parts == ["api", "gateway", "status"]:
             if hub.gateway is not None:
                 self.json(hub.gateway.status())
@@ -1166,13 +1223,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self.hub.active = time.time()
-        if not self.allowed(changing=True):
+        raw_path = urllib.parse.urlsplit(self.path).path
+        if not self.allowed(changing=True) and not self.webhook_allowed(raw_path):
             # the body is not read: the connection cannot carry another request, which would start inside it
             self.close_connection = True
             self.json({"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
             return
         try:
-            self.json(self.post([p for p in urllib.parse.urlsplit(self.path).path.split("/") if p], self.body()))
+            self.json(self.post([p for p in raw_path.split("/") if p], self.body()))
         except ApiError as exc:
             if exc.status in (400, 413):              # perhaps refused before the body was read: as above
                 self.close_connection = True
@@ -1261,6 +1319,111 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, str(exc), code="not_found") from None
             except WorkerError as exc:
                 raise ApiError(400, str(exc)) from None
+        if parts == ["api", "assistant", "schedules"]:
+            from freehand.assistant.scheduler import ScheduleError
+            try:
+                rec = hub.scheduler.add_schedule(
+                    name=str(data.get("name") or ""),
+                    kind=str(data.get("kind") or ""),
+                    prompt=str(data.get("prompt") or ""),
+                    expr=str(data.get("expr") or data.get("cron") or ""),
+                    interval_s=data.get("interval_s"),
+                    run_at=data.get("run_at"),
+                    watch_path=str(data.get("watch_path") or ""),
+                    check_cmd=str(data.get("check_cmd") or ""),
+                    require_output=bool(data.get("require_output", False)),
+                    check_timeout_s=float(data.get("check_timeout_s") or 30.0),
+                    target=str(data.get("target") or "worker"),
+                    cwd=data.get("cwd"),
+                    model=data.get("model"),
+                    provider=data.get("provider"),
+                    max_turns=data.get("max_turns"),
+                    max_cost_usd=data.get("max_cost_usd"),
+                    notify_platform=str(data.get("notify_platform") or ""),
+                    notify_chat_id=str(data.get("notify_chat_id") or ""),
+                    metadata=data.get("metadata") if isinstance(data.get("metadata"), dict) else None,
+                    enabled=data.get("enabled", True) is not False,
+                )
+            except (ScheduleError, ValueError) as exc:
+                raise ApiError(400, str(exc)) from None
+            if rec.get("enabled") and rec.get("kind") != "webhook":
+                hub.scheduler.start()
+            return {"schedule": rec, "id": rec["id"]}
+        if parts == ["api", "assistant", "schedules", "install-reflection"]:
+            return hub.scheduler.install_reflection_presets()
+        if len(parts) == 5 and parts[:3] == ["api", "assistant", "schedules"]:
+            from freehand.assistant.scheduler import ScheduleError, ScheduleNotFoundError
+            sched_id, action = parts[3], parts[4]
+            try:
+                if action == "enable":
+                    rec = hub.scheduler.set_enabled(sched_id, True)
+                    if rec.get("kind") != "webhook":
+                        hub.scheduler.start()
+                    return {"schedule": rec}
+                if action == "disable":
+                    return {"schedule": hub.scheduler.set_enabled(sched_id, False)}
+                if action == "delete":
+                    return hub.scheduler.delete_schedule(sched_id)
+                if action == "run":
+                    return hub.scheduler.trigger_schedule(
+                        sched_id,
+                        trigger_kind="manual",
+                        payload=data.get("payload"),
+                        force=data.get("force") is True,
+                        wait=data.get("wait") is True,
+                        timeout=float(data.get("timeout") or 120.0),
+                    )
+            except ScheduleNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except (ScheduleError, ValueError) as exc:
+                raise ApiError(400, str(exc)) from None
+        if len(parts) == 4 and parts[:3] == ["api", "assistant", "webhooks"]:
+            from freehand.assistant.scheduler import ScheduleError, ScheduleNotFoundError
+            try:
+                return hub.scheduler.trigger_schedule(
+                    parts[3],
+                    trigger_kind="webhook",
+                    payload=data,
+                    wait=data.get("wait") is True,
+                    timeout=float(data.get("timeout") or 120.0),
+                )
+            except ScheduleNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except (ScheduleError, ValueError) as exc:
+                raise ApiError(400, str(exc)) from None
+        if parts == ["api", "assistant", "notify"]:
+            msg_text = str(data.get("message") or data.get("text") or "").strip()
+            if not msg_text:
+                raise ApiError(400, "Message must not be empty.")
+            gateway = getattr(hub, "gateway", None)
+            if gateway is None:
+                raise ApiError(409, "Gateway is not active.", code="gateway_inactive")
+            res = gateway.notify_owner(
+                msg_text,
+                platform=str(data.get("platform") or ""),
+                chat_id=str(data.get("chat_id") or data.get("chat") or ""),
+            )
+            if not res.get("delivered"):
+                raise ApiError(
+                    409,
+                    str(res.get("error") or "Notification could not be delivered."),
+                    code="not_delivered",
+                )
+            return res
+        if parts == ["api", "assistant", "ideas"]:
+            from freehand.assistant.ideas import IdeaError
+            try:
+                rec = hub.ideas.add(
+                    str(data.get("title") or ""),
+                    body=str(data.get("body") or ""),
+                    tags=data.get("tags") or (),
+                    priority=data.get("priority", 3),
+                    status=str(data.get("status") or "open"),
+                    source=str(data.get("source") or "api"),
+                )
+            except IdeaError as exc:
+                raise ApiError(400, str(exc)) from None
+            return {"idea": rec, "id": rec["id"]}
         if len(parts) >= 3 and parts[:2] == ["api", "gateway"]:
             from freehand.gateway.security import ChannelStore
             store = hub.gateway.store if hub.gateway is not None else ChannelStore()
@@ -1463,9 +1626,12 @@ def make_server(
     except OSError:
         pass
     hub.workers.reconcile_on_startup()
+    if persistent or start_gateway:
+        hub.scheduler.start()
     close = httpd.server_close
 
     def close_workbench() -> None:
+        hub.scheduler.shutdown()
         hub.workers.shutdown()
         if hub.gateway is not None:
             hub.gateway.stop()

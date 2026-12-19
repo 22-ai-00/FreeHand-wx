@@ -1526,6 +1526,413 @@ def cmd_worker(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_notify(args: argparse.Namespace) -> int:
+    """Deliver a proactive message to the owner's paired DM through the running Hub."""
+    from freehand.attach import AttachError, discover_hub
+
+    as_json = bool(getattr(args, "json", False))
+    try:
+        client = discover_hub()
+        res = client.request("/api/assistant/notify", {
+            "message": args.message,
+            "platform": args.platform or "",
+            "chat_id": args.chat or "",
+        })
+    except AttachError as exc:
+        print(json.dumps({"delivered": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(f"Delivered to {res.get('platform')}:{res.get('chat_id')}.")
+    return 0
+
+
+def cmd_cron(args: argparse.Namespace) -> int:
+    """Manage persistent schedules, event triggers, pre-filters, and the daily autonomous budget."""
+    import urllib.parse
+
+    from freehand.assistant import budget as budget_mod
+    from freehand.assistant import scheduler as sched_mod
+    from freehand.attach import AttachError, discover_hub
+
+    action = getattr(args, "action", None) or "list"
+    as_json = bool(getattr(args, "json", False))
+
+    def _try_hub():
+        try:
+            return discover_hub()
+        except AttachError:
+            return None
+
+    if action == "add":
+        kind = ""
+        expr = ""
+        interval_s: float | None = None
+        run_at: str | None = None
+        watch_path = ""
+        if args.cron:
+            kind, expr = "cron", args.cron
+        elif args.every is not None:
+            kind, interval_s = "heartbeat", args.every
+        elif args.at:
+            kind, run_at = "once", args.at
+        elif args.webhook:
+            kind = "webhook"
+        elif args.watch:
+            kind, watch_path = "file_watch", args.watch
+            if args.watch_interval is not None:
+                interval_s = args.watch_interval
+        else:
+            msg = "Specify one trigger: --cron, --every, --at, --webhook, or --watch."
+            print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+            return 2
+
+        payload: dict[str, Any] = {
+            "name": args.name,
+            "kind": kind,
+            "expr": expr,
+            "interval_s": interval_s,
+            "run_at": run_at,
+            "watch_path": watch_path,
+            "prompt": args.prompt or "",
+            "check_cmd": args.check_cmd or "",
+            "require_output": bool(args.require_output),
+            "check_timeout_s": args.check_timeout,
+            "target": args.target,
+            "cwd": str(Path(args.cwd).expanduser().resolve()) if args.cwd else "",
+            "model": args.model,
+            "provider": args.provider,
+            "max_turns": args.max_turns,
+            "max_cost_usd": args.max_cost,
+            "notify_platform": args.notify_platform or "",
+            "notify_chat_id": args.notify_chat or "",
+            "enabled": not bool(args.paused),
+        }
+        client = _try_hub()
+        if client is not None:
+            try:
+                res = client.request("/api/assistant/schedules", payload)
+                rec = res.get("schedule") or res
+            except AttachError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        else:
+            try:
+                rec = sched_mod.SchedulerManager(None).add_schedule(**payload)
+            except sched_mod.ScheduleError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        if as_json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+        else:
+            state = "enabled" if rec.get("enabled") else "paused"
+            print(f"Created schedule {rec['id']} [{rec['kind']}:{state}] — {rec['name']} (target={rec['target']})")
+            if rec.get("next_run_iso"):
+                print(f"Next run (UTC): {rec['next_run_iso']}")
+            if rec.get("webhook_token"):
+                print(f"Webhook endpoint: POST /api/assistant/webhooks/{rec['id']}")
+                print(f"Webhook token: {rec['webhook_token']}")
+        return 0
+
+    if action == "list":
+        client = _try_hub()
+        if client is not None:
+            try:
+                data = client.request("/api/assistant/schedules")
+            except AttachError:
+                data = None
+        else:
+            data = None
+        if data is None:
+            items = sched_mod.readonly_list()
+            data = {"schedules": items, "count": len(items), "summary": sched_mod.readonly_summary()}
+        if as_json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
+        summary = data.get("summary") or {}
+        print(f"Schedules: {summary.get('enabled', 0)} enabled, {summary.get('paused', 0)} paused "
+              f"({summary.get('total', 0)} total)")
+        items = data.get("schedules") or []
+        if not items:
+            print("(none)")
+            return 0
+        for s in items:
+            state = "on" if s.get("enabled") else "paused"
+            spec = s.get("expr") or (
+                f"every {s['interval_s']:g}s" if s.get("interval_s") else s.get("watch_path") or s.get("run_at_iso")
+                or s["kind"]
+            )
+            last = f" last={s['last_status']}" if s.get("last_status") else ""
+            print(f"  {s['id']}  [{s['kind']}:{state}]  {s['name']}  ({spec}, target={s['target']}{last})")
+        return 0
+
+    if action == "show":
+        client = _try_hub()
+        if client is not None and not args.include_secret:
+            try:
+                res = client.request(
+                    f"/api/assistant/schedules/{urllib.parse.quote(args.id, safe='')}?runs={args.runs}"
+                )
+                rec = res.get("schedule") or res
+            except AttachError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        else:
+            try:
+                rec = sched_mod.SchedulerManager(None).get_schedule(
+                    args.id,
+                    runs_limit=args.runs,
+                    include_secret=bool(args.include_secret),
+                )
+            except sched_mod.ScheduleError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        if as_json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Schedule {rec['id']} — {rec['name']} [{rec['kind']}:{'on' if rec['enabled'] else 'paused'}]")
+        print(f"Target: {rec['target']}  Runs: {rec['run_count']}  Skips: {rec['skip_count']}")
+        if rec.get("expr"):
+            print(f"Cron: {rec['expr']}")
+        if rec.get("interval_s") is not None:
+            print(f"Interval: {rec['interval_s']:g}s")
+        if rec.get("watch_path"):
+            print(f"Watch: {rec['watch_path']}")
+        if rec.get("check_cmd"):
+            print(f"Check cmd: {rec['check_cmd']} (require_output={rec['require_output']})")
+        if rec.get("next_run_iso"):
+            print(f"Next run (UTC): {rec['next_run_iso']}")
+        if rec.get("webhook_token"):
+            print(f"Webhook token: {rec['webhook_token']}")
+        for r in rec.get("runs") or []:
+            detail = r.get("summary") or r.get("error") or ""
+            print(f"  - {r['id']} [{r['status']}] {r['started_iso']} "
+                  f"turns={r['turns']} cost=${float(r['cost_usd'] or 0):.4f}"
+                  + (f" — {detail[:100]}" if detail else ""))
+        return 0
+
+    if action in ("enable", "disable", "delete"):
+        client = _try_hub()
+        if client is not None:
+            try:
+                res = client.request(
+                    f"/api/assistant/schedules/{urllib.parse.quote(args.id, safe='')}/{action}",
+                    {},
+                )
+            except AttachError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        else:
+            mgr = sched_mod.SchedulerManager(None)
+            try:
+                if action == "enable":
+                    res = {"schedule": mgr.set_enabled(args.id, True)}
+                elif action == "disable":
+                    res = {"schedule": mgr.set_enabled(args.id, False)}
+                else:
+                    res = mgr.delete_schedule(args.id)
+            except sched_mod.ScheduleError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif action == "delete":
+            print(f"Deleted schedule {res.get('id', args.id)}.")
+        else:
+            rec = res.get("schedule") or res
+            print(f"Schedule {rec['id']} is now {'enabled' if rec.get('enabled') else 'paused'}.")
+        return 0
+
+    if action == "run":
+        client = _try_hub()
+        if client is None:
+            msg = "No running FreeHand daemon found. Start one with `freehand daemon start`."
+            print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+            return 1
+        try:
+            res = client.request(
+                f"/api/assistant/schedules/{urllib.parse.quote(args.id, safe='')}/run",
+                {"force": bool(args.force), "wait": bool(args.wait), "timeout": float(args.timeout)},
+                timeout=max(30.0, float(args.timeout) + 15.0),
+            )
+        except AttachError as exc:
+            print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif res.get("skipped"):
+            print(f"Skipped schedule {res['schedule']['id']} (check_cmd did not pass).")
+        elif res.get("blocked"):
+            print(f"Blocked schedule {res['schedule']['id']} (daily autonomous budget exceeded).")
+        else:
+            run = res.get("run") or {}
+            print(f"Triggered schedule {res['schedule']['id']} (status={run.get('status') or res.get('status')}).")
+        return 1 if res.get("blocked") else 0
+
+    if action == "budget":
+        client = _try_hub()
+        if client is not None:
+            try:
+                data = client.request("/api/assistant/budget")
+            except AttachError:
+                data = budget_mod.readonly_status(recent_limit=20)
+        else:
+            data = budget_mod.readonly_status(recent_limit=20)
+        if as_json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
+        flag = " [TRIPPED]" if data.get("tripped") else ""
+        print(f"Autonomous budget ({data.get('day')}){flag}")
+        print(f"  Cost:  ${float(data.get('cost_usd') or 0):.4f} / ${float(data.get('daily_max_cost_usd') or 0):.2f}")
+        print(f"  Turns: {data.get('turns', 0)} / {data.get('daily_max_turns', 0)}")
+        print(f"  Runs:  {data.get('runs', 0)} / {data.get('daily_max_runs', 0)} "
+              f"(blocked: {data.get('blocked_runs', 0)})")
+        if data.get("trip_reason"):
+            print(f"  Reason: {data['trip_reason']}")
+        return 0
+
+    if action == "install-reflection":
+        client = _try_hub()
+        if client is not None:
+            try:
+                res = client.request("/api/assistant/schedules/install-reflection", {})
+            except AttachError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        else:
+            res = sched_mod.SchedulerManager(None).install_reflection_presets()
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Installed {len(res.get('created') or [])} paused reflection preset(s) "
+                  f"({len(res.get('existing') or [])} already existed).")
+            for s in (res.get("created") or []) + (res.get("existing") or []):
+                print(f"  {s['id']}  [{'on' if s['enabled'] else 'paused'}]  {s['name']} ({s['expr']})")
+        return 0
+
+    print(f"Unknown cron action {action!r}", file=sys.stderr)
+    return 2
+
+
+def cmd_ideas(args: argparse.Namespace) -> int:
+    """Manage lightweight ideas stored in `$FREEHAND_ASSISTANT_HOME/ideas.sqlite`."""
+    from freehand.assistant import ideas as ideas_mod
+
+    root = Path(args.home).expanduser() if getattr(args, "home", None) else None
+    db_path = (root / "ideas.sqlite") if root is not None else None
+    store = ideas_mod.IdeaStore(db_path)
+    action = getattr(args, "action", None) or "list"
+    as_json = bool(getattr(args, "json", False))
+
+    try:
+        if action == "add":
+            rec = store.add(
+                args.title,
+                body=args.body or "",
+                tags=args.tags or "",
+                priority=args.priority,
+                status=args.status,
+                source=args.source or "manual",
+            )
+            if as_json:
+                print(json.dumps(rec, indent=2, ensure_ascii=False))
+            else:
+                print(f"Added idea {rec['id']} [p{rec['priority']} {rec['status']}] — {rec['title']}")
+            return 0
+        if action == "list":
+            items = store.list(status=args.status, tag=args.tag or "", limit=args.limit)
+            if as_json:
+                print(json.dumps({"count": len(items), "ideas": items}, indent=2, ensure_ascii=False))
+                return 0
+            if not items:
+                print("(no ideas)")
+                return 0
+            for item in items:
+                tags = f"  [{item['tags_text']}]" if item.get("tags_text") else ""
+                print(f"  {item['id']}  [p{item['priority']} {item['status']}]  {item['title']}{tags}")
+            return 0
+        if action == "show":
+            rec = store.show(args.id)
+            if as_json:
+                print(json.dumps(rec, indent=2, ensure_ascii=False))
+            else:
+                print(f"Idea {rec['id']} — {rec['title']}")
+                print(f"Status: {rec['status']}  Priority: {rec['priority']}  Source: {rec['source']}")
+                if rec.get("tags_text"):
+                    print(f"Tags: {rec['tags_text']}")
+                if rec.get("body"):
+                    print("\n" + rec["body"])
+            return 0
+        if action == "update":
+            rec = store.update(
+                args.id,
+                title=args.title,
+                body=args.body,
+                tags=args.tags,
+                priority=args.priority,
+                status=args.status,
+            )
+            if as_json:
+                print(json.dumps(rec, indent=2, ensure_ascii=False))
+            else:
+                print(f"Updated idea {rec['id']} [p{rec['priority']} {rec['status']}] — {rec['title']}")
+            return 0
+        if action == "done":
+            rec = store.done(args.id)
+            print(json.dumps(rec, indent=2, ensure_ascii=False) if as_json else f"Marked {rec['id']} done.")
+            return 0
+        if action == "dismiss":
+            rec = store.dismiss(args.id)
+            print(json.dumps(rec, indent=2, ensure_ascii=False) if as_json else f"Dismissed {rec['id']}.")
+            return 0
+    except ideas_mod.IdeaError as exc:
+        print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+        return 1
+
+    print(f"Unknown ideas action {action!r}", file=sys.stderr)
+    return 2
+
+
+def cmd_reflect(args: argparse.Namespace) -> int:
+    """Run or preview a light, daily, or weekly reflection cycle."""
+    from freehand.assistant import reflection
+
+    root = Path(args.home).expanduser() if getattr(args, "home", None) else None
+    as_json = bool(getattr(args, "json", False))
+    try:
+        res = reflection.run_reflection(
+            args.tier,
+            home_root=root,
+            model=args.model,
+            provider=args.provider,
+            max_turns=args.max_turns,
+            max_cost_usd=args.max_cost,
+            dry_run=bool(args.dry_run),
+            force=bool(args.force),
+        )
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif args.dry_run:
+        print(f"Reflection ({res['tier']}) dry-run: would_run={res['would_run']} reason={res['reason']}")
+        print(f"Counts: {json.dumps(res['counts'])}")
+    elif res.get("status") == "skipped":
+        print(f"Reflection ({res['tier']}) skipped: {res['reason']}")
+    elif res.get("status") == "budget_exceeded":
+        print(f"Reflection ({res['tier']}) blocked: {res.get('reason')}", file=sys.stderr)
+    else:
+        git = res.get("git") or {}
+        commit = f" commit={git['short']}" if git.get("committed") else ""
+        print(f"Reflection ({res['tier']}) {res['status']} "
+              f"(turns={res.get('turns', 0)}, cost=${float(res.get('cost_usd') or 0):.4f}{commit})")
+        if res.get("summary"):
+            print(res["summary"])
+    return 0 if res.get("ok") else 1
+
+
 def _dir_bytes(path: Path) -> int:
     total = 0
     if not path.exists():
@@ -1996,6 +2403,103 @@ def main(argv: list[str] | None = None) -> int:
     wp = wk.add_parser("cancel", help="cancel a queued or running background worker")
     wp.add_argument("id")
     wp.add_argument("--json", action="store_true")
+    p = sub.add_parser("notify", help="send a proactive notification to the owner's paired DM")
+    p.add_argument("message")
+    p.add_argument("--platform", default="")
+    p.add_argument("--chat", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_notify)
+    p = sub.add_parser("cron", help="manage persistent schedules, triggers, pre-filters, and autonomous budget")
+    p.set_defaults(func=cmd_cron)
+    cr = p.add_subparsers(dest="action")
+    cp = cr.add_parser("add", help="create a cron, heartbeat, one-shot, webhook, or file-watch schedule")
+    cp.add_argument("--name", required=True)
+    trig = cp.add_mutually_exclusive_group(required=True)
+    trig.add_argument("--cron", help="5-field cron expression or @hourly/@daily/@weekly/@monthly")
+    trig.add_argument("--every", type=float, help="heartbeat interval in seconds")
+    trig.add_argument("--at", help="one-shot ISO-8601 timestamp or unix seconds")
+    trig.add_argument("--webhook", action="store_true", help="authenticated HTTP webhook trigger")
+    trig.add_argument("--watch", help="file, directory, or glob path to watch for changes")
+    cp.add_argument("--watch-interval", type=float, default=None, help="file-watch poll interval in seconds")
+    cp.add_argument("--prompt", default="")
+    cp.add_argument("--check-cmd", default="", help="deterministic shell pre-filter run before invoking LLM")
+    cp.add_argument("--require-output", action="store_true", help="skip if check_cmd stdout is empty")
+    cp.add_argument("--check-timeout", type=float, default=30.0)
+    cp.add_argument("--target", default="worker", choices=["worker", "foreground", "notify"])
+    cp.add_argument("--cwd", default=None)
+    cp.add_argument("--model", default=None)
+    cp.add_argument("--provider", default=None, choices=list(providers.PROVIDERS))
+    cp.add_argument("--max-turns", type=int, default=None)
+    cp.add_argument("--max-cost", type=float, default=None)
+    cp.add_argument("--notify-platform", default="")
+    cp.add_argument("--notify-chat", default="")
+    cp.add_argument("--paused", action="store_true")
+    cp.add_argument("--json", action="store_true")
+    cp = cr.add_parser("list", help="list schedules")
+    cp.add_argument("--json", action="store_true")
+    cp = cr.add_parser("show", help="show one schedule and recent run history")
+    cp.add_argument("id")
+    cp.add_argument("--runs", type=int, default=10)
+    cp.add_argument("--include-secret", action="store_true")
+    cp.add_argument("--json", action="store_true")
+    for act, htxt in (("enable", "enable a schedule"), ("disable", "pause a schedule"),
+                      ("delete", "delete a schedule")):
+        cp = cr.add_parser(act, help=htxt)
+        cp.add_argument("id")
+        cp.add_argument("--json", action="store_true")
+    cp = cr.add_parser("run", help="trigger a schedule immediately")
+    cp.add_argument("id")
+    cp.add_argument("--force", action="store_true", help="bypass check_cmd pre-filter")
+    cp.add_argument("--wait", action="store_true")
+    cp.add_argument("--timeout", type=float, default=120.0)
+    cp.add_argument("--json", action="store_true")
+    cp = cr.add_parser("budget", help="show daily autonomous budget usage and limits")
+    cp.add_argument("--json", action="store_true")
+    cp = cr.add_parser("install-reflection", help="create paused-by-default daily and weekly reflection schedules")
+    cp.add_argument("--json", action="store_true")
+    p = sub.add_parser("ideas", help="manage lightweight idea pool (~/.ray-fh/ideas.sqlite)")
+    p.add_argument("--home", default=None, help="override assistant home path")
+    p.set_defaults(func=cmd_ideas)
+    id_sub = p.add_subparsers(dest="action")
+    ip = id_sub.add_parser("add", help="add a new idea")
+    ip.add_argument("title")
+    ip.add_argument("--body", default="")
+    ip.add_argument("--tags", default="")
+    ip.add_argument("--priority", type=int, default=3)
+    ip.add_argument("--status", default="open", choices=["open", "exploring", "done", "dismissed"])
+    ip.add_argument("--source", default="manual")
+    ip.add_argument("--json", action="store_true")
+    ip = id_sub.add_parser("list", help="list ideas")
+    ip.add_argument("--status", default="all", choices=["all", "active", "open", "exploring", "done", "dismissed"])
+    ip.add_argument("--tag", default="")
+    ip.add_argument("--limit", type=int, default=50)
+    ip.add_argument("--json", action="store_true")
+    ip = id_sub.add_parser("show", help="show one idea")
+    ip.add_argument("id")
+    ip.add_argument("--json", action="store_true")
+    ip = id_sub.add_parser("update", help="update an idea")
+    ip.add_argument("id")
+    ip.add_argument("--title", default=None)
+    ip.add_argument("--body", default=None)
+    ip.add_argument("--tags", default=None)
+    ip.add_argument("--priority", type=int, default=None)
+    ip.add_argument("--status", default=None, choices=["open", "exploring", "done", "dismissed"])
+    ip.add_argument("--json", action="store_true")
+    for act, htxt in (("done", "mark an idea done"), ("dismiss", "dismiss an idea")):
+        ip = id_sub.add_parser(act, help=htxt)
+        ip.add_argument("id")
+        ip.add_argument("--json", action="store_true")
+    p = sub.add_parser("reflect", help="run or preview light, daily, or weekly reflection")
+    p.add_argument("--tier", required=True, choices=["light", "daily", "weekly"])
+    p.add_argument("--model", default=None)
+    p.add_argument("--provider", default=None, choices=list(providers.PROVIDERS))
+    p.add_argument("--max-turns", type=int, default=None)
+    p.add_argument("--max-cost", type=float, default=None)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--home", default=None, help="override assistant home path")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_reflect)
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")

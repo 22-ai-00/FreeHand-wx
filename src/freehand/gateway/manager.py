@@ -25,6 +25,7 @@ from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, 
 _IMAGE_REF_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 PROGRESS_INTERVAL_S = 3.0
+_PROACTIVE_SOURCES = ("worker-handback:", "schedule:", "reflection:")
 
 
 def _sanitize_filename(name: str) -> str:
@@ -126,7 +127,7 @@ class _DeliveryStream:
                 kind = ev.get("type")
                 ev_source = str(ev.get("source") or "")
                 if kind == "user":
-                    if ev_source.startswith("worker-handback:"):
+                    if ev_source.startswith(_PROACTIVE_SOURCES):
                         in_handback = True
                         step_text = ""
                         last_text = ""
@@ -176,8 +177,8 @@ class _DeliveryStream:
                                 OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
                             )
                 elif kind == "turn_end":
-                    if in_handback or ev_source.startswith("worker-handback:"):
-                        # WorkerManager delivers handback turns proactively to avoid duplicate replies.
+                    if in_handback or ev_source.startswith(_PROACTIVE_SOURCES):
+                        # Proactive sources deliver their own replies to avoid duplicate messages.
                         in_handback = False
                         step_text = ""
                         last_text = ""
@@ -411,6 +412,12 @@ class GatewayManager:
                 "async": False,
             }
 
+        if msg.is_dm:
+            try:
+                self.store.record_owner_dm(msg.platform, msg.chat_id, user_id=msg.sender_id)
+            except OSError:
+                pass
+
         cmd_reply = commands.handle_command(self, msg)
         if cmd_reply is not None:
             self._send_reply(adapter, msg, cmd_reply)
@@ -481,6 +488,73 @@ class GatewayManager:
             "session_id": controller.dir.name,
             "async": True,
         }
+
+    def resolve_owner_dm(self, platform: str = "", chat_id: str = "") -> tuple[str, str] | None:
+        """Resolve the target (platform, chat_id) for proactive owner notifications."""
+        plat = str(platform or "").strip()
+        cid = str(chat_id or "").strip()
+        if plat and cid:
+            return (plat, cid) if plat in self.adapters else None
+        owner_dms = self.store.owner_dms()
+        owners = self.store.redacted_status().get("owners") or {}
+        if plat:
+            if plat not in self.adapters:
+                return None
+            rec = owner_dms.get(plat)
+            if rec and rec.get("chat_id"):
+                return (plat, str(rec["chat_id"]))
+            ids = owners.get(plat)
+            if isinstance(ids, list) and ids:
+                return (plat, "local-dm" if plat == "local" else str(ids[0]))
+            return None
+        primary = self.store.primary_owner_dm()
+        if primary:
+            p_plat, p_chat = str(primary["platform"]), str(primary["chat_id"])
+            if p_plat in self.adapters:
+                return (p_plat, p_chat)
+        ranked = sorted(
+            owner_dms.items(),
+            key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+            reverse=True,
+        )
+        for dm_plat, rec in ranked:
+            if dm_plat in self.adapters and rec.get("chat_id"):
+                return (dm_plat, str(rec["chat_id"]))
+        for ext_plat in ("feishu", "telegram"):
+            ids = owners.get(ext_plat)
+            if ext_plat in self.adapters and isinstance(ids, list) and ids:
+                return (ext_plat, str(ids[0]))
+        for other_plat, ids in owners.items():
+            if other_plat != "local" and other_plat in self.adapters and isinstance(ids, list) and ids:
+                return (other_plat, str(ids[0]))
+        local_ids = owners.get("local")
+        if "local" in self.adapters and isinstance(local_ids, list) and local_ids:
+            return ("local", "local-dm")
+        return None
+
+    def notify_owner(
+        self,
+        text: str,
+        *,
+        platform: str = "",
+        chat_id: str = "",
+        controller: Controller | None = None,
+    ) -> dict[str, Any]:
+        """Deliver a proactive message to the owner's explicit or primary paired DM."""
+        body = str(text or "").strip()
+        if not body:
+            return {"delivered": False, "platform": platform, "chat_id": chat_id, "error": "Message is empty."}
+        target = self.resolve_owner_dm(platform, chat_id)
+        if target is None:
+            return {
+                "delivered": False,
+                "platform": platform,
+                "chat_id": chat_id,
+                "error": "No paired owner DM available. Send a DM first or pass --platform and --chat.",
+            }
+        target_plat, target_chat = target
+        ok = self.deliver_proactive(target_plat, target_chat, body, controller=controller)
+        return {"delivered": ok, "platform": target_plat, "chat_id": target_chat}
 
     def deliver_proactive(
         self,

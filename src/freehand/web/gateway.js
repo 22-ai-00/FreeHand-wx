@@ -161,6 +161,111 @@
       wrap.append(wkSec);
     }
 
+    const bud = info.budget || null;
+    if (bud) {
+      const budSec = el("div", "gw-section");
+      const costText = `$${Number(bud.cost_usd || 0).toFixed(2)} / $${Number(bud.daily_max_cost_usd || 0).toFixed(2)}`;
+      const turnText = `${bud.turns || 0} / ${bud.daily_max_turns || 0}`;
+      const runText = `${bud.runs || 0} / ${bud.daily_max_runs || 0}`;
+      budSec.append(
+        el("h3", "", tr("Autonomous Budget", "自主预算守卫")),
+        kvRow(tr("Status", "状态"), bud.tripped ? tr("Tripped", "已熔断") : tr("OK", "正常")),
+        kvRow(tr("Cost", "费用"), costText),
+        kvRow(tr("Turns", "轮次"), turnText),
+        kvRow(tr("Runs", "运行次数"), runText),
+      );
+      if (bud.trip_reason) budSec.append(el("div", "gw-err", bud.trip_reason));
+      wrap.append(budSec);
+    }
+
+    const sch = info.schedules || null;
+    if (sch) {
+      const schSec = el("div", "gw-section");
+      schSec.append(
+        el("h3", "", tr("Schedules", "定时与触发器")),
+        kvRow(
+          tr("Summary", "概况"),
+          `${sch.enabled || 0} ${tr("enabled", "启用")}, ${sch.paused || 0} ${tr("paused", "暂停")}`,
+        ),
+      );
+      const recentSch = Array.isArray(sch.recent) ? sch.recent : [];
+      if (!recentSch.length) {
+        schSec.append(el("p", "empty", tr("No schedules configured yet.", "暂无定时或事件任务。")));
+      } else {
+        for (const s of recentSch) {
+          const card = el("div", "gw-item");
+          const head = el("div", "gw-item-head");
+          const dotCls = !s.enabled ? "warn"
+            : s.last_status === "budget_exceeded" || s.last_status === "failed" ? "err" : "ok";
+          head.append(
+            el("span", "gw-state-dot " + dotCls),
+            el("strong", "", s.name || s.id),
+            el("span", "gw-badge", s.kind || "cron"),
+          );
+          card.append(head);
+          const spec = s.expr || (s.interval_s ? `every ${s.interval_s}s` : (s.watch_path || s.run_at_iso || s.kind));
+          const metaParts = [s.id, spec, s.target || "worker"];
+          if (s.last_status) metaParts.push(`last=${s.last_status}`);
+          card.append(el("div", "gw-meta", metaParts.join(" · ")));
+          const actions = el("div", "gw-actions");
+          const runBtn = el("button", "btn", tr("Run", "立即运行"));
+          runBtn.type = "button";
+          runBtn.addEventListener("click", guard(async () => {
+            await api(`/api/assistant/schedules/${encodeURIComponent(s.id)}/run`, {});
+            toast(tr(`Triggered ${s.name || s.id}`, `已触发 ${s.name || s.id}`));
+            await renderDrawer(body);
+          }));
+          const toggleAction = s.enabled ? "disable" : "enable";
+          const toggleBtn = el("button", "btn", s.enabled ? tr("Pause", "暂停") : tr("Resume", "恢复"));
+          toggleBtn.type = "button";
+          toggleBtn.addEventListener("click", guard(async () => {
+            await api(`/api/assistant/schedules/${encodeURIComponent(s.id)}/${toggleAction}`, {});
+            toast(tr(
+              s.enabled ? `Paused ${s.name || s.id}` : `Resumed ${s.name || s.id}`,
+              s.enabled ? `已暂停 ${s.name || s.id}` : `已恢复 ${s.name || s.id}`,
+            ));
+            await renderDrawer(body);
+          }));
+          actions.append(runBtn, toggleBtn);
+          card.append(actions);
+          schSec.append(card);
+        }
+      }
+      wrap.append(schSec);
+    }
+
+    const ideas = info.ideas || null;
+    if (ideas) {
+      const ideaSec = el("div", "gw-section");
+      ideaSec.append(
+        el("h3", "", tr("Ideas", "灵感池")),
+        kvRow(
+          tr("Pool", "概况"),
+          `${ideas.open || 0} ${tr("open", "待探索")}, ${ideas.exploring || 0} ${tr("exploring", "探索中")}, `
+          + `${ideas.done || 0} ${tr("done", "已完成")}`,
+        ),
+      );
+      const recentIdeas = Array.isArray(ideas.recent) ? ideas.recent : [];
+      if (!recentIdeas.length) {
+        ideaSec.append(el("p", "empty", tr("No active ideas yet.", "暂无活跃灵感。")));
+      } else {
+        for (const item of recentIdeas) {
+          const card = el("div", "gw-item");
+          const head = el("div", "gw-item-head");
+          head.append(
+            el("span", "gw-state-dot " + (item.status === "exploring" ? "warn" : "ok")),
+            el("strong", "", item.title || item.id),
+            el("span", "gw-badge", `p${item.priority || 3} · ${item.status || "open"}`),
+          );
+          card.append(head);
+          const meta = item.tags_text ? `${item.id} · ${item.tags_text}` : item.id;
+          card.append(el("div", "gw-meta", meta));
+          ideaSec.append(card);
+        }
+      }
+      wrap.append(ideaSec);
+    }
+
     const adaptersSec = el("div", "gw-section");
     adaptersSec.append(el("h3", "", tr("Adapters", "通道适配器")));
     const adapters = data.adapters || [];

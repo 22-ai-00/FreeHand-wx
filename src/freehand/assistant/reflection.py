@@ -1,0 +1,495 @@
+"""Periodic reflection loop (light, daily, weekly) with idempotent cursors and Git /veto safety."""
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from freehand import session
+from freehand.assistant import budget as budget_mod
+from freehand.assistant import home as assistant_home
+from freehand.assistant import ideas as ideas_mod
+from freehand.runtime.agent import Agent
+
+VALID_TIERS = ("light", "daily", "weekly")
+MAX_LIGHT_EPISODES = 25
+MAX_DAILY_EPISODES = 40
+MAX_DAILY_WORKERS = 20
+MAX_WEEKLY_JOURNALS = 7
+MAX_WEEKLY_IDEAS = 25
+DEFAULT_REFLECTION_MAX_TURNS = 12
+
+
+def _default_state() -> dict[str, Any]:
+    return {
+        "light": {"last_episode_id": 0, "last_run_ts": None, "runs": 0},
+        "daily": {"last_date": "", "last_run_ts": None, "runs": 0},
+        "weekly": {"last_week": "", "last_run_ts": None, "runs": 0},
+    }
+
+
+def _state_path(home_root: Path | None = None) -> Path:
+    root = Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
+    return root / "reflection.json"
+
+
+def load_reflection_state(home_root: Path | None = None) -> dict[str, Any]:
+    base = _default_state()
+    raw = assistant_home._read_json(_state_path(home_root))
+    for tier in VALID_TIERS:
+        if isinstance(raw.get(tier), dict):
+            base[tier] = {**base[tier], **raw[tier]}
+    return base
+
+
+def save_reflection_state(home_root: Path | None, state: dict[str, Any]) -> None:
+    assistant_home.atomic_write_json(_state_path(home_root), state, mode=0o600)
+
+
+def _open_readonly(db_path: Path) -> sqlite3.Connection:
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _collect_episodes_since_id(db_path: Path, last_episode_id: int, *, limit: int) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    try:
+        with contextlib.closing(_open_readonly(db_path)) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, epoch_id, turn_index, timestamp, source,
+                       user_text, assistant_text, tool_summary
+                FROM episodes
+                WHERE id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (int(last_episode_id), int(limit)),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    return [dict(r) for r in rows]
+
+
+def _collect_episodes_since_ts(db_path: Path, since_ts: float, *, limit: int) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    try:
+        with contextlib.closing(_open_readonly(db_path)) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, epoch_id, turn_index, timestamp, source,
+                       user_text, assistant_text, tool_summary
+                FROM episodes
+                WHERE timestamp >= ?
+                ORDER BY timestamp ASC, id ASC
+                LIMIT ?
+                """,
+                (float(since_ts), int(limit)),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    return [dict(r) for r in rows]
+
+
+def _collect_workers_since_ts(db_path: Path, since_ts: float, *, limit: int) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    try:
+        with contextlib.closing(_open_readonly(db_path)) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, status, result_summary, error, finished_at
+                FROM workers
+                WHERE finished_at IS NOT NULL AND finished_at >= ?
+                ORDER BY finished_at ASC
+                LIMIT ?
+                """,
+                (float(since_ts), int(limit)),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    return [dict(r) for r in rows]
+
+
+def _collect_recent_journals(journal_dir: Path, today: _dt.date, *, days: int = 7) -> list[dict[str, Any]]:
+    if not journal_dir.is_dir():
+        return []
+    cutoff = today - _dt.timedelta(days=max(0, days - 1))
+    found: list[dict[str, Any]] = []
+    for path in sorted(journal_dir.glob("*.md")):
+        try:
+            d = _dt.date.fromisoformat(path.stem)
+        except ValueError:
+            continue
+        if cutoff <= d <= today:
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if content:
+                found.append({"date": path.stem, "path": str(path), "content": content[:4000]})
+    return found[-MAX_WEEKLY_JOURNALS:]
+
+
+def _clip(text: str, limit: int = 400) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
+
+
+def _format_episodes(episodes: list[dict[str, Any]]) -> str:
+    if not episodes:
+        return "(none)"
+    blocks: list[str] = []
+    for ep in episodes:
+        lines = [f"- Episode #{ep['id']} (session={ep['session_id']}, ep{ep['epoch_id']}, t{ep['turn_index']})"]
+        if ep.get("user_text"):
+            lines.append(f"  user: {_clip(ep['user_text'], 350)}")
+        if ep.get("assistant_text"):
+            lines.append(f"  assistant: {_clip(ep['assistant_text'], 350)}")
+        if ep.get("tool_summary"):
+            lines.append(f"  tools: {_clip(ep['tool_summary'], 220)}")
+        blocks.append("\n".join(lines))
+    return "\n".join(blocks)
+
+
+def _format_workers(workers: list[dict[str, Any]]) -> str:
+    if not workers:
+        return "(none)"
+    lines: list[str] = []
+    for w in workers:
+        detail = _clip(w.get("result_summary") or w.get("error") or "", 260)
+        lines.append(f"- Worker `{w['id']}` [{w['status']}] {w['title']}" + (f" — {detail}" if detail else ""))
+    return "\n".join(lines)
+
+
+def _collect_context(tier: str, home: assistant_home.AssistantHome, state: dict[str, Any], now_ts: float) -> dict:
+    local_dt = _dt.datetime.fromtimestamp(now_ts)
+    today = local_dt.date()
+    day_start_ts = _dt.datetime.combine(today, _dt.time.min).timestamp()
+    week_key = f"{today.isocalendar().year}-W{today.isocalendar().week:02d}"
+
+    if tier == "light":
+        last_ep = int((state.get("light") or {}).get("last_episode_id") or 0)
+        eps = _collect_episodes_since_id(home.episodes_db_path, last_ep, limit=MAX_LIGHT_EPISODES)
+        max_ep = max((int(e["id"]) for e in eps), default=last_ep)
+        return {
+            "date": today.isoformat(),
+            "week": week_key,
+            "episodes": eps,
+            "max_episode_id": max_ep,
+            "workers": [],
+            "journals": [],
+            "ideas": [],
+            "would_run": bool(eps),
+            "reason": "" if eps else "no_new_episodes",
+            "counts": {"episodes": len(eps)},
+        }
+
+    if tier == "daily":
+        last_run_ts = (state.get("daily") or {}).get("last_run_ts")
+        since_ts = day_start_ts
+        if isinstance(last_run_ts, (int, float)) and last_run_ts > day_start_ts:
+            since_ts = float(last_run_ts)
+        eps = _collect_episodes_since_ts(home.episodes_db_path, since_ts, limit=MAX_DAILY_EPISODES)
+        workers = _collect_workers_since_ts(home.workers_db_path, since_ts, limit=MAX_DAILY_WORKERS)
+        has_activity = bool(eps or workers)
+        return {
+            "date": today.isoformat(),
+            "week": week_key,
+            "episodes": eps,
+            "max_episode_id": max((int(e["id"]) for e in eps), default=0),
+            "workers": workers,
+            "journals": [],
+            "ideas": [],
+            "would_run": has_activity,
+            "reason": "" if has_activity else "no_new_activity",
+            "counts": {"episodes": len(eps), "workers": len(workers)},
+        }
+
+    journals = _collect_recent_journals(home.journal_dir, today, days=7)
+    active_ideas = ideas_mod.readonly_list(home.ideas_db_path, status="active", limit=MAX_WEEKLY_IDEAS)
+    has_material = bool(journals or active_ideas)
+    return {
+        "date": today.isoformat(),
+        "week": week_key,
+        "episodes": [],
+        "max_episode_id": 0,
+        "workers": [],
+        "journals": journals,
+        "ideas": active_ideas,
+        "would_run": has_material,
+        "reason": "" if has_material else "no_journals_or_ideas",
+        "counts": {"journals": len(journals), "ideas": len(active_ideas)},
+    }
+
+
+def build_reflection_prompt(tier: str, home: assistant_home.AssistantHome, ctx: dict[str, Any]) -> str:
+    ideas_cli = assistant_home.ideas_cli_command()
+    today = ctx["date"]
+    journal_file = home.journal_dir / f"{today}.md"
+    common_footer = (
+        "Tools available via bash:\n"
+        f"- Record an idea: `{ideas_cli} add \"<title>\" --body \"<details>\" --tags tag1,tag2 --priority 3 "
+        f"--source reflect:{tier} --json`\n"
+        f"- List active ideas: `{ideas_cli} list --status active --json`\n"
+        f"- Close/prune ideas: `{ideas_cli} done <id>` or `{ideas_cli} dismiss <id>`\n\n"
+        "Constraints:\n"
+        "- Only write concise, genuinely durable facts (`- YYYY-MM-DD: fact`).\n"
+        "- Avoid duplicating facts already present in MEMORY.md or USER.md.\n"
+        "- Do not modify unrelated files outside your assistant home."
+    )
+
+    if tier == "light":
+        return (
+            f"# Light Reflection ({today})\n\n"
+            f"Review the new conversation episodes below and distill any durable insights into "
+            f"`{home.memory_path}` or `{home.user_path}`. If you spot a worthwhile follow-up spark, "
+            "capture it in the idea pool using the ideas CLI.\n\n"
+            "## New Episodes\n"
+            f"{_format_episodes(ctx['episodes'])}\n\n"
+            f"{common_footer}\n"
+        )
+
+    if tier == "daily":
+        return (
+            f"# Daily Reflection ({today})\n\n"
+            "Summarize today's episodes and background worker outcomes into:\n"
+            f"- Journal entry: `{journal_file}`\n"
+            f"- Durable facts (if any): `{home.memory_path}`\n"
+            f"- Growth milestones (if any): `{home.autobiography_path}`\n"
+            "Capture follow-up sparks in the idea pool if appropriate.\n\n"
+            "## Today's Episodes\n"
+            f"{_format_episodes(ctx['episodes'])}\n\n"
+            "## Today's Completed Workers\n"
+            f"{_format_workers(ctx['workers'])}\n\n"
+            f"{common_footer}\n"
+        )
+
+    journal_text = "\n\n".join(
+        f"### {j['date']} (`{j['path']}`)\n{j['content']}" for j in ctx["journals"]
+    ) or "(none)"
+    ideas_text = "\n".join(
+        f"- `{i['id']}` [p{i['priority']} {i['status']}] {i['title']}"
+        + (f" ({i['tags_text']})" if i.get("tags_text") else "")
+        for i in ctx["ideas"]
+    ) or "(none)"
+    return (
+        f"# Weekly Reflection ({ctx['week']}, ending {today})\n\n"
+        f"Review the past 7 days of journals and open ideas. Consolidate durable patterns into "
+        f"`{home.memory_path}`, add significant growth notes to `{home.autobiography_path}`, "
+        "and prune stale ideas via the ideas CLI (`done` or `dismiss`).\n\n"
+        "## Past 7 Days' Journals\n"
+        f"{journal_text}\n\n"
+        "## Active Ideas\n"
+        f"{ideas_text}\n\n"
+        f"{common_footer}\n"
+    )
+
+
+def _advance_cursor(tier: str, state: dict[str, Any], ctx: dict[str, Any], now_ts: float) -> dict[str, Any]:
+    updated = {k: dict(v) for k, v in state.items()}
+    slot = updated.setdefault(tier, {})
+    slot["last_run_ts"] = now_ts
+    slot["runs"] = int(slot.get("runs") or 0) + 1
+    if tier == "light":
+        prev = int(slot.get("last_episode_id") or 0)
+        slot["last_episode_id"] = max(prev, int(ctx.get("max_episode_id") or 0))
+    elif tier == "daily":
+        slot["last_date"] = ctx["date"]
+    elif tier == "weekly":
+        slot["last_week"] = ctx["week"]
+    return updated
+
+
+def run_reflection(
+    tier: str,
+    *,
+    home_root: Path | None = None,
+    hub: Any = None,
+    model: str | None = None,
+    provider: str | None = None,
+    max_turns: int | None = None,
+    max_cost_usd: float | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Execute (or dry-run) one reflection cycle with budget guard, cursor idempotency, and Git commit."""
+    clean_tier = str(tier or "").strip().lower()
+    if clean_tier not in VALID_TIERS:
+        raise ValueError(f"Unsupported reflection tier {tier!r}; expected one of {', '.join(VALID_TIERS)}.")
+    now = time.time() if now_ts is None else float(now_ts)
+    home = assistant_home.AssistantHome(home_root)
+    state = load_reflection_state(home.root)
+    ctx = _collect_context(clean_tier, home, state, now)
+    prompt = build_reflection_prompt(clean_tier, home, ctx)
+    budget_tracker = budget_mod.BudgetTracker(home.budget_db_path)
+
+    if dry_run:
+        return {
+            "ok": True,
+            "tier": clean_tier,
+            "dry_run": True,
+            "would_run": bool(ctx["would_run"] or force),
+            "reason": ctx["reason"] if not (ctx["would_run"] or force) else "ready",
+            "counts": ctx["counts"],
+            "cursor": state[clean_tier],
+            "budget": budget_mod.readonly_status(home.budget_db_path, now_ts=now),
+            "prompt": prompt,
+        }
+
+    if not ctx["would_run"] and not force:
+        return {
+            "ok": True,
+            "tier": clean_tier,
+            "status": "skipped",
+            "reason": ctx["reason"],
+            "counts": ctx["counts"],
+            "cursor": state[clean_tier],
+            "budget": budget_mod.readonly_status(home.budget_db_path, now_ts=now),
+        }
+
+    acq = budget_tracker.try_acquire(
+        kind="reflection",
+        source_id=f"reflect:{clean_tier}",
+        title=f"Reflection ({clean_tier})",
+        now_ts=now,
+    )
+    if not acq["allowed"]:
+        gateway = getattr(hub, "gateway", None) if hub is not None else None
+        if gateway is not None and acq.get("should_notify"):
+            res = gateway.notify_owner(
+                f"Autonomous budget guard tripped: {acq['reason']}\n"
+                "Scheduled/reflection runs are paused for today. "
+                "Your direct chats and manual workers remain unrestricted."
+            )
+            if res.get("delivered"):
+                budget_tracker.record_notice_target(
+                    str(acq.get("day") or ""),
+                    str(res.get("platform") or ""),
+                    str(res.get("chat_id") or ""),
+                )
+        return {
+            "ok": False,
+            "tier": clean_tier,
+            "status": "budget_exceeded",
+            "reason": str(acq["reason"]),
+            "counts": ctx["counts"],
+            "cursor": state[clean_tier],
+            "budget": acq["status"],
+        }
+
+    budget_run_id = str(acq["run_id"])
+    home.bootstrap()
+    assistant_home.ensure_bin_on_path(home.bin_dir)
+    if clean_tier == "daily":
+        home.journal_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    overrides: dict[str, Any] = {}
+    if model:
+        overrides["model"] = str(model).strip()
+    if provider:
+        overrides["provider"] = str(provider).strip()
+    probe_cfg = session.new_config(home.root, interactive=False, overrides=overrides or None)
+    default_turns = min(DEFAULT_REFLECTION_MAX_TURNS, int(acq["remaining_turns"]))
+    eff_turns, eff_cost = budget_mod.per_run_limits(
+        float(acq["remaining_cost_usd"]),
+        int(acq["remaining_turns"]),
+        requested_max_turns=max_turns if max_turns is not None else default_turns,
+        requested_max_cost_usd=max_cost_usd,
+        session_cfg=probe_cfg,
+    )
+    overrides["max_turns"] = eff_turns
+    if eff_cost is not None:
+        overrides["max_cost_usd"] = eff_cost
+
+    sdir = session.create(home.root, interactive=False, overrides=overrides, project=False)
+    meta_path = sdir / "session.json"
+    info = assistant_home._read_json(meta_path)
+    info["title"] = f"[Reflection · {clean_tier}] {ctx['date']}"
+    info["assistant_reflection"] = True
+    info["reflection_tier"] = clean_tier
+    session._atomic_write_json(meta_path, info)
+
+    (sdir / "task.md").write_text(
+        session.context_block(home.root, project=False, extra_blocks=[home.context_block()]) + prompt,
+        encoding="utf-8",
+    )
+
+    agent = Agent(sdir)
+    agent.log_to_stderr = False
+    try:
+        agent.run()
+    except Exception as exc:  # noqa: BLE001
+        cost_usd, cost_known, turns = budget_mod.session_usage(sdir)
+        budget_tracker.record_outcome(
+            budget_run_id,
+            status="failed",
+            cost_usd=cost_usd,
+            cost_known=cost_known,
+            turns=turns,
+            session_id=sdir.name,
+            error=str(exc),
+            now_ts=time.time(),
+        )
+        return {
+            "ok": False,
+            "tier": clean_tier,
+            "status": "failed",
+            "session_id": sdir.name,
+            "error": str(exc),
+            "cost_usd": cost_usd,
+            "turns": turns,
+            "counts": ctx["counts"],
+            "cursor": state[clean_tier],
+            "budget": budget_tracker.status(now_ts=now),
+        }
+
+    run_meta = assistant_home._read_json(sdir / ".state" / "meta.json")
+    raw_status = str(run_meta.get("status") or "failed")
+    summary = str(run_meta.get("finish_summary") or "")
+    cost_usd, cost_known, turns = budget_mod.session_usage(sdir)
+    ok = raw_status in ("done", "replied")
+    final_status = "completed" if ok else "failed"
+    budget_tracker.record_outcome(
+        budget_run_id,
+        status=final_status,
+        cost_usd=cost_usd,
+        cost_known=cost_known,
+        turns=turns,
+        session_id=sdir.name,
+        error="" if ok else (summary or raw_status),
+        now_ts=time.time(),
+    )
+
+    git_res: dict[str, Any] = {"committed": False}
+    new_cursor = state[clean_tier]
+    if ok:
+        git_res = home.commit_turn(session_id=sdir.name, reason=f"reflect:{clean_tier}", timestamp=now)
+        new_state = _advance_cursor(clean_tier, state, ctx, now)
+        save_reflection_state(home.root, new_state)
+        new_cursor = new_state[clean_tier]
+
+    return {
+        "ok": ok,
+        "tier": clean_tier,
+        "status": final_status,
+        "session_id": sdir.name,
+        "summary": summary,
+        "cost_usd": cost_usd,
+        "cost_known": cost_known,
+        "turns": turns,
+        "counts": ctx["counts"],
+        "git": git_res,
+        "cursor": new_cursor,
+        "budget": budget_tracker.status(now_ts=now),
+    }

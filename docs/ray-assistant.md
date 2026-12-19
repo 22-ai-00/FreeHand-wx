@@ -1,0 +1,260 @@
+# Ray (文鳐) Persistent Assistant Guide
+
+FreeHand-wx adds a minimalist, local-first persistent assistant layer anchored at `~/.ray-fh`
+(overridable via `FREEHAND_ASSISTANT_HOME`), keeping upstream `~/.freehand` and the core runtime untouched.
+
+## Quick Overview
+
+- **Persistent Daemon & Gateway**: always-on loopback Hub (`127.0.0.1:18790` by default) hosting the canonical
+  assistant session (`主生命流 · Ray`), Feishu WebSocket / Telegram / Local messaging adapters, background workers,
+  and the proactive scheduler.
+- **Portable Memory Home (`~/.ray-fh`)**: `SELF.md`, `USER.md`, `MEMORY.md`, `AUTOBIOGRAPHY.md`, `journal/`,
+  `skills/`, `bin/` — auto-versioned in a local Git repo with 1-turn `/veto` rollback. Runtime DBs (`*.sqlite`),
+  tokens, `channels.json`, `daemon.json`, `assistant.json`, and `reflection.json` are excluded via `.gitignore`
+  and defense-in-depth unstaging.
+- **Background Workers (`workers.sqlite`)**: non-blocking isolated FreeHand sessions with concurrency caps and
+  coalesced `[worker-handback]` wakeup.
+- **Proactive Scheduler (`schedules.sqlite`) & Budget Guard (`budget.sqlite`)**: cron, one-shot, heartbeat,
+  authenticated webhook, and file-watch triggers with zero-cost `check_cmd` pre-filters and a hard daily
+  autonomous budget circuit breaker.
+- **Ideas (`ideas.sqlite`) & Reflection**: lightweight idea pool and `light` / `daily` / `weekly` reflection
+  cycles with idempotent cursors and Git auto-snapshots.
+
+---
+
+## 1. Configure a Provider (Env Vars Only)
+
+For any OpenAI-compatible endpoint (local server, gateway, or hosted provider), set env vars without writing
+secrets into tracked files:
+
+```sh
+export FREEHAND_PROVIDER=openai-chat
+export FREEHAND_API_BASE=https://api.example.com/v1
+export FREEHAND_API_KEY=your-api-key-here
+export FREEHAND_MODEL=your-model-name
+```
+
+You can also use standard FreeHand sign-in (`freehand login openai`, `freehand login anthropic`, etc.).
+
+---
+
+## 2. Run the Persistent Daemon
+
+```sh
+# Start in background (persistent mode disables idle auto-shutdown)
+freehand daemon start
+
+# Check status / stop / restart
+freehand daemon status
+freehand daemon restart
+freehand daemon stop
+```
+
+Optional OS auto-start configs:
+
+```sh
+# macOS launchd plist (stdout or --install)
+freehand gateway service-config --platform macos
+freehand gateway service-config --platform macos --install
+
+# Linux systemd --user unit
+freehand gateway service-config --platform linux
+freehand gateway service-config --platform linux --install
+```
+
+---
+
+## 3. Configure Messaging Adapters & Pair the Owner
+
+Set credentials via environment variables (or `*_env` references in `~/.ray-fh/channels.json`):
+
+```sh
+# Feishu (WebSocket long connection)
+export FEISHU_APP_ID=...
+export FEISHU_APP_SECRET=...
+export FEISHU_DOMAIN=feishu   # or lark
+
+# Telegram (pure-stdlib long polling)
+export TELEGRAM_BOT_TOKEN=...
+```
+
+Security is default-deny in Python before any LLM call:
+
+- Unknown DM senders receive a short-lived one-time pairing code (`freehand gateway approve <CODE>`).
+- Non-owner messages in group chats are silently ignored.
+- Owner DMs route to the canonical assistant session and update the primary DM target for `freehand notify`.
+- Group chats must be explicitly bound:
+
+```sh
+# Allow directly or approve a pairing request
+freehand gateway allow local owner-1
+freehand gateway approve ABCD-1234
+
+# Bind a group chat to the canonical session or a project directory
+freehand gateway bind feishu oc_xxx canonical
+freehand gateway bind telegram -10012345 /path/to/repo
+
+# Test via local loopback adapter without external bots
+freehand gateway send "Hello Ray" --sender-id owner-1
+```
+
+---
+
+## 4. Attach via Desktop IDE or CLI
+
+- **Web / Desktop IDE**: click `主生命流 · Ray` in the header bar to open the canonical session, or click the
+  Gateway badge to inspect Adapters, Memory & Epoch, Background Workers, Autonomous Budget, Schedules, and Ideas.
+- **Terminal CLI**:
+
+```sh
+# Interactive attach (detaching keeps the daemon and session running)
+freehand --attach
+
+# One-shot prompt against the live canonical session
+freehand --attach -p "Summarize today's changes"
+```
+
+---
+
+## 5. Memory, Versioning & `/veto`
+
+```sh
+freehand memory stats --json
+freehand memory search "deployment note" --limit 5
+freehand memory recent --limit 10
+freehand memory show 12
+freehand memory history --limit 10
+freehand memory veto --dry-run
+freehand memory veto
+freehand memory rollover --keep 4 --force
+```
+
+In gateway chats, send `/veto`, `/veto --dry-run`, `/rollover`, or `/status`.
+
+---
+
+## 6. Background Workers
+
+```sh
+freehand worker spawn "Run full lint and summarize failures" --title "Lint audit" --cwd /path/to/repo
+freehand worker list --status active
+freehand worker status <id>
+freehand worker result <id> --full
+freehand worker send <id> "Focus on src/freehand/"
+freehand worker cancel <id>
+```
+
+Adjust concurrency with `FREEHAND_MAX_WORKERS` (default `4`). In gateway chats, use `/workers`.
+
+---
+
+## 7. Proactive Scheduler, Pre-Filters & Notifications
+
+All trigger kinds run inside the persistent daemon:
+
+```sh
+# Recurring 5-field cron with zero-cost deterministic pre-filter
+freehand cron add --name "ci-watch" --cron "*/15 * * * *" \
+  --check-cmd 'test -f /tmp/alert.flag' \
+  --prompt "Inspect /tmp/alert.flag and summarize next steps" \
+  --target worker
+
+# Periodic heartbeat sending a deterministic notification (zero LLM cost)
+freehand cron add --name "ping" --every 3600 \
+  --check-cmd 'uptime' --require-output \
+  --prompt "Hourly host status" --target notify
+
+# One-shot reminder (auto-disables after firing)
+freehand cron add --name "release-note" --at "2026-12-20T09:00:00+08:00" \
+  --prompt "Draft release checklist" --target foreground
+
+# Authenticated webhook (returns a per-webhook token once at creation)
+freehand cron add --name "deploy-hook" --webhook \
+  --prompt "Summarize incoming deployment event" --target worker
+
+# File/directory/glob watcher (triggers only on content/size/mtime changes)
+freehand cron add --name "inbox-watch" --watch ~/notes/inbox \
+  --prompt "Triage newly added notes" --target worker
+
+# Manage schedules
+freehand cron list
+freehand cron show <id>
+freehand cron run <id> [--force] [--wait]
+freehand cron disable <id>
+freehand cron enable <id>
+freehand cron delete <id>
+freehand cron budget
+
+# Send a direct proactive notification to the owner's paired DM
+freehand notify "Build finished cleanly."
+freehand notify "Custom target" --platform local --chat dm-1
+```
+
+Trigger a webhook with its per-webhook token (or the Hub Bearer token):
+
+```sh
+curl -X POST http://127.0.0.1:18790/api/assistant/webhooks/<sched-id> \
+  -H "Content-Type: application/json" \
+  -H "X-Webhook-Token: <webhook-token>" \
+  -d '{"event": "build_complete"}'
+```
+
+In gateway chats, use `/cron`, `/cron run <id>`, `/cron pause <id>`, `/cron resume <id>`, `/cron del <id>`,
+and `/cron budget`.
+
+---
+
+## 8. Daily Autonomous Budget Circuit Breaker
+
+All autonomous background runs (`cron`, `heartbeat`, `webhook`, `file_watch`, `reflection`) are guarded by
+`~/.ray-fh/budget.sqlite`. Owner foreground chats and manual `freehand worker spawn` calls are **never** blocked.
+
+Configure via env vars (or `assistant.json["autonomous_budget"]`):
+
+```sh
+export FREEHAND_DAILY_AUTONOMOUS_BUDGET_USD=2.0   # default 2.0
+export FREEHAND_DAILY_AUTONOMOUS_MAX_TURNS=80     # default 80 (protects $0 local endpoints)
+export FREEHAND_DAILY_AUTONOMOUS_MAX_RUNS=30      # default 30 (protects $0 local endpoints)
+```
+
+When a cap trips, new autonomous LLM runs are recorded as `budget_exceeded` and at most one deduplicated daily
+notice is sent to the owner DM.
+
+---
+
+## 9. Ideas Pool & Periodic Reflection
+
+```sh
+# Manage ideas (~/.ray-fh/ideas.sqlite)
+freehand ideas add "Automate weekly release digest" --tags release,ops --priority 2
+freehand ideas list --status active
+freehand ideas show <id>
+freehand ideas update <id> --status exploring --priority 1
+freehand ideas done <id>
+freehand ideas dismiss <id>
+
+# Run or preview reflection tiers (light / daily / weekly)
+freehand reflect --tier light --dry-run
+freehand reflect --tier light
+freehand reflect --tier daily
+freehand reflect --tier weekly
+
+# Install paused-by-default daily (22:00) & weekly (Sun 10:00) reflection cron presets
+freehand cron install-reflection
+```
+
+Reflection updates `MEMORY.md`, `USER.md`, `AUTOBIOGRAPHY.md`, and `journal/YYYY-MM-DD.md`, advances its cursor
+in `~/.ray-fh/reflection.json` only on success, and auto-commits to `~/.ray-fh` Git so `/veto` reverts any
+unwanted edit in one step.
+
+---
+
+## 10. Self-Evolution (`skills/` & `bin/`)
+
+- **Executable helpers**: drop scripts into `~/.ray-fh/bin/` (`chmod +x`). The directory is automatically
+  prepended to `PATH` for the canonical session, workers, reflection runs, and `check_cmd` pre-filters.
+- **Live skills**: create `~/.ray-fh/skills/<name>/SKILL.md` with `name:` and `description:` front-matter.
+  Skills are live-discovered immediately in new sessions and `/api/commands` without restarting the daemon.
+- **Instant rollback**: every turn and reflection commits tracked edits under `~/.ray-fh` (`SELF.md`, `USER.md`,
+  `MEMORY.md`, `AUTOBIOGRAPHY.md`, `journal/`, `skills/`, `bin/`). Run `/veto` or `freehand memory veto` to
+  undo the latest commit cleanly.

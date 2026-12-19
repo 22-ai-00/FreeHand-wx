@@ -58,6 +58,7 @@ GITIGNORE_ENTRIES: tuple[str, ...] = (
     "daemon.json",
     "web.json",
     "assistant.json",
+    "reflection.json",
     "*token*",
     "*secret*",
     "*.key",
@@ -86,6 +87,7 @@ _FORBIDDEN_FILE_PATTERNS = (
     "daemon.json",
     "web.json",
     "assistant.json",
+    "reflection.json",
     "*token*",
     "*secret*",
     "*.key",
@@ -187,24 +189,74 @@ def workers_db_path() -> Path:
     return assistant_home() / "workers.sqlite"
 
 
-def memory_cli_command() -> str:
-    """Return an absolute command for this FreeHand installation's `memory` CLI, safe under `bash -lc`."""
+def schedules_db_path() -> Path:
+    return assistant_home() / "schedules.sqlite"
+
+
+def ideas_db_path() -> Path:
+    return assistant_home() / "ideas.sqlite"
+
+
+def budget_db_path() -> Path:
+    return assistant_home() / "budget.sqlite"
+
+
+def journal_dir() -> Path:
+    path = assistant_home() / "journal"
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+def ensure_bin_on_path(bin_path: Path | None = None) -> Path:
+    """Prepend assistant home's bin/ directory to PATH if it exists so helper scripts run directly."""
+    target = Path(bin_path).expanduser() if bin_path is not None else (_resolve_home_path() / "bin")
+    if target.is_dir():
+        target_str = str(target.resolve())
+        current = os.environ.get("PATH", "")
+        parts = [p for p in current.split(os.pathsep) if p] if current else []
+        if target_str not in parts:
+            os.environ["PATH"] = os.pathsep.join([target_str, *parts])
+    return target
+
+
+def _cli_command(subcommand: str) -> str:
+    """Return an absolute command for this FreeHand installation's subcommand, safe under `bash -lc`."""
     if getattr(sys, "frozen", False):
-        return f"{shlex.quote(sys.executable)} memory"
+        return f"{shlex.quote(sys.executable)} {subcommand}"
     sibling = Path(sys.executable).resolve().parent / "freehand"
     if sibling.is_file() and os.access(sibling, os.X_OK):
-        return f"{shlex.quote(str(sibling))} memory"
-    return f"{shlex.quote(sys.executable)} -m freehand memory"
+        return f"{shlex.quote(str(sibling))} {subcommand}"
+    return f"{shlex.quote(sys.executable)} -m freehand {subcommand}"
+
+
+def memory_cli_command() -> str:
+    """Return an absolute command for this FreeHand installation's `memory` CLI, safe under `bash -lc`."""
+    return _cli_command("memory")
 
 
 def worker_cli_command() -> str:
     """Return an absolute command for this FreeHand installation's `worker` CLI, safe under `bash -lc`."""
-    if getattr(sys, "frozen", False):
-        return f"{shlex.quote(sys.executable)} worker"
-    sibling = Path(sys.executable).resolve().parent / "freehand"
-    if sibling.is_file() and os.access(sibling, os.X_OK):
-        return f"{shlex.quote(str(sibling))} worker"
-    return f"{shlex.quote(sys.executable)} -m freehand worker"
+    return _cli_command("worker")
+
+
+def cron_cli_command() -> str:
+    """Return an absolute command for this FreeHand installation's `cron` CLI, safe under `bash -lc`."""
+    return _cli_command("cron")
+
+
+def notify_cli_command() -> str:
+    """Return an absolute command for this FreeHand installation's `notify` CLI, safe under `bash -lc`."""
+    return _cli_command("notify")
+
+
+def ideas_cli_command() -> str:
+    """Return an absolute command for this FreeHand installation's `ideas` CLI, safe under `bash -lc`."""
+    return _cli_command("ideas")
+
+
+def reflect_cli_command() -> str:
+    """Return an absolute command for this FreeHand installation's `reflect` CLI, safe under `bash -lc`."""
+    return _cli_command("reflect")
 
 
 def atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
@@ -325,6 +377,26 @@ class AssistantHome:
     @property
     def workers_db_path(self) -> Path:
         return self.root / "workers.sqlite"
+
+    @property
+    def schedules_db_path(self) -> Path:
+        return self.root / "schedules.sqlite"
+
+    @property
+    def ideas_db_path(self) -> Path:
+        return self.root / "ideas.sqlite"
+
+    @property
+    def budget_db_path(self) -> Path:
+        return self.root / "budget.sqlite"
+
+    @property
+    def reflection_state_path(self) -> Path:
+        return self.root / "reflection.json"
+
+    @property
+    def journal_dir(self) -> Path:
+        return self.root / "journal"
 
     @property
     def gitignore_path(self) -> Path:
@@ -657,17 +729,26 @@ class AssistantHome:
         handoff: str = "",
         memory_cli: str | None = None,
         worker_cli: str | None = None,
+        cron_cli: str | None = None,
+        notify_cli: str | None = None,
+        ideas_cli: str | None = None,
+        reflect_cli: str | None = None,
         max_file_chars: int = 4000,
         max_memory_chars: int = 8000,
     ) -> str:
         """Build a concise prompt-cache-friendly <assistant-context> block for session or epoch start."""
         cli_cmd = memory_cli or memory_cli_command()
         w_cli_cmd = worker_cli or worker_cli_command()
+        c_cli_cmd = cron_cli or cron_cli_command()
+        n_cli_cmd = notify_cli or notify_cli_command()
+        i_cli_cmd = ideas_cli or ideas_cli_command()
+        r_cli_cmd = reflect_cli or reflect_cli_command()
         lines = [
             f'<assistant-context home="{self.root}">',
             f"Persistent assistant home: `{self.root}` (auto-versioned in local Git; `/veto` reverts the last turn).",
-            f"Reusable skills directory: `{self.skills_dir}` (`<name>/SKILL.md`, loaded automatically).",
-            f"Helper scripts directory: `{self.bin_dir}`.",
+            f"Reusable skills directory: `{self.skills_dir}` (`<name>/SKILL.md`, live-discovered automatically).",
+            f"Helper scripts directory: `{self.bin_dir}` (on PATH; executable scripts run directly via bash).",
+            f"Daily journal directory: `{self.journal_dir}` (`YYYY-MM-DD.md`).",
             f"Autobiography log: `{self.autobiography_path}`.",
             "",
             "Episodic memory & versioning CLI (run via bash):",
@@ -689,6 +770,14 @@ class AssistantHome:
             f"- `{w_cli_cmd} cancel <id> [--json]`",
             "Finished workers wake you automatically with a `[worker-handback]` message; "
             "reply right away after spawning.",
+            "",
+            "Scheduler, notifications, ideas & reflection CLI (run via bash):",
+            f"- `{c_cli_cmd} add --name '...' (--cron '...' | --every N | --at '<ISO>' | --webhook | --watch <path>) "
+            "--prompt '...' [--check-cmd '...'] [--target worker|foreground|notify] [--paused] [--json]`",
+            f"- `{c_cli_cmd} list|show|enable|disable|delete|run|budget|install-reflection ... [--json]`",
+            f"- `{n_cli_cmd} \"<message>\" [--platform <p>] [--chat <id>] [--json]`",
+            f"- `{i_cli_cmd} add|list|show|update|done|dismiss ... [--json]`",
+            f"- `{r_cli_cmd} --tier light|daily|weekly [--dry-run] [--json]`",
         ]
         for label, path, limit in (
             ("SELF.md", self.self_path, max_file_chars),
@@ -839,8 +928,41 @@ def _readonly_workers_summary(hub: Any = None) -> dict[str, Any]:
     return workers.readonly_summary(root / "workers.sqlite", limit=8)
 
 
+def _readonly_schedules_summary(hub: Any = None) -> dict[str, Any]:
+    """Read-only summary of persistent schedules (never creates schedules.sqlite or leaks secrets)."""
+    from freehand.assistant import scheduler
+
+    manager = getattr(hub, "scheduler", None) if hub is not None else None
+    if manager is not None:
+        return manager.readonly_summary(limit=8)
+    root = _resolve_home_path()
+    return scheduler.readonly_summary(root / "schedules.sqlite", limit=8)
+
+
+def _readonly_budget_summary(hub: Any = None) -> dict[str, Any]:
+    """Read-only summary of daily autonomous budget (never creates budget.sqlite)."""
+    from freehand.assistant import budget
+
+    tracker = getattr(hub, "budget", None) if hub is not None else None
+    if tracker is not None:
+        return tracker.status(recent_limit=5)
+    root = _resolve_home_path()
+    return budget.readonly_status(root / "budget.sqlite", recent_limit=5)
+
+
+def _readonly_ideas_summary(hub: Any = None) -> dict[str, Any]:
+    """Read-only summary of the idea pool (never creates ideas.sqlite)."""
+    from freehand.assistant import ideas
+
+    store = getattr(hub, "ideas", None) if hub is not None else None
+    if store is not None:
+        return store.readonly_summary(limit=5)
+    root = _resolve_home_path()
+    return ideas.readonly_summary(root / "ideas.sqlite", limit=5)
+
+
 def assistant_info(hub: Any = None) -> dict[str, Any]:
-    """Read-only summary of the canonical assistant, gateway, memory, epoch, and worker state."""
+    """Read-only summary of the canonical assistant, gateway, memory, epoch, workers, schedules, budget, and ideas."""
     root = _resolve_home_path()
     sid = get_canonical_session_id()
     busy = False
@@ -861,4 +983,7 @@ def assistant_info(hub: Any = None) -> dict[str, Any]:
         "gateway": gw_summary,
         "memory": _readonly_memory_summary(sid),
         "workers": _readonly_workers_summary(hub),
+        "schedules": _readonly_schedules_summary(hub),
+        "budget": _readonly_budget_summary(hub),
+        "ideas": _readonly_ideas_summary(hub),
     }

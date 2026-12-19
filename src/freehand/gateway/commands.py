@@ -18,6 +18,7 @@ HELP_TEXT = (
     "- `/veto [--dry-run]` — revert the most recent assistant-home Git snapshot\n"
     "- `/rollover [--keep N]` (alias `/compact`) — archive current epoch and roll transcript safely\n"
     "- `/workers [status <id>|cancel <id>]` — list, inspect, or cancel background workers\n"
+    "- `/cron [list|run <id>|pause <id>|resume <id>|del <id>|budget]` — manage schedules and daily budget\n"
     "- `/bind <path|canonical>` — bind a group chat to a directory or the canonical session\n"
     "- `/unbind` — remove the group chat binding"
 )
@@ -30,11 +31,21 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
     info = assistant_home.assistant_info(hub)
     mem = info.get("memory") or {}
     wk = info.get("workers") or {}
+    sch = info.get("schedules") or {}
+    bud = info.get("budget") or {}
+    ideas = info.get("ideas") or {}
+    bud_flag = " [TRIPPED]" if bud.get("tripped") else ""
     lines = [
         f"Daemon: {'persistent' if getattr(hub, 'persistent', False) else 'ephemeral'}",
         f"Adapters: {summary['connected']}/{summary['total']} connected",
         f"Workers: {wk.get('running', 0)} running, {wk.get('queued', 0)} queued "
         f"(max {wk.get('max_concurrent', 4)}, {wk.get('total', 0)} total)",
+        f"Schedules: {sch.get('enabled', 0)} enabled, {sch.get('paused', 0)} paused",
+        f"Autonomous budget ({bud.get('day', 'today')}): "
+        f"${float(bud.get('cost_usd') or 0):.2f}/${float(bud.get('daily_max_cost_usd') or 0):.2f}, "
+        f"{bud.get('turns', 0)}/{bud.get('daily_max_turns', 0)} turns, "
+        f"{bud.get('runs', 0)}/{bud.get('daily_max_runs', 0)} runs{bud_flag}",
+        f"Ideas: {ideas.get('open', 0)} open, {ideas.get('exploring', 0)} exploring",
         f"Epoch: {mem.get('epoch_id', 1)} (rollovers: {mem.get('rollovers', 0)})",
         f"Memory: {mem.get('episodes', 0)} episodes across {mem.get('sessions', 0)} session(s)",
     ]
@@ -182,6 +193,98 @@ def _handle_workers(manager: Any, rest: str) -> str:
     return "\n".join(lines)
 
 
+def _handle_cron(manager: Any, rest: str) -> str:
+    from freehand.assistant import budget as budget_mod
+    from freehand.assistant import scheduler as sched_mod
+
+    sm = getattr(manager.hub, "scheduler", None)
+    bt = getattr(manager.hub, "budget", None)
+    tokens = rest.split()
+    sub = tokens[0].lower() if tokens else "list"
+
+    if sub == "budget":
+        bud = bt.status() if bt is not None else budget_mod.readonly_status()
+        flag = " [TRIPPED]" if bud.get("tripped") else ""
+        return (
+            f"Autonomous budget ({bud.get('day', 'today')}){flag}:\n"
+            f"- Cost: ${float(bud.get('cost_usd') or 0):.4f} / ${float(bud.get('daily_max_cost_usd') or 0):.2f}\n"
+            f"- Turns: {bud.get('turns', 0)} / {bud.get('daily_max_turns', 0)}\n"
+            f"- Runs: {bud.get('runs', 0)} / {bud.get('daily_max_runs', 0)} "
+            f"(blocked: {bud.get('blocked_runs', 0)})"
+        )
+
+    if sub == "run":
+        if len(tokens) < 2:
+            return "Usage: `/cron run <id>`"
+        if sm is None:
+            return "Scheduler is not active."
+        try:
+            res = sm.trigger_schedule(tokens[1], trigger_kind="manual", wait=False)
+        except sched_mod.ScheduleError as exc:
+            return str(exc)
+        if res.get("skipped"):
+            return f"Schedule `{res['schedule']['id']}` skipped by `check_cmd` (zero LLM cost)."
+        if res.get("blocked"):
+            return f"Schedule `{res['schedule']['id']}` blocked by autonomous budget guard."
+        return f"Triggered schedule `{res['schedule']['id']}` ({res.get('status') or 'completed'})."
+
+    if sub in ("pause", "disable"):
+        if len(tokens) < 2:
+            return "Usage: `/cron pause <id>`"
+        if sm is None:
+            return "Scheduler is not active."
+        try:
+            rec = sm.set_enabled(tokens[1], False)
+        except sched_mod.ScheduleError as exc:
+            return str(exc)
+        return f"Paused schedule `{rec['id']}` ({rec['name']})."
+
+    if sub in ("resume", "enable"):
+        if len(tokens) < 2:
+            return "Usage: `/cron resume <id>`"
+        if sm is None:
+            return "Scheduler is not active."
+        try:
+            rec = sm.set_enabled(tokens[1], True)
+        except sched_mod.ScheduleError as exc:
+            return str(exc)
+        return f"Resumed schedule `{rec['id']}` ({rec['name']})."
+
+    if sub in ("del", "delete", "rm"):
+        if len(tokens) < 2:
+            return "Usage: `/cron del <id>`"
+        if sm is None:
+            return "Scheduler is not active."
+        try:
+            res = sm.delete_schedule(tokens[1])
+        except sched_mod.ScheduleError as exc:
+            return str(exc)
+        return f"Deleted schedule `{res['id']}` ({res['name']})."
+
+    if sub != "list":
+        return "Usage: `/cron [list|run <id>|pause <id>|resume <id>|del <id>|budget]`"
+
+    items = sm.list_schedules() if sm is not None else sched_mod.readonly_list()
+    bud = bt.status() if bt is not None else budget_mod.readonly_status()
+    flag = " [TRIPPED]" if bud.get("tripped") else ""
+    header = (
+        f"Schedules ({sum(1 for s in items if s['enabled'])} enabled, "
+        f"{sum(1 for s in items if not s['enabled'])} paused) · "
+        f"Budget: ${float(bud.get('cost_usd') or 0):.2f}/${float(bud.get('daily_max_cost_usd') or 0):.2f}, "
+        f"{bud.get('turns', 0)}/{bud.get('daily_max_turns', 0)}t, "
+        f"{bud.get('runs', 0)}/{bud.get('daily_max_runs', 0)}r{flag}"
+    )
+    if not items:
+        return f"{header}\n(none)"
+    lines = [header]
+    for s in items[:15]:
+        state = "on" if s["enabled"] else "paused"
+        spec = s["expr"] or (f"every {s['interval_s']:g}s" if s.get("interval_s") else s.get("watch_path") or s["kind"])
+        last = f" last={s['last_status']}" if s.get("last_status") else ""
+        lines.append(f"- `{s['id']}` [{s['kind']}:{state}] {s['name']} ({spec}, target={s['target']}{last})")
+    return "\n".join(lines)
+
+
 def handle_command(manager: Any, msg: InboundMessage) -> str | None:
     """Handle a leading slash command in Python. Return reply text, or None to route to the LLM."""
     text = (msg.text or "").strip()
@@ -203,6 +306,8 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         return _handle_rollover(manager, msg, rest)
     if cmd == "/workers":
         return _handle_workers(manager, rest)
+    if cmd == "/cron":
+        return _handle_cron(manager, rest)
     if cmd == "/stop":
         controller = manager.peek_controller(msg)
         if controller is None or not controller.busy:

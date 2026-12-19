@@ -217,6 +217,7 @@ def serve(
         start_gateway=start_gateway,
     )
     if persistent:
+        assistant_home.ensure_bin_on_path()
         hub.ensure_assistant_session()
     build = build_id()
     hub.build = build
@@ -259,6 +260,7 @@ def serve(
     try:
         httpd.serve_forever()
     finally:
+        hub.scheduler.shutdown()
         hub.workers.shutdown()
         if hub.gateway is not None:
             hub.gateway.stop()
