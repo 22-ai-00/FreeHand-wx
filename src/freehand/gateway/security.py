@@ -23,7 +23,10 @@ from freehand.gateway.types import InboundMessage
 PAIRING_TTL_S = 15 * 60
 PAIRING_MAX_PENDING = 20
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-_SECRET_KEYS = ("secret", "token", "app_secret", "bot_token", "api_key", "encrypt_key", "verification_token")
+_SECRET_KEYS = (
+    "secret", "token", "app_secret", "bot_token", "app_token",
+    "client_secret", "api_key", "encrypt_key", "verification_token", "password",
+)
 
 
 @dataclass
@@ -149,10 +152,14 @@ class ChannelStore:
     def is_owner(self, platform: str, user_id: str) -> bool:
         if not platform or not user_id:
             return False
+        needle = str(user_id).strip().lower() if platform == "email" else str(user_id).strip()
         with self._lock:
             self._reload_if_changed()
             owners = self._data.get("owners", {}).get(platform)
-            return isinstance(owners, list) and str(user_id) in {str(x) for x in owners}
+            if not isinstance(owners, list):
+                return False
+            normalized = {str(x).strip().lower() if platform == "email" else str(x).strip() for x in owners}
+            return needle in normalized
 
     def allow_owner(self, platform: str, user_id: str) -> bool:
         platform, user_id = str(platform).strip(), str(user_id).strip()
@@ -351,6 +358,16 @@ class ChannelStore:
             self._data.setdefault("adapters", {})[platform] = dict(cfg)
             self._save()
 
+    def remove_adapter_config(self, platform: str) -> bool:
+        plat = str(platform or "").strip()
+        with self._lock:
+            self._reload_if_changed()
+            removed = self._data.get("adapters", {}).pop(plat, None)
+            if removed is None:
+                return False
+            self._save()
+            return True
+
     def record_owner_dm(self, platform: str, chat_id: str, *, user_id: str = "") -> None:
         plat, cid = str(platform or "").strip(), str(chat_id or "").strip()
         if not plat or not cid:
@@ -361,6 +378,7 @@ class ChannelStore:
             "chat_id": cid,
             "user_id": str(user_id or "").strip(),
             "updated_at": now,
+            "last_active_at": now,
         }
         with self._lock:
             self._reload_if_changed()
@@ -369,6 +387,7 @@ class ChannelStore:
                 "chat_id": cid,
                 "user_id": entry["user_id"],
                 "updated_at": now,
+                "last_active_at": now,
             }
             self._data["primary_dm"] = entry
             self._save()

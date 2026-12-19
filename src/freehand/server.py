@@ -249,11 +249,13 @@ class Hub:
         self.gateway: Any = None
         from freehand.assistant.budget import BudgetTracker
         from freehand.assistant.ideas import IdeaStore
+        from freehand.assistant.providers import ProviderStore
         from freehand.assistant.rsi import RsiManager
         from freehand.assistant.scheduler import SchedulerManager
         from freehand.assistant.workers import WorkerManager
         self.budget = BudgetTracker()
         self.ideas = IdeaStore()
+        self.providers = ProviderStore()
         self.workers = WorkerManager(self)
         self.scheduler = SchedulerManager(self, budget=self.budget)
         self.rsi = RsiManager(self, budget=self.budget)
@@ -1030,6 +1032,13 @@ class Handler(BaseHTTPRequestHandler):
             except IdeaError as exc:
                 raise ApiError(400, str(exc)) from None
             self.json({"ideas": items, "count": len(items), "summary": hub.ideas.readonly_summary(limit=5)})
+        elif parts == ["api", "assistant", "providers"]:
+            from freehand.assistant import providers as asst_providers
+            summary = hub.providers.readonly_summary()
+            payload: dict[str, Any] = dict(summary)
+            if query.get("detect") == "1":
+                payload["detected"] = asst_providers.detect_host_providers(probe_local=query.get("probe", "1") != "0")
+            self.json(payload)
         elif parts == ["api", "assistant", "rsi"]:
             from freehand.assistant.rsi import RsiError
             raw_limit = query.get("limit") or "30"
@@ -1438,7 +1447,9 @@ class Handler(BaseHTTPRequestHandler):
             res = gateway.notify_owner(
                 msg_text,
                 platform=str(data.get("platform") or ""),
+                channel=str(data.get("channel") or ""),
                 chat_id=str(data.get("chat_id") or data.get("chat") or ""),
+                subject=str(data.get("subject") or ""),
             )
             if not res.get("delivered"):
                 raise ApiError(
@@ -1480,6 +1491,40 @@ class Handler(BaseHTTPRequestHandler):
                     timeout=float(data.get("timeout") or 300.0),
                 )
             except (RsiError, ValueError) as exc:
+                raise ApiError(400, str(exc)) from None
+        if parts == ["api", "assistant", "providers", "use"]:
+            from freehand.assistant.providers import ProviderError, ProviderNotFoundError
+            name = str(data.get("name") or data.get("profile") or "").strip()
+            model = str(data.get("model") or "").strip() or None
+            try:
+                profile, overrides = hub.providers.use_profile(name, model=model)
+            except ProviderNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except ProviderError as exc:
+                raise ApiError(400, str(exc)) from None
+            hot_switched = False
+            deferred = False
+            from freehand.assistant import home as assistant_home
+            sid = assistant_home.get_canonical_session_id()
+            ctrl = hub.controllers.get(sid) if sid else None
+            if ctrl is not None:
+                try:
+                    sw = ctrl.apply_provider_profile(overrides)
+                    hot_switched = not sw.get("deferred")
+                    deferred = bool(sw.get("deferred"))
+                except ControlError as exc:
+                    raise ApiError(409, str(exc)) from None
+            return {"ok": True, "profile": profile, "hot_switched": hot_switched, "deferred": deferred}
+        if parts == ["api", "assistant", "providers", "test"]:
+            from freehand.assistant import providers as asst_providers
+            from freehand.assistant.providers import ProviderError, ProviderNotFoundError
+            name = str(data.get("name") or data.get("profile") or "").strip()
+            model = str(data.get("model") or "").strip() or None
+            try:
+                return asst_providers.test_profile(name, model=model)
+            except ProviderNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except ProviderError as exc:
                 raise ApiError(400, str(exc)) from None
         if parts == ["api", "assistant", "rsi", "veto"]:
             from freehand.assistant.rsi import RsiError
@@ -1547,6 +1592,10 @@ class Handler(BaseHTTPRequestHandler):
             if action == "unbind" and len(parts) == 3:
                 removed = store.unbind_chat(str(data.get("platform") or ""), str(data.get("chat_id") or ""))
                 return {"ok": True, "removed": removed}
+            if action == "reload" and len(parts) == 3:
+                if hub.gateway is None:
+                    raise ApiError(409, "Gateway is not active.", code="gateway_inactive")
+                return hub.gateway.reload()
             if parts[2:] == ["local", "inbound"]:
                 local = hub.gateway.local_adapter() if hub.gateway is not None else None
                 if local is None:

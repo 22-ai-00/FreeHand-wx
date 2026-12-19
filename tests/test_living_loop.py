@@ -35,7 +35,7 @@ def test_bootstrap_ethos_map_topics_and_four_starter_skills(tmp_path):
     assert "[[topic-slug]]" in home.map_path.read_text(encoding="utf-8")
     assert (home.topics_dir / ".gitkeep").is_file()
 
-    expected = ("problem-solving", "browser-control", "desktop-control", "skill-learning")
+    expected = ("problem-solving", "browser-control", "desktop-control", "skill-learning", "self-config")
     for name in expected:
         skill_path = home.skills_dir / name / "SKILL.md"
         assert skill_path.is_file(), name
@@ -400,15 +400,20 @@ def test_install_sh_syntax_and_flags():
     assert subprocess.run(["bash", "-n", str(script)], check=False).returncode == 0
 
     dry_local = subprocess.run([str(script), "--dry-run"], capture_output=True, text=True, check=True)
-    assert "uv tool install --force" in dry_local.stdout and "[feishu]" in dry_local.stdout
+    assert "uv tool install --force" in dry_local.stdout and "[all]" in dry_local.stdout
 
-    dry_no_feishu = subprocess.run(
-        [str(script), "--dry-run", "--no-feishu"], capture_output=True, text=True, check=True
+    dry_feishu = subprocess.run(
+        [str(script), "--dry-run", "--feishu"], capture_output=True, text=True, check=True
     )
-    assert "[feishu]" not in dry_no_feishu.stdout
+    assert "[feishu]" in dry_feishu.stdout
+
+    dry_no_ch = subprocess.run(
+        [str(script), "--dry-run", "--no-channels"], capture_output=True, text=True, check=True
+    )
+    assert "[all]" not in dry_no_ch.stdout and "[feishu]" not in dry_no_ch.stdout
 
     dry_gh = subprocess.run([str(script), "--dry-run", "--github"], capture_output=True, text=True, check=True)
-    assert "freehand-ai[feishu] @ git+https://github.com/22-ai-00/FreeHand-wx.git" in dry_gh.stdout
+    assert "freehand-ai[all] @ git+https://github.com/22-ai-00/FreeHand-wx.git" in dry_gh.stdout
 
     bad = subprocess.run([str(script), "--github", "--editable"], capture_output=True, text=True, check=False)
     assert bad.returncode == 2 and "--editable requires a local checkout" in bad.stderr

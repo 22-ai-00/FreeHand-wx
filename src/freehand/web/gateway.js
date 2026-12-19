@@ -334,8 +334,58 @@
       wrap.append(rsiSec);
     }
 
+    const prov = info.providers || null;
+    if (prov) {
+      const provSec = el("div", "gw-section");
+      provSec.append(
+        el("h3", "", tr("Model Providers", "模型与订阅配置")),
+        kvRow(tr("Active profile", "当前配置"), prov.active || tr("None (defaults/env)", "无（默认/环境变量）")),
+      );
+      const profList = Array.isArray(prov.profiles) ? prov.profiles : [];
+      if (!profList.length) {
+        provSec.append(el("p", "empty", tr("No saved provider profiles yet.", "暂无已保存的模型配置。")));
+      } else {
+        for (const p of profList) {
+          const card = el("div", "gw-item");
+          const head = el("div", "gw-item-head");
+          head.append(
+            el("span", "gw-state-dot " + (p.active ? "ok" : "warn")),
+            el("strong", "", p.name || "profile"),
+            el("span", "gw-badge", p.protocol || "openai-chat"),
+          );
+          card.append(head);
+          const keyLabel = p.api_key_masked || (p.api_key_env ? `env:${p.api_key_env}` : (p.auth || "auto"));
+          card.append(el("div", "gw-meta", `${p.model || "(unset)"} · ${keyLabel}`));
+          if (!p.active) {
+            const actions = el("div", "gw-actions");
+            const useBtn = el("button", "btn", tr("Use", "切换"));
+            useBtn.type = "button";
+            useBtn.addEventListener("click", guard(async () => {
+              await api("/api/assistant/providers/use", { name: p.name });
+              toast(tr(`Switched to ${p.name}`, `已切换至 ${p.name}`));
+              await renderDrawer(body);
+            }));
+            actions.append(useBtn);
+            card.append(actions);
+          }
+          provSec.append(card);
+        }
+      }
+      wrap.append(provSec);
+    }
+
     const adaptersSec = el("div", "gw-section");
-    adaptersSec.append(el("h3", "", tr("Adapters", "通道适配器")));
+    const adaptersHead = el("div", "gw-item-head");
+    adaptersHead.append(el("h3", "", tr("Adapters", "通道适配器")));
+    const reloadBtn = el("button", "btn", tr("Reload", "热重载"));
+    reloadBtn.type = "button";
+    reloadBtn.addEventListener("click", guard(async () => {
+      await api("/api/gateway/reload", {});
+      toast(tr("Gateway adapters reloaded", "网关通道已热重载"));
+      await renderDrawer(body);
+    }));
+    adaptersHead.append(reloadBtn);
+    adaptersSec.append(adaptersHead);
     const adapters = data.adapters || [];
     if (!adapters.length) {
       adaptersSec.append(el("p", "empty", tr("No active adapters.", "暂无运行中的适配器。")));

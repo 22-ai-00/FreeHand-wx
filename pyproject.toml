@@ -44,7 +44,8 @@ freehand-wx = "freehand.cli:main"
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyflakes>=3"]
 feishu = ["lark-oapi>=1.4"]
-all = ["lark-oapi>=1.4"]
+channels = ["lark-oapi>=1.4", "websockets>=13"]
+all = ["lark-oapi>=1.4", "websockets>=13"]
 copilot = ["microsoft-copilot-sdk==2.0.6; python_version >= '3.11'"]
 vertex = ["google-auth[requests]>=2,<3"]
 

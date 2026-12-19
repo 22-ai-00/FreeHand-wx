@@ -556,8 +556,22 @@ def env_overrides() -> dict[str, Any]:
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
+    from freehand.assistant import providers as asst_providers
+
     settings = load_settings()
-    merged_overrides = {**env_overrides(), **(overrides or {})}
+    prof_ov = asst_providers.active_profile_overrides()
+    env_ov = env_overrides()
+    merged_overrides = dict(prof_ov)
+    if (
+        env_ov.get("api_base")
+        and prof_ov.get("api_base")
+        and str(env_ov["api_base"]).rstrip("/") != str(prof_ov["api_base"]).rstrip("/")
+        and "api_key_env" not in env_ov
+    ):
+        # Never forward an active profile's stored key to an unrelated env-overridden host.
+        merged_overrides.pop("api_key_env", None)
+    merged_overrides.update(env_ov)
+    merged_overrides.update(overrides or {})
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if merged_overrides.get("provider"):

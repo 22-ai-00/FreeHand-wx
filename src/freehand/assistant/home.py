@@ -156,6 +156,32 @@ Turn repeated wins and observed human/project patterns into compounding capabili
 5. **Safety net**: `~/.ray-fh` changes auto-commit each turn (`/veto` reverts cleanly); harness/code upgrades
    use `freehand rsi run "<hypothesis>"` (`/veto-code` reverts).
 """,
+    "self-config": """---
+name: self-config
+description: Configure and hot-reload model providers and messaging channels conversationally without restarts.
+---
+
+# Conversational Self-Configuration
+
+When the owner shares a model endpoint/key or asks to connect a messaging channel (Feishu, Telegram, Discord,
+Slack, DingTalk, Email), configure it directly through the CLI — never echo raw secrets back or commit them.
+
+1. **Model providers & coding-tool subscriptions (`~/.ray-fh/providers.json`, `0600`)**:
+   - Discover existing logins/CLIs/proxies: `freehand provider detect --json`
+   - Add a preset or custom endpoint (pass secrets via stdin, NEVER as argv):
+     `printf '%s' "$KEY" | freehand provider add <name> --protocol openai-chat --base-url <url>`
+     `  --model <m> --api-key-stdin --use --json`
+   - Or reference an env var: `freehand provider add grok --preset grok --api-key-env XAI_API_KEY --use --json`
+   - Test & hot-switch: `freehand provider test <name> --json` and `freehand provider use <name> [--model <m>] --json`
+2. **Messaging channels (`~/.ray-fh/channels.json`, `0600`) & live hot-reload**:
+   - Add/update a channel and reload without restarting the daemon:
+     `printf '%s' "$SECRET" | freehand gateway add-channel <platform> --env-ref ...`
+     `  --secret-stdin <key> --reload --json`
+   - Remove or reload: `freehand gateway remove-channel <platform> --reload --json` / `freehand gateway reload --json`
+   - Pair owner accounts with `freehand gateway allow <platform> <user_id>` or `freehand gateway approve <CODE>`.
+3. **Never leak secrets**: mask keys in replies, never write tokens to `MEMORY.md`/`MAP.md`/Git, and remember
+   `providers.json` and `channels.json` are always gitignored at mode `0600`.
+""",
 }
 
 DEFAULT_USER_MD = """# USER — Owner Profile & Preferences
@@ -175,6 +201,7 @@ A chronological narrative of capabilities gained, lessons learned, and milestone
 
 GITIGNORE_ENTRIES: tuple[str, ...] = (
     "channels.json",
+    "providers.json",
     "daemon.json",
     "web.json",
     "assistant.json",
@@ -206,6 +233,7 @@ GITIGNORE_ENTRIES: tuple[str, ...] = (
 _FORBIDDEN_DIRS = frozenset({"attachments", "logs", "sessions", "epochs", "workspace", "rsi-worktrees", "__pycache__"})
 _FORBIDDEN_FILE_PATTERNS = (
     "channels.json",
+    "providers.json",
     "daemon.json",
     "web.json",
     "assistant.json",
@@ -262,6 +290,10 @@ def daemon_config_path() -> Path:
 
 def channels_config_path() -> Path:
     return assistant_home() / "channels.json"
+
+
+def providers_config_path() -> Path:
+    return assistant_home() / "providers.json"
 
 
 def state_path() -> Path:
@@ -503,6 +535,16 @@ def reflect_cli_command() -> str:
 def rsi_cli_command() -> str:
     """Return an absolute command for this FreeHand installation's `rsi` CLI, safe under `bash -lc`."""
     return _cli_command("rsi")
+
+
+def provider_cli_command() -> str:
+    """Return an absolute command for this FreeHand installation's `provider` CLI, safe under `bash -lc`."""
+    return _cli_command("provider")
+
+
+def gateway_cli_command() -> str:
+    """Return an absolute command for this FreeHand installation's `gateway` CLI, safe under `bash -lc`."""
+    return _cli_command("gateway")
 
 
 def atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
@@ -1015,6 +1057,8 @@ class AssistantHome:
         ideas_cli: str | None = None,
         reflect_cli: str | None = None,
         rsi_cli: str | None = None,
+        provider_cli: str | None = None,
+        gateway_cli: str | None = None,
         max_file_chars: int = 4000,
         max_memory_chars: int = 8000,
     ) -> str:
@@ -1026,6 +1070,8 @@ class AssistantHome:
         i_cli_cmd = ideas_cli or ideas_cli_command()
         r_cli_cmd = reflect_cli or reflect_cli_command()
         rsi_cli_cmd = rsi_cli or rsi_cli_command()
+        p_cli_cmd = provider_cli or provider_cli_command()
+        g_cli_cmd = gateway_cli or gateway_cli_command()
         lines = [
             f'<assistant-context home="{self.root}">',
             f"Persistent assistant home: `{self.root}` (auto-versioned in local Git; `/veto` reverts the last turn).",
@@ -1062,12 +1108,16 @@ class AssistantHome:
             "--prompt '...' [--check-cmd '...'] [--target worker|foreground|notify] [--paused] [--json]`",
             f"- `{c_cli_cmd} list|show|enable|disable|delete|run|budget|"
             "install-reflection|install-living ... [--json]`",
-            f"- `{n_cli_cmd} \"<message>\" [--platform <p>] [--chat <id>] [--json]`",
+            f"- `{n_cli_cmd} \"<message>\" [--channel auto|all|<platform>] [--chat <id>] [--subject \"...\"] [--json]`",
             f"- `{i_cli_cmd} add|list|show|update|done|dismiss ... [--json]`",
             f"- `{r_cli_cmd} --tier light|daily|weekly [--dry-run] [--json]`",
             f"- `{rsi_cli_cmd} run \"<hypothesis>\" [--mode auto|confirm] [--eval-cmd \"...\"] [--json]` "
             "(code-level self-evolution in isolated worktree; `/veto-code` reverts)",
             f"- `{rsi_cli_cmd} list|show|verify|promote|reject|veto|status ... [--json]`",
+            f"- `{p_cli_cmd} detect|list|add|test|use|remove ... [--json]` "
+            "(use `--api-key-stdin`; hot-switches live session)",
+            f"- `{g_cli_cmd} add-channel|remove-channel|reload ... [--json]` "
+            "(use `--secret-stdin`; live hot-reload without restart)",
         ]
         for label, path, limit in (
             ("SELF.md", self.self_path, max_file_chars),
@@ -1263,6 +1313,17 @@ def _readonly_rsi_summary(hub: Any = None) -> dict[str, Any]:
     return rsi.readonly_summary(root / "rsi.sqlite", limit=5)
 
 
+def _readonly_providers_summary(hub: Any = None) -> dict[str, Any]:
+    """Read-only summary of configured provider profiles (never creates providers.json or leaks keys)."""
+    from freehand.assistant import providers as asst_providers
+
+    store = getattr(hub, "providers", None) if hub is not None else None
+    if store is not None:
+        return store.readonly_summary()
+    root = _resolve_home_path()
+    return asst_providers.readonly_summary(home_root=root)
+
+
 def assistant_info(hub: Any = None) -> dict[str, Any]:
     """Read-only summary of canonical assistant, gateway, memory, workers, schedules, budget, ideas, and RSI."""
     root = _resolve_home_path()
@@ -1289,4 +1350,5 @@ def assistant_info(hub: Any = None) -> dict[str, Any]:
         "budget": _readonly_budget_summary(hub),
         "ideas": _readonly_ideas_summary(hub),
         "rsi": _readonly_rsi_summary(hub),
+        "providers": _readonly_providers_summary(hub),
     }

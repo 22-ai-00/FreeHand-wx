@@ -22,10 +22,10 @@
 ## 整体架构
 
 ```text
-  飞书 WS / Telegram / 本地终端 CLI (--attach) / Web & Electron IDE
+  飞书 WS / Telegram / Discord / Slack / 钉钉 Stream / Email / CLI (--attach) / IDE
                                  │
                      ┌───────────▼───────────┐
-                     │  常驻 Hub / Daemon     │  127.0.0.1:18790（无空闲自动退出）
+                     │  常驻 Hub / Daemon     │  127.0.0.1:18790（热重载通道与模型）
                      │  主生命流 · Ray        │  单一连贯人类式上下文
                      └──┬────────┬────────┬──┘
                         │        │        │
@@ -42,18 +42,32 @@
 
 ### 核心能力一览
 
-- **常驻 Daemon + Hermes 式多平台消息网关**：支持飞书 WebSocket 长连接、Telegram（纯标准库轮询）与本地回环调试；默认拒绝陌生人，硬编码 Owner 配对与群聊隔离（在进入 LLM 前完成鉴权）。
+- **常驻 Daemon + Hermes 式多平台消息网关（6 大人类通信通道 + 跨通道统一身份）**：
+  - 支持 **飞书 WS 长连接**、**Telegram**（纯标准库）、**Discord Gateway WS v10**、**Slack Socket Mode**、
+    **钉钉 Stream Mode**、**Email（IMAP/SMTP 纯标准库）** 与本地回环调试；全部零公网 IP。
+  - 所有渠道的 Owner 私聊均路由至同一条 **主生命流 · Ray**；`freehand notify --channel auto|all|<platform>`
+    支持按最近活跃在线通道优先发送并在断连/失败时**自动故障转移回退**，或 `all` 全通道广播。
+  - 支持对话内无重启热重载：`freehand gateway add-channel <platform> ... --reload` / `remove-channel` / `reload`。
+  - 默认拒绝陌生人，硬编码 Owner 配对与群聊隔离（在进入 LLM 前完成鉴权）。
+- **统一模型与编程工具订阅管理（`~/.ray-fh/providers.json`，`0600`）**：
+  - 内置 `openai` / `chatgpt` / `codex` / `copilot` / `anthropic` / `claude` / `grok` / `xai` / `deepseek` /
+    `openrouter` / `ollama` / `custom` / `proxy` 预设，支持任意 OpenAI / Anthropic 兼容第三方地址与本地代理。
+  - `freehand provider detect` 只读探测本机已登录的 OAuth、编程工具 CLI/配置（`codex`、`claude`、`agy`、`dsh`、
+    `ollama`）、环境变量与本地代理端口（绝不打印原始密钥）。
+  - 通过 `--api-key-stdin` 安全录入，支持 `freehand provider test` 实测延迟、`freehand provider use` 或网关
+    `/model <profile>` **热切换当前主会话，无需重启守护进程**。
 - **像人类一样的单一统一上下文**：
   - 只有一个主生命流（`主生命流 · Ray`），用 Git 版本化的 **`MAP.md` + `topics/<slug>.md` + `[[topic-slug]]`** 对事项分类并建立逻辑关系（依赖、关联、延续自、启发）。
   - **每轮自动情景召回（prompt-cache 安全）**：无损 SQLite FTS5 中文+英文情景库 `episodes.sqlite` + **1 跳 `[[link]]` 主题联想召回**，仅附加在当前输入消息前，绝不篡改历史前缀，写入情景库前自动剥离 `<recalled-memory>` 防止递归污染。
   - **工具配对安全滚动归档**：长会话自动无损归档至 `episodes.sqlite`，不破坏工具调用配对，`/veto` 一轮回滚 `~/.ray-fh` 变更。
 - **天然操控浏览器、桌面与自主学习新技能**：
   - 启动时以只读方式探测本机能力（OS/GUI、`cua-driver`、Chrome/Playwright MCP、`uv`/`git`/`gh`/`node`/`brew`）。
-  - 开箱预置 4 个极简实战技能（自动发现、可改、可 `/veto` 回滚）：
+  - 开箱预置 5 个极简实战技能（自动发现、可改、可 `/veto` 回滚）：
     - `problem-solving`：目标对齐 + 人类可行性升级梯 + 证据优先
     - `browser-control`：原生通过 Playwright MCP（可一键自注册并桥接 Chrome）或 CLI/GUI 操控真实浏览器
     - `desktop-control`：有桌面环境时用 `cua-driver` 与原生系统工具操作飞书、Chrome、Finder、系统设置等任意 App
     - `skill-learning`：自主沉淀新技能、编写 `bin/` 工具、安装外部 Skill / CLI / MCP Server
+    - `self-config`：通过对话自助配置/测试/热切换模型与订阅，以及新增/热重载通信渠道（秘密仅走 stdin）
 - **前台意识 + 后台持久并发 Worker 池**：慢任务异步扔进隔离 Worker，前台立刻回复不阻塞，完成后自动合并 `[worker-handback]` 唤醒并回推原聊天通道。
 - **极简主动生命心跳**：
   - **对话后自动回味（Savoring）**：积累若干实质对话且空闲后，自动触发一次后台 `light` 反思沉淀。
@@ -72,15 +86,16 @@
 
 ### 方式 1：一键安装脚本（推荐）
 
-脚本自动使用 `uv tool install --force` 安装 `freehand-wx` 与 `freehand` 命令，默认包含飞书长连接依赖 `[feishu]`（`lark-oapi`），并在完成后输出本机桌面/浏览器能力探测与 4 步上手指引。
+脚本自动使用 `uv tool install --force` 安装 `freehand-wx` 与 `freehand` 命令，默认包含全部通道依赖 `[all]`（`lark-oapi` + `websockets`），并在完成后输出本机桌面/浏览器能力探测与 4 步上手指引。
 
 ```bash
 # 从 GitHub 一键安装
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
 
 # 或在本地仓库中运行
-./install.sh                  # 默认含飞书 WS ([feishu])
-./install.sh --no-feishu      # 跳过可选 lark-oapi 依赖
+./install.sh                  # 默认含全部通道 ([all]: lark-oapi + websockets)
+./install.sh --feishu         # 仅飞书 WS ([feishu])
+./install.sh --no-channels    # 仅核心 + Telegram/Email（纯标准库）
 ./install.sh --editable       # 本地开发可编辑安装
 ./install.sh --dry-run        # 仅预览安装命令
 ```
@@ -90,10 +105,10 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.s
 ### 方式 2：`uv tool install` 直接安装
 
 ```bash
-# 含飞书长连接支持（推荐）
-uv tool install --force "freehand-ai[feishu] @ git+https://github.com/22-ai-00/FreeHand-wx.git"
+# 含全部 Hermes 通道依赖（推荐）
+uv tool install --force "freehand-ai[all] @ git+https://github.com/22-ai-00/FreeHand-wx.git"
 
-# 仅纯核心 + Telegram / Local
+# 仅纯核心 + Telegram / Email
 uv tool install --force "git+https://github.com/22-ai-00/FreeHand-wx.git"
 ```
 
@@ -119,29 +134,41 @@ npm start          # 直接运行（不打包）
 
 ## 5 分钟上手指南
 
-### 1. 配置模型
+### 1. 配置模型或订阅（支持对话内自助热切换）
 
 ```bash
-# 方式 A：标准登录
-freehand login            # ChatGPT 计划；或 freehand login openai | anthropic | deepseek | ...
+# 探测本机已登录订阅、CLI 工具（codex/claude/agy/dsh/ollama）、环境变量与本地代理
+freehand provider detect
 
-# 方式 B：任意 OpenAI 兼容端点（推荐用环境变量，不落盘密钥）
-export FREEHAND_PROVIDER=openai-chat
-export FREEHAND_API_BASE=https://api.example.com/v1
-export FREEHAND_API_KEY=your-api-key
-export FREEHAND_MODEL=your-model-name
+# 添加预设或任意第三方 OpenAI/Anthropic 兼容端点（密钥走 stdin，不落命令行历史）
+freehand provider add grok --preset grok --api-key-env XAI_API_KEY --use
+printf '%s' "$API_KEY" | freehand provider add my-proxy --protocol openai-chat \
+  --base-url https://api.example.com/v1 --model your-model --api-key-stdin --use
+
+# 测试连通性与热切换（无需重启守护进程）
+freehand provider test my-proxy
+freehand provider use my-proxy
 ```
 
-### 2. 配置消息通道（可选）
+你也可以使用 `freehand login`（ChatGPT / Codex / Copilot OAuth），或临时通过环境变量
+`FREEHAND_PROVIDER` / `FREEHAND_API_BASE` / `FREEHAND_API_KEY` / `FREEHAND_MODEL` 覆盖。
+
+### 2. 配置消息通道（6 大零公网 IP 渠道，支持热重载）
 
 ```bash
-# 飞书 WS 长连接（需在飞书开放平台开启“机器人”与“长连接事件订阅”，订阅 im.message.receive_v1）
-export FEISHU_APP_ID=...
-export FEISHU_APP_SECRET=...
-export FEISHU_DOMAIN=feishu   # 海外 Lark 改为 lark
+# 环境变量方式：
+#   飞书 WS:  FEISHU_APP_ID / FEISHU_APP_SECRET（可选 FEISHU_DOMAIN=feishu|lark）
+#   Telegram: TELEGRAM_BOT_TOKEN（纯标准库）
+#   Discord:  DISCORD_BOT_TOKEN（Gateway WS v10）
+#   Slack:    SLACK_APP_TOKEN (xapp-) / SLACK_BOT_TOKEN (xoxb-)（Socket Mode）
+#   钉钉:     DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET（Stream Mode）
+#   Email:    EMAIL_IMAP_HOST / EMAIL_SMTP_HOST / EMAIL_ADDRESS / EMAIL_PASSWORD（纯标准库）
 
-# Telegram（纯标准库，无需额外依赖）
-export TELEGRAM_BOT_TOKEN=...
+# 或直接通过 CLI 写入 0600 channels.json 并热重载（无需重启 daemon）
+freehand gateway add-channel discord --env-ref bot_token=DISCORD_BOT_TOKEN --reload
+freehand gateway add-channel email --set imap_host=imap.example.com --set smtp_host=smtp.example.com \
+  --set address=bot@example.com --env-ref password=EMAIL_PASSWORD --reload
+freehand gateway reload
 ```
 
 ### 3. 启动 7×24 常驻服务
@@ -184,12 +211,13 @@ freehand web                             # 打开浏览器工作台（点击顶�
 | 分类 | CLI 命令 | 网关斜杠指令 |
 |---|---|---|
 | 常驻服务 | `freehand daemon start\|stop\|restart\|status` | `/status`, `/help` |
-| 网关配对 | `freehand gateway allow\|approve\|bind\|send\|service-config` | `/bind`, `/unbind`, `/new`, `/stop` |
+| 模型与订阅 | `freehand provider detect\|list\|add\|test\|use\|remove` | `/providers`, `/model [profile]` |
+| 网关与热重载 | `freehand gateway allow\|approve\|bind\|add-channel\|remove-channel\|reload` | `/bind`, `/unbind`, `/new`, `/stop` |
 | 记忆与回滚 | `freehand memory search\|recent\|history\|veto\|rollover` | `/veto`, `/rollover` |
 | 后台 Worker | `freehand worker spawn\|list\|status\|result\|send\|cancel` | `/workers` |
 | 调度与心跳 | `freehand cron add\|list\|run\|budget\|install-living` | `/cron`, `/cron budget` |
 | 想法与反思 | `freehand ideas add\|list\|done` · `freehand reflect --tier light\|daily\|weekly` | — |
-| 主动通知 | `freehand notify "<message>"` | — |
+| 跨渠道通知 | `freehand notify "<message>" --channel auto\|all\|<platform>` | — |
 | 代码自进化 | `freehand rsi run\|list\|promote\|reject\|veto\|status` | `/rsi`, `/veto-code` |
 
 更详细的环境变量、Webhook 鉴权、预算上限、RSI 保护路径与排障指南见 [docs/ray-assistant.md](docs/ray-assistant.md)。

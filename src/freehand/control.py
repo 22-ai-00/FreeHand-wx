@@ -331,6 +331,7 @@ class Controller:
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
+        self._pending_profile: dict[str, Any] | None = None
         self.tail: threading.Event | None = None          # set to stop reading the running command's output
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
         self._turn_tools = 0                              # tools started in this turn (0 -> files unchanged)
@@ -792,6 +793,12 @@ class Controller:
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
         pending, self.pending = self.pending, {}
+        pending_prof, self._pending_profile = self._pending_profile, None
+        if pending_prof is not None:
+            try:
+                self.apply_provider_profile(pending_prof)
+            except ControlError as exc:
+                return str(exc)
         for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
             if key == "reasoning_effort":
                 value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
@@ -1303,3 +1310,41 @@ class Controller:
             session.save_session_setting(self.agent.cfg, key, value)
         else:
             session.save_setting(key, value)
+
+    def apply_provider_profile(self, overrides: dict[str, Any]) -> dict[str, Any]:
+        """Hot-switch this session's provider protocol, endpoint, key env, and model without restarting."""
+        with self.lock:
+            if self.busy:
+                self._pending_profile = dict(overrides)
+                return {"deferred": True}
+        self.suggestions.cancel()
+        new_proto = str(overrides.get("provider") or self.agent.cfg.get("provider") or "openai-responses")
+        prov = session.providers.get(new_proto)
+        new_model = str(overrides.get("model") or self.agent.cfg.get("model") or "")
+        changes: dict[str, Any] = {
+            "provider": new_proto,
+            "api_base": overrides.get("api_base") or prov.api_base or None,
+            "api_key_env": overrides.get("api_key_env") or None,
+            "auth": overrides.get("auth") or "auto",
+            "profile_name": overrides.get("profile_name") or "",
+            "gateway": None,
+        }
+        if new_model:
+            changes["model"] = new_model
+        changes["api_key_env"] = session.providers.key_env({**self.agent.cfg, **changes}, prov)
+        if new_proto != self.agent.provider.name:
+            route_settings = {k: v for k, v in changes.items() if k not in ("model", "provider")}
+            try:
+                self.agent.switch_api(new_model or str(self.agent.cfg.get("model") or ""), new_proto,
+                                      **route_settings)
+            except ValueError as exc:
+                raise ControlError(str(exc)) from None
+        if new_model:
+            changes.update(session.model_changes({**self.agent.cfg, **changes}, new_model))
+        cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
+        cfg.update(changes)
+        session._atomic_write_json(self.dir / "config.json", cfg)
+        self.agent.cfg.update(changes)
+        self.mine()
+        self.emit({"type": "state", "state": self.state()})
+        return {"deferred": False, "state": self.state()}

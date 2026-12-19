@@ -13,7 +13,8 @@ HELP_TEXT = (
     "- `/help` — show this command list\n"
     "- `/status` — daemon, session, model, memory, epoch, and gateway status\n"
     "- `/stop` — interrupt the active turn in this chat's session\n"
-    "- `/model [name]` — show or switch the model for this session\n"
+    "- `/model [profile|profile:model|name]` — show or switch model/provider profile\n"
+    "- `/providers` — list configured provider profiles (redacted) and active model\n"
     "- `/new` — start a fresh session (rotates canonical session in DM)\n"
     "- `/veto [--dry-run]` — revert the most recent assistant-home Git snapshot\n"
     "- `/rollover [--keep N]` (alias `/compact`) — archive current epoch and roll transcript safely\n"
@@ -37,6 +38,7 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
     bud = info.get("budget") or {}
     ideas = info.get("ideas") or {}
     rsi_info = info.get("rsi") or {}
+    prov_info = info.get("providers") or {}
     bud_flag = " [TRIPPED]" if bud.get("tripped") else (" [WIND-DOWN]" if bud.get("wind_down") else "")
     lines = [
         f"Daemon: {'persistent' if getattr(hub, 'persistent', False) else 'ephemeral'}",
@@ -70,7 +72,9 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
         st = controller.state()
         lines.append(f"Session: `{st['id']}` ({st.get('title') or 'untitled'})")
         lines.append(f"Status: {'busy' if st.get('busy') else 'idle'}")
-        lines.append(f"Model: `{st.get('model') or '(unset)'}` ({st.get('provider')})")
+        active_prof = prov_info.get("active") or ""
+        prof_tag = f" [profile={active_prof}]" if active_prof else ""
+        lines.append(f"Model: `{st.get('model') or '(unset)'}` ({st.get('provider')}){prof_tag}")
         lines.append(f"Working dir: `{st.get('cwd')}`")
     return "\n".join(lines)
 
@@ -418,7 +422,25 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
             return "Nothing is running in this session."
         controller.interrupt()
         return "Stop requested."
+    if cmd == "/providers":
+        from freehand.assistant import providers as asst_providers
+        store = getattr(manager.hub, "providers", None)
+        summary = store.readonly_summary() if store is not None else asst_providers.readonly_summary()
+        items = summary.get("profiles") or []
+        if not items:
+            return "No provider profiles configured yet. Add one with `freehand provider add <name> ...`."
+        lines = [f"Provider profiles (active: `{summary.get('active') or 'none'}`):"]
+        for p in items:
+            mark = " *" if p.get("active") else ""
+            key_state = p.get("api_key_masked") or (
+                f"env:{p['api_key_env']}" if p.get("api_key_env") else p.get("auth")
+            )
+            lines.append(
+                f"- `{p['name']}`{mark} [{p.get('protocol')}] model=`{p.get('model') or '(unset)'}` ({key_state})"
+            )
+        return "\n".join(lines)
     if cmd == "/model":
+        from freehand.assistant import providers as asst_providers
         controller = manager.resolve_controller(msg, create=msg.is_dm)
         if controller is None:
             return "No session is bound to this chat yet. Send a message or run `/bind canonical` first."
@@ -426,6 +448,22 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         if not arg:
             st = controller.state()
             return f"Current model: `{st.get('model') or '(unset)'}` ({st.get('provider')})"
+        store = getattr(manager.hub, "providers", None) or asst_providers.ProviderStore()
+        prof_part, sep, model_part = arg.partition(":")
+        candidate_prof = prof_part.strip().lower()
+        known_profiles = {p["name"] for p in store.list_profiles()}
+        if candidate_prof in known_profiles:
+            try:
+                chosen_model = model_part.strip() or None if sep else None
+                prof, overrides = store.use_profile(candidate_prof, model=chosen_model)
+                res = controller.apply_provider_profile(overrides)
+            except Exception as exc:  # noqa: BLE001
+                return f"Could not switch provider profile: {exc}"
+            suffix = " (will apply after the current turn finishes)" if res.get("deferred") else ""
+            return (
+                f"Switched to profile `{prof['name']}` "
+                f"(`{prof.get('protocol')}`, model=`{prof.get('model') or '(unset)'}`){suffix}."
+            )
         try:
             controller.configure("model", arg)
         except Exception as exc:  # noqa: BLE001

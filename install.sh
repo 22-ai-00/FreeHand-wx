@@ -2,9 +2,10 @@
 # Install FreeHand-wx (Ray / 文鳐) with uv.
 #
 # Local checkout:
-#   ./install.sh                  # installs with Feishu WS support ([feishu]) by default
+#   ./install.sh                  # installs with all channel extras ([all]: lark-oapi + websockets) by default
+#   ./install.sh --feishu         # Feishu WS only ([feishu])
+#   ./install.sh --no-channels    # core + Telegram + Email only (no extra deps)
 #   ./install.sh --editable       # editable install for local development
-#   ./install.sh --no-feishu      # omit optional lark-oapi dependency
 #
 # Directly from GitHub:
 #   curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
@@ -14,7 +15,7 @@ set -eu
 
 REPO_URL="git+https://github.com/22-ai-00/FreeHand-wx.git"
 DIST_NAME="freehand-ai"
-WITH_FEISHU=1
+EXTRA="all"
 EDITABLE=0
 FORCE_GITHUB=0
 DRY_RUN=0
@@ -24,19 +25,22 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --feishu      Include Feishu WebSocket support (lark-oapi) [default]
-  --no-feishu   Skip optional Feishu WebSocket dependency
-  --editable    Install a local checkout in editable mode
-  --github      Install from GitHub instead of the current checkout
-  --dry-run     Print the resolved install command and exit
-  -h, --help    Show this help message
+  --all          Include all channel dependencies (lark-oapi + websockets) [default]
+  --feishu       Include Feishu WebSocket support only (lark-oapi)
+  --no-channels  Skip optional channel dependencies (Telegram + Email remain stdlib)
+  --no-feishu    Alias for --no-channels
+  --editable     Install a local checkout in editable mode
+  --github       Install from GitHub instead of the current checkout
+  --dry-run      Print the resolved install command and exit
+  -h, --help     Show this help message
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --feishu) WITH_FEISHU=1 ;;
-        --no-feishu) WITH_FEISHU=0 ;;
+        --all) EXTRA="all" ;;
+        --feishu) EXTRA="feishu" ;;
+        --no-channels|--no-feishu) EXTRA="" ;;
         --editable) EDITABLE=1 ;;
         --github) FORCE_GITHUB=1 ;;
         --dry-run) DRY_RUN=1 ;;
@@ -78,14 +82,14 @@ if [ "$EDITABLE" -eq 1 ] && [ "$is_remote" -eq 1 ]; then
 fi
 
 install_spec="$spec"
-if [ "$WITH_FEISHU" -eq 1 ]; then
+if [ -n "$EXTRA" ]; then
     case "$install_spec" in
         *"["*"]"*) ;;
         *)
             if [ "$is_remote" -eq 1 ]; then
-                install_spec="${DIST_NAME}[feishu] @ ${spec}"
+                install_spec="${DIST_NAME}[${EXTRA}] @ ${spec}"
             else
-                install_spec="${spec}[feishu]"
+                install_spec="${spec}[${EXTRA}]"
             fi
             ;;
     esac
@@ -165,7 +169,7 @@ echo "  - Browser: $browser_note"
 
 echo
 echo "Quickstart (4 steps):"
-echo "  1. Configure a model:   freehand login   # or export FREEHAND_PROVIDER/API_BASE/API_KEY/MODEL"
-echo "  2. Messaging env vars:  export FEISHU_APP_ID=... FEISHU_APP_SECRET=...  # or TELEGRAM_BOT_TOKEN=..."
+echo "  1. Configure a model:   freehand provider detect  # or freehand provider add <name> --api-key-stdin --use"
+echo "  2. Channels (optional): freehand gateway add-channel feishu|telegram|discord|slack|dingtalk|email --reload"
 echo "  3. Start 24x7 daemon:   freehand daemon start && freehand gateway service-config --install"
-echo "  4. Pair & live loop:    freehand gateway allow feishu <your-open-id> && freehand cron install-living --enable"
+echo "  4. Pair & live loop:    freehand gateway allow <platform> <owner-id> && freehand cron install-living --enable"

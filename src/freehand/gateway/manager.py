@@ -1,6 +1,8 @@
 """GatewayManager: Hub-and-spoke router linking platform adapters to FreeHand Controllers."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import queue
 import re
@@ -14,13 +16,20 @@ from freehand import session
 from freehand.assistant import home as assistant_home
 from freehand.control import IMAGES_MAX, ControlError, Controller
 from freehand.gateway import commands
+from freehand.gateway.adapters.dingtalk import DingTalkAdapter
+from freehand.gateway.adapters.discord import DiscordAdapter
+from freehand.gateway.adapters.email import EmailAdapter
 from freehand.gateway.adapters.feishu import FeishuAdapter
 from freehand.gateway.adapters.local import LocalAdapter
+from freehand.gateway.adapters.slack import SlackAdapter
 from freehand.gateway.adapters.telegram import TelegramAdapter
 from freehand.gateway.chunking import chunk_markdown
 from freehand.gateway.dedup import DedupCache
 from freehand.gateway.security import ChannelStore, resolve_secret
 from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
+
+_EXTERNAL_PLATFORMS = ("feishu", "telegram", "discord", "slack", "dingtalk", "email")
+KNOWN_PLATFORMS = ("local", *_EXTERNAL_PLATFORMS)
 
 _IMAGE_REF_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -260,13 +269,20 @@ class GatewayManager:
         self._explicit_adapters = adapters is not None
         self._lock = threading.RLock()
         self._deliveries: dict[tuple[str, str, str], _DeliveryStream] = {}
+        self._managed_specs: dict[str, str] = {}
         self.started = False
 
-    def _build_default_adapters(self) -> dict[str, PlatformAdapter]:
-        built: dict[str, PlatformAdapter] = {}
+    def _effective_adapter_specs(self) -> dict[str, tuple[dict[str, Any], str]]:
+        """Return {platform: (effective_config, sha256_fingerprint)} for enabled channels."""
+        specs: dict[str, tuple[dict[str, Any], str]] = {}
+
+        def _register(plat: str, cfg: dict[str, Any], secret_vals: tuple[str, ...]) -> None:
+            raw = json.dumps({"cfg": cfg, "secrets": list(secret_vals)}, sort_keys=True, ensure_ascii=False)
+            specs[plat] = (cfg, hashlib.sha256(raw.encode("utf-8")).hexdigest())
+
         local_cfg = self.store.adapter_config("local")
         if local_cfg.get("enabled", True) is not False:
-            built["local"] = LocalAdapter()
+            _register("local", local_cfg or {"enabled": True}, ())
 
         feishu_cfg = self.store.adapter_config("feishu")
         if not feishu_cfg and os.environ.get("FEISHU_APP_ID") and os.environ.get("FEISHU_APP_SECRET"):
@@ -276,21 +292,165 @@ class GatewayManager:
                 "app_secret_env": "FEISHU_APP_SECRET",
                 "domain": os.environ.get("FEISHU_DOMAIN") or "feishu",
             }
-        if feishu_cfg.get("enabled") is True or (
-            feishu_cfg.get("enabled") is not False
-            and resolve_secret(feishu_cfg, "app_id", "app_id_env")
-            and resolve_secret(feishu_cfg, "app_secret", "app_secret_env")
-        ):
-            built["feishu"] = FeishuAdapter(feishu_cfg)
+        fs_id = resolve_secret(feishu_cfg, "app_id", "app_id_env")
+        fs_sec = resolve_secret(feishu_cfg, "app_secret", "app_secret_env")
+        if feishu_cfg.get("enabled") is True or (feishu_cfg.get("enabled") is not False and fs_id and fs_sec):
+            _register("feishu", feishu_cfg, (fs_id, fs_sec))
 
         tg_cfg = self.store.adapter_config("telegram")
         if not tg_cfg and os.environ.get("TELEGRAM_BOT_TOKEN"):
             tg_cfg = {"enabled": True, "bot_token_env": "TELEGRAM_BOT_TOKEN"}
-        if tg_cfg.get("enabled") is True or (
-            tg_cfg.get("enabled") is not False and resolve_secret(tg_cfg, "bot_token", "bot_token_env")
+        tg_tok = resolve_secret(tg_cfg, "bot_token", "bot_token_env")
+        if tg_cfg.get("enabled") is True or (tg_cfg.get("enabled") is not False and tg_tok):
+            _register("telegram", tg_cfg, (tg_tok,))
+
+        dc_cfg = self.store.adapter_config("discord")
+        if not dc_cfg and os.environ.get("DISCORD_BOT_TOKEN"):
+            dc_cfg = {"enabled": True, "bot_token_env": "DISCORD_BOT_TOKEN"}
+        dc_tok = resolve_secret(dc_cfg, "bot_token", "bot_token_env")
+        if dc_cfg.get("enabled") is True or (dc_cfg.get("enabled") is not False and dc_tok):
+            _register("discord", dc_cfg, (dc_tok,))
+
+        sl_cfg = self.store.adapter_config("slack")
+        if not sl_cfg and os.environ.get("SLACK_APP_TOKEN") and os.environ.get("SLACK_BOT_TOKEN"):
+            sl_cfg = {
+                "enabled": True,
+                "app_token_env": "SLACK_APP_TOKEN",
+                "bot_token_env": "SLACK_BOT_TOKEN",
+            }
+        sl_app = resolve_secret(sl_cfg, "app_token", "app_token_env")
+        sl_bot = resolve_secret(sl_cfg, "bot_token", "bot_token_env")
+        if sl_cfg.get("enabled") is True or (sl_cfg.get("enabled") is not False and sl_app and sl_bot):
+            _register("slack", sl_cfg, (sl_app, sl_bot))
+
+        dt_cfg = self.store.adapter_config("dingtalk")
+        if not dt_cfg and os.environ.get("DINGTALK_CLIENT_ID") and os.environ.get("DINGTALK_CLIENT_SECRET"):
+            dt_cfg = {
+                "enabled": True,
+                "client_id_env": "DINGTALK_CLIENT_ID",
+                "client_secret_env": "DINGTALK_CLIENT_SECRET",
+            }
+        dt_id = resolve_secret(dt_cfg, "client_id", "client_id_env")
+        dt_sec = resolve_secret(dt_cfg, "client_secret", "client_secret_env")
+        if dt_cfg.get("enabled") is True or (dt_cfg.get("enabled") is not False and dt_id and dt_sec):
+            _register("dingtalk", dt_cfg, (dt_id, dt_sec))
+
+        em_cfg = self.store.adapter_config("email")
+        if not em_cfg and (
+            os.environ.get("EMAIL_IMAP_HOST")
+            and os.environ.get("EMAIL_SMTP_HOST")
+            and os.environ.get("EMAIL_ADDRESS")
+            and os.environ.get("EMAIL_PASSWORD")
         ):
-            built["telegram"] = TelegramAdapter(tg_cfg)
+            em_cfg = {
+                "enabled": True,
+                "imap_host_env": "EMAIL_IMAP_HOST",
+                "smtp_host_env": "EMAIL_SMTP_HOST",
+                "address_env": "EMAIL_ADDRESS",
+                "password_env": "EMAIL_PASSWORD",
+            }
+        em_imap = resolve_secret(em_cfg, "imap_host", "imap_host_env")
+        em_smtp = resolve_secret(em_cfg, "smtp_host", "smtp_host_env")
+        em_addr = resolve_secret(em_cfg, "address", "address_env")
+        em_pwd = resolve_secret(em_cfg, "password", "password_env")
+        if em_cfg.get("enabled") is True or (
+            em_cfg.get("enabled") is not False and em_imap and em_smtp and em_addr and em_pwd
+        ):
+            _register("email", em_cfg, (em_imap, em_smtp, em_addr, em_pwd))
+        return specs
+
+    @staticmethod
+    def _construct_adapter(platform: str, cfg: dict[str, Any]) -> PlatformAdapter:
+        if platform == "local":
+            return LocalAdapter()
+        if platform == "feishu":
+            return FeishuAdapter(cfg)
+        if platform == "telegram":
+            return TelegramAdapter(cfg)
+        if platform == "discord":
+            return DiscordAdapter(cfg)
+        if platform == "slack":
+            return SlackAdapter(cfg)
+        if platform == "dingtalk":
+            return DingTalkAdapter(cfg)
+        if platform == "email":
+            return EmailAdapter(cfg)
+        raise ValueError(f"Unsupported channel platform: {platform!r}")
+
+    def _build_default_adapters(self) -> dict[str, PlatformAdapter]:
+        specs = self._effective_adapter_specs()
+        built: dict[str, PlatformAdapter] = {}
+        self._managed_specs = {}
+        for plat, (cfg, fp) in specs.items():
+            built[plat] = self._construct_adapter(plat, cfg)
+            self._managed_specs[plat] = fp
         return built
+
+    def reload(self) -> dict[str, Any]:
+        """Hot-reload channel adapters from channels.json/env without interrupting active sessions."""
+        specs = self._effective_adapter_specs()
+        to_stop: list[tuple[str, PlatformAdapter]] = []
+        to_start: list[tuple[str, PlatformAdapter]] = []
+        added: list[str] = []
+        reloaded: list[str] = []
+        removed: list[str] = []
+        unchanged: list[str] = []
+
+        with self._lock:
+            existing = dict(self.adapters)
+            for plat, old_adapter in existing.items():
+                if self._explicit_adapters and plat not in self._managed_specs and plat not in specs:
+                    unchanged.append(plat)
+                    continue
+                if self._explicit_adapters and plat not in self._managed_specs and plat in specs:
+                    if not self.store.adapter_config(plat):
+                        unchanged.append(plat)
+                        continue
+                if plat not in specs:
+                    to_stop.append((plat, old_adapter))
+                    self.adapters.pop(plat, None)
+                    self._managed_specs.pop(plat, None)
+                    removed.append(plat)
+                    continue
+                cfg, fp = specs[plat]
+                if self._managed_specs.get(plat) == fp:
+                    unchanged.append(plat)
+                    continue
+                new_adapter = self._construct_adapter(plat, cfg)
+                to_stop.append((plat, old_adapter))
+                self.adapters[plat] = new_adapter
+                self._managed_specs[plat] = fp
+                to_start.append((plat, new_adapter))
+                reloaded.append(plat)
+
+            for plat, (cfg, fp) in specs.items():
+                if plat in self.adapters:
+                    continue
+                new_adapter = self._construct_adapter(plat, cfg)
+                self.adapters[plat] = new_adapter
+                self._managed_specs[plat] = fp
+                to_start.append((plat, new_adapter))
+                added.append(plat)
+
+        for _plat, adapter in to_stop:
+            try:
+                adapter.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if self.started:
+            for _plat, adapter in to_start:
+                try:
+                    adapter.start(self.handle_inbound)
+                except Exception:  # noqa: BLE001
+                    pass
+        return {
+            "ok": True,
+            "added": sorted(added),
+            "reloaded": sorted(reloaded),
+            "removed": sorted(removed),
+            "unchanged": sorted(unchanged),
+            "summary": self.summary(),
+        }
 
     def start(self) -> None:
         with self._lock:
@@ -502,15 +662,61 @@ class GatewayManager:
             "async": True,
         }
 
+    def _owner_dm_candidates(self) -> list[tuple[str, str, bool]]:
+        """Return deduplicated paired (platform, chat_id, is_connected) sorted most-recently-active first."""
+        owner_dms = self.store.owner_dms()
+        owners = self.store.redacted_status().get("owners") or {}
+        ordered: list[tuple[str, str]] = []
+        seen_plats: set[str] = set()
+
+        def _push(plat: str, cid: str) -> None:
+            if not plat or not cid or plat in seen_plats or plat not in self.adapters:
+                return
+            seen_plats.add(plat)
+            ordered.append((plat, cid))
+
+        primary = self.store.primary_owner_dm()
+        if primary:
+            _push(str(primary["platform"]), str(primary["chat_id"]))
+        ranked = sorted(
+            owner_dms.items(),
+            key=lambda kv: float(kv[1].get("last_active_at") or kv[1].get("updated_at") or 0.0),
+            reverse=True,
+        )
+        for dm_plat, rec in ranked:
+            if rec.get("chat_id"):
+                _push(str(dm_plat), str(rec["chat_id"]))
+        for ext_plat in _EXTERNAL_PLATFORMS:
+            ids = owners.get(ext_plat)
+            if isinstance(ids, list) and ids:
+                _push(ext_plat, str(ids[0]))
+        for other_plat, ids in owners.items():
+            if other_plat != "local" and isinstance(ids, list) and ids:
+                _push(str(other_plat), str(ids[0]))
+        local_ids = owners.get("local")
+        if isinstance(local_ids, list) and local_ids:
+            _push("local", "local-dm")
+
+        connected: list[tuple[str, str, bool]] = []
+        fallback: list[tuple[str, str, bool]] = []
+        for plat, cid in ordered:
+            adapter = self.adapters.get(plat)
+            state = str((adapter.status() if adapter is not None else {}).get("state") or "")
+            if state == "connected":
+                connected.append((plat, cid, True))
+            else:
+                fallback.append((plat, cid, False))
+        return connected + fallback
+
     def resolve_owner_dm(self, platform: str = "", chat_id: str = "") -> tuple[str, str] | None:
         """Resolve the target (platform, chat_id) for proactive owner notifications."""
         plat = str(platform or "").strip()
         cid = str(chat_id or "").strip()
-        if plat and cid:
+        if plat and plat not in ("auto", "all") and cid:
             return (plat, cid) if plat in self.adapters else None
         owner_dms = self.store.owner_dms()
         owners = self.store.redacted_status().get("owners") or {}
-        if plat:
+        if plat and plat not in ("auto", "all"):
             if plat not in self.adapters:
                 return None
             rec = owner_dms.get(plat)
@@ -520,54 +726,103 @@ class GatewayManager:
             if isinstance(ids, list) and ids:
                 return (plat, "local-dm" if plat == "local" else str(ids[0]))
             return None
-        primary = self.store.primary_owner_dm()
-        if primary:
-            p_plat, p_chat = str(primary["platform"]), str(primary["chat_id"])
-            if p_plat in self.adapters:
-                return (p_plat, p_chat)
-        ranked = sorted(
-            owner_dms.items(),
-            key=lambda kv: float(kv[1].get("updated_at") or 0.0),
-            reverse=True,
-        )
-        for dm_plat, rec in ranked:
-            if dm_plat in self.adapters and rec.get("chat_id"):
-                return (dm_plat, str(rec["chat_id"]))
-        for ext_plat in ("feishu", "telegram"):
-            ids = owners.get(ext_plat)
-            if ext_plat in self.adapters and isinstance(ids, list) and ids:
-                return (ext_plat, str(ids[0]))
-        for other_plat, ids in owners.items():
-            if other_plat != "local" and other_plat in self.adapters and isinstance(ids, list) and ids:
-                return (other_plat, str(ids[0]))
-        local_ids = owners.get("local")
-        if "local" in self.adapters and isinstance(local_ids, list) and local_ids:
-            return ("local", "local-dm")
-        return None
+        candidates = self._owner_dm_candidates()
+        if not candidates:
+            return None
+        return (candidates[0][0], candidates[0][1])
 
     def notify_owner(
         self,
         text: str,
         *,
         platform: str = "",
+        channel: str = "",
         chat_id: str = "",
+        subject: str = "",
         controller: Controller | None = None,
     ) -> dict[str, Any]:
-        """Deliver a proactive message to the owner's explicit or primary paired DM."""
+        """Deliver a proactive message using auto-fallback, broadcast ('all'), or an explicit channel."""
         body = str(text or "").strip()
         if not body:
             return {"delivered": False, "platform": platform, "chat_id": chat_id, "error": "Message is empty."}
-        target = self.resolve_owner_dm(platform, chat_id)
+        mode = str(channel or platform or "auto").strip().lower()
+        explicit_chat = str(chat_id or "").strip()
+
+        if mode == "all":
+            candidates = self._owner_dm_candidates()
+            targets = [c for c in candidates if c[2]] or candidates
+            if not targets:
+                return {
+                    "delivered": False,
+                    "channel": "all",
+                    "results": [],
+                    "error": "No paired owner DM available. Send a DM first or pair an owner account.",
+                }
+            results: list[dict[str, Any]] = []
+            first_ok: tuple[str, str] | None = None
+            for t_plat, t_chat, _conn in targets:
+                ok = self.deliver_proactive(
+                    t_plat, t_chat, body, subject=subject, controller=controller
+                )
+                results.append({"platform": t_plat, "chat_id": t_chat, "delivered": ok})
+                if ok and first_ok is None:
+                    first_ok = (t_plat, t_chat)
+            return {
+                "delivered": first_ok is not None,
+                "channel": "all",
+                "platform": first_ok[0] if first_ok else "",
+                "chat_id": first_ok[1] if first_ok else "",
+                "results": results,
+            }
+
+        if mode == "auto" and not explicit_chat:
+            candidates = self._owner_dm_candidates()
+            if not candidates:
+                return {
+                    "delivered": False,
+                    "channel": "auto",
+                    "platform": "",
+                    "chat_id": "",
+                    "attempts": [],
+                    "error": "No paired owner DM available. Send a DM first or pass --platform and --chat.",
+                }
+            attempts: list[dict[str, Any]] = []
+            for t_plat, t_chat, is_conn in candidates:
+                ok = self.deliver_proactive(
+                    t_plat, t_chat, body, subject=subject, controller=controller
+                )
+                attempts.append({"platform": t_plat, "chat_id": t_chat, "connected": is_conn, "delivered": ok})
+                if ok:
+                    return {
+                        "delivered": True,
+                        "channel": "auto",
+                        "platform": t_plat,
+                        "chat_id": t_chat,
+                        "fallback_used": len(attempts) > 1,
+                        "attempts": attempts,
+                    }
+            return {
+                "delivered": False,
+                "channel": "auto",
+                "platform": "",
+                "chat_id": "",
+                "attempts": attempts,
+                "error": "Failed to deliver across all paired channels.",
+            }
+
+        target_req = "" if mode == "auto" else mode
+        target = self.resolve_owner_dm(target_req, explicit_chat)
         if target is None:
             return {
                 "delivered": False,
-                "platform": platform,
-                "chat_id": chat_id,
+                "channel": mode,
+                "platform": target_req,
+                "chat_id": explicit_chat,
                 "error": "No paired owner DM available. Send a DM first or pass --platform and --chat.",
             }
         target_plat, target_chat = target
-        ok = self.deliver_proactive(target_plat, target_chat, body, controller=controller)
-        return {"delivered": ok, "platform": target_plat, "chat_id": target_chat}
+        ok = self.deliver_proactive(target_plat, target_chat, body, subject=subject, controller=controller)
+        return {"delivered": ok, "channel": target_plat, "platform": target_plat, "chat_id": target_chat}
 
     def deliver_proactive(
         self,
@@ -576,6 +831,7 @@ class GatewayManager:
         text: str,
         *,
         reply_to: str | None = None,
+        subject: str = "",
         controller: Controller | None = None,
     ) -> bool:
         """Send a proactive message (such as a background worker handback) to an origin gateway chat."""
@@ -584,6 +840,7 @@ class GatewayManager:
             return False
         attachments = _extract_controller_images(controller, text)
         chunks = chunk_markdown(text.strip(), adapter.max_message_chars)
+        meta = {"subject": subject} if subject else {}
         sent = False
         for idx, chunk in enumerate(chunks):
             try:
@@ -593,12 +850,13 @@ class GatewayManager:
                         text=chunk,
                         attachments=attachments if idx == len(chunks) - 1 else [],
                         reply_to=reply_to if idx == 0 and reply_to else None,
+                        metadata=meta if idx == 0 else {},
                     )
                 )
                 sent = True
             except Exception:  # noqa: BLE001
                 continue
-        if isinstance(adapter, LocalAdapter):
+        if isinstance(adapter, LocalAdapter) and sent:
             adapter.notify_done(chat_id)
         return sent
 

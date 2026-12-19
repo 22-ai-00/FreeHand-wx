@@ -1136,6 +1136,101 @@ def cmd_gateway(args: argparse.Namespace) -> int:
     if action == "channels":
         print(json.dumps(store.redacted_status(), indent=2, ensure_ascii=False))
         return 0
+    if action == "add-channel":
+        from freehand.gateway.manager import KNOWN_PLATFORMS
+        from freehand.gateway.security import _redact
+        plat = str(args.platform or "").strip().lower()
+        as_json = bool(getattr(args, "json", False))
+        if plat not in KNOWN_PLATFORMS:
+            msg = f"Unsupported channel {plat!r}; expected one of: {', '.join(KNOWN_PLATFORMS)}."
+            print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+            return 2
+        cfg = store.adapter_config(plat)
+        cfg["enabled"] = not bool(args.disable)
+        for item in args.set_kv or []:
+            if "=" not in item:
+                msg = f"Invalid --set entry {item!r}; expected key=value."
+                print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+                return 2
+            k, _, v = item.partition("=")
+            k = k.strip()
+            raw_v = v.strip()
+            if raw_v.lower() in ("true", "false"):
+                cfg[k] = raw_v.lower() == "true"
+            elif raw_v.isdigit():
+                cfg[k] = int(raw_v)
+            else:
+                cfg[k] = raw_v
+        for item in args.env_ref or []:
+            if "=" not in item:
+                msg = f"Invalid --env-ref entry {item!r}; expected key=ENV_VAR."
+                print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+                return 2
+            k, _, env_var = item.partition("=")
+            k = k.strip()
+            env_key = k if k.endswith("_env") else f"{k}_env"
+            cfg[env_key] = env_var.strip()
+        if args.secret_stdin:
+            secret_val = sys.stdin.read().strip()
+            if not secret_val:
+                msg = f"No secret received on stdin for {args.secret_stdin!r}."
+                print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
+                return 2
+            cfg[str(args.secret_stdin).strip()] = secret_val
+        store.set_adapter_config(plat, cfg)
+        reload_res: dict[str, Any] | None = None
+        if args.reload:
+            from freehand.attach import AttachError, discover_hub
+            try:
+                reload_res = discover_hub().request("/api/gateway/reload", {})
+            except AttachError as exc:
+                reload_res = {"ok": False, "error": str(exc)}
+        out = {"ok": True, "platform": plat, "config": _redact(cfg)}
+        if reload_res is not None:
+            out["reload"] = reload_res
+        if as_json:
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+        else:
+            print(f"Saved channel '{plat}' ({store.path}).")
+            if reload_res is not None:
+                status = "reloaded" if reload_res.get("ok") else f"reload failed: {reload_res.get('error')}"
+                print(f"Gateway: {status}.")
+        return 0
+    if action == "remove-channel":
+        plat = str(args.platform or "").strip().lower()
+        as_json = bool(getattr(args, "json", False))
+        removed = store.remove_adapter_config(plat)
+        reload_res = None
+        if args.reload:
+            from freehand.attach import AttachError, discover_hub
+            try:
+                reload_res = discover_hub().request("/api/gateway/reload", {})
+            except AttachError as exc:
+                reload_res = {"ok": False, "error": str(exc)}
+        out = {"ok": True, "platform": plat, "removed": removed}
+        if reload_res is not None:
+            out["reload"] = reload_res
+        if as_json:
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+        else:
+            print(f"{'Removed' if removed else 'No config found for'} channel '{plat}'.")
+        return 0
+    if action == "reload":
+        from freehand.attach import AttachError, discover_hub
+        as_json = bool(getattr(args, "json", False))
+        try:
+            res = discover_hub().request("/api/gateway/reload", {})
+        except AttachError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"Gateway reloaded: added={res.get('added')}, reloaded={res.get('reloaded')}, "
+                f"removed={res.get('removed')}, unchanged={res.get('unchanged')}."
+            )
+        return 0
     if action == "send":
         state = daemon.read_state()
         if state is None or daemon.ping(state) is None:
@@ -1527,25 +1622,164 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
 
 def cmd_notify(args: argparse.Namespace) -> int:
-    """Deliver a proactive message to the owner's paired DM through the running Hub."""
+    """Deliver a proactive message to the owner's paired DM(s) through the running Hub."""
     from freehand.attach import AttachError, discover_hub
 
     as_json = bool(getattr(args, "json", False))
+    channel = str(getattr(args, "channel", "") or getattr(args, "platform", "") or "auto")
     try:
         client = discover_hub()
         res = client.request("/api/assistant/notify", {
             "message": args.message,
+            "channel": channel,
             "platform": args.platform or "",
             "chat_id": args.chat or "",
+            "subject": getattr(args, "subject", "") or "",
         })
     except AttachError as exc:
         print(json.dumps({"delivered": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
         return 1
     if as_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif res.get("channel") == "all":
+        ok_plats = [r["platform"] for r in (res.get("results") or []) if r.get("delivered")]
+        print(f"Broadcast delivered to: {', '.join(ok_plats) or '(none)'}.")
     else:
-        print(f"Delivered to {res.get('platform')}:{res.get('chat_id')}.")
-    return 0
+        fb = " (fallback)" if res.get("fallback_used") else ""
+        print(f"Delivered to {res.get('platform')}:{res.get('chat_id')}{fb}.")
+    return 0 if res.get("delivered") else 1
+
+
+def cmd_provider(args: argparse.Namespace) -> int:
+    """Discover, configure, test, and hot-switch model provider and coding-tool subscription profiles."""
+    from freehand.assistant import providers as asst_providers
+    from freehand.attach import AttachError, discover_hub
+
+    action = getattr(args, "action", None) or "list"
+    as_json = bool(getattr(args, "json", False))
+    store = asst_providers.ProviderStore()
+
+    if action == "detect":
+        data = asst_providers.detect_host_providers(probe_local=not bool(getattr(args, "no_probe", False)))
+        if as_json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
+        nat = data["native_auth"]
+        print(f"Native auth: chatgpt_oauth={nat['chatgpt_oauth']}, copilot_oauth={nat['copilot_oauth']}, "
+              f"saved_keys={nat['saved_api_key_names']}")
+        for tool, info in data["coding_tools"].items():
+            print(f"  {tool}: {info}")
+        print(f"Env vars present: {', '.join(data['env_vars_present']) or 'none'}")
+        for label, ep in data["local_endpoints"].items():
+            print(f"  local {label}: reachable={ep['reachable']} (status={ep['status']}) {ep['url']}")
+        return 0
+
+    if action == "list":
+        summary = store.readonly_summary()
+        if as_json:
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 0
+        items = summary.get("profiles") or []
+        if not items:
+            print("No provider profiles configured.")
+            return 0
+        print(f"Provider profiles (active: {summary.get('active') or 'none'}, file: {summary['path']}):")
+        for p in items:
+            mark = "*" if p.get("active") else " "
+            key_info = p.get("api_key_masked") or (
+                f"env:{p['api_key_env']}" if p.get("api_key_env") else p.get("auth")
+            )
+            print(f"  {mark} {p['name']}  [{p['protocol']}]  model={p.get('model') or '(unset)'}  "
+                  f"base={p.get('api_base') or '(default)'}  ({key_info})")
+        return 0
+
+    try:
+        if action == "add":
+            raw_key: str | None = None
+            if args.api_key_stdin:
+                raw_key = sys.stdin.read().strip()
+                if not raw_key:
+                    raise asst_providers.ProviderError("No API key received on stdin.")
+            prof = store.add_profile(
+                args.name,
+                preset=args.preset or "",
+                protocol=args.protocol or "",
+                api_base=args.base_url or "",
+                model=args.model or "",
+                models=args.models or "",
+                api_key=raw_key,
+                api_key_env=args.api_key_env or "",
+                auth=args.auth or "",
+                activate=bool(args.use),
+            )
+            hot: dict[str, Any] | None = None
+            if args.use:
+                try:
+                    hot = discover_hub().request("/api/assistant/providers/use", {
+                        "name": prof["name"],
+                        "model": args.model or "",
+                    })
+                except AttachError:
+                    hot = None
+            out = {"ok": True, "profile": prof}
+            if hot is not None:
+                out["hub"] = hot
+            if as_json:
+                print(json.dumps(out, indent=2, ensure_ascii=False))
+            else:
+                print(f"Saved provider profile '{prof['name']}' [{prof['protocol']}] "
+                      f"model={prof.get('model') or '(unset)'}"
+                      + (" (active)." if prof.get("active") else "."))
+            return 0
+
+        if action == "test":
+            res = asst_providers.test_profile(args.name, model=args.model, timeout=float(args.timeout))
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            elif res.get("ok"):
+                print(f"OK: {res['profile']} [{res['protocol']}] HTTP {res['http_status']} ({res['latency_ms']}ms)")
+            else:
+                print(f"FAIL: {res['profile']} HTTP {res['http_status']} — {res.get('error')}", file=sys.stderr)
+            return 0 if res.get("ok") else 1
+
+        if action == "use":
+            prof, _ov = store.use_profile(args.name, model=args.model)
+            hot = None
+            try:
+                hot = discover_hub().request("/api/assistant/providers/use", {
+                    "name": prof["name"],
+                    "model": args.model or "",
+                })
+            except AttachError:
+                hot = None
+            out = {"ok": True, "profile": prof}
+            if hot is not None:
+                out["hub"] = hot
+            if as_json:
+                print(json.dumps(out, indent=2, ensure_ascii=False))
+            else:
+                suffix = ""
+                if hot and hot.get("hot_switched"):
+                    suffix = " [hot-switched live session]"
+                elif hot and hot.get("deferred"):
+                    suffix = " [deferred until current turn finishes]"
+                print(f"Active provider profile: {prof['name']} [{prof['protocol']}] "
+                      f"model={prof.get('model') or '(unset)'}{suffix}")
+            return 0
+
+        if action == "remove":
+            res = store.remove_profile(args.name)
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(f"Removed provider profile '{res['name']}'.")
+            return 0
+    except asst_providers.ProviderError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+        return 1
+
+    print(f"Unknown provider action {action!r}", file=sys.stderr)
+    return 2
 
 
 def cmd_cron(args: argparse.Namespace) -> int:
@@ -2542,6 +2776,20 @@ def main(argv: list[str] | None = None) -> int:
     gp.add_argument("platform")
     gp.add_argument("chat_id")
     g.add_parser("channels", help="show redacted channels.json configuration")
+    gp = g.add_parser("add-channel", help="configure a gateway channel non-interactively (0600)")
+    gp.add_argument("platform")
+    gp.add_argument("--set", dest="set_kv", action="append", default=[], metavar="KEY=VAL")
+    gp.add_argument("--env-ref", dest="env_ref", action="append", default=[], metavar="KEY=ENV")
+    gp.add_argument("--secret-stdin", default="", metavar="KEY", help="read a secret field value from stdin")
+    gp.add_argument("--disable", action="store_true")
+    gp.add_argument("--reload", action="store_true", help="hot-reload running Hub gateway")
+    gp.add_argument("--json", action="store_true")
+    gp = g.add_parser("remove-channel", help="remove a configured gateway channel")
+    gp.add_argument("platform")
+    gp.add_argument("--reload", action="store_true", help="hot-reload running Hub gateway")
+    gp.add_argument("--json", action="store_true")
+    gp = g.add_parser("reload", help="hot-reload gateway adapters on the running Hub without restart")
+    gp.add_argument("--json", action="store_true")
     gp = g.add_parser("send", help="send a message through the local loopback adapter")
     gp.add_argument("text")
     gp.add_argument("--chat-id", default="local-dm")
@@ -2621,12 +2869,46 @@ def main(argv: list[str] | None = None) -> int:
     wp = wk.add_parser("cancel", help="cancel a queued or running background worker")
     wp.add_argument("id")
     wp.add_argument("--json", action="store_true")
-    p = sub.add_parser("notify", help="send a proactive notification to the owner's paired DM")
+    p = sub.add_parser("notify", help="send a proactive notification to the owner's paired DM(s)")
     p.add_argument("message")
+    p.add_argument("--channel", default="", help="auto (default fallback), all (broadcast), or a platform name")
     p.add_argument("--platform", default="")
     p.add_argument("--chat", default="")
+    p.add_argument("--subject", default="", help="optional email subject")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_notify)
+    p = sub.add_parser("provider", help="discover, configure, test, and hot-switch model/subscription profiles")
+    p.set_defaults(func=cmd_provider)
+    pv = p.add_subparsers(dest="action")
+    pvp = pv.add_parser("detect", help="read-only discovery of local auth, coding-tool CLIs, env vars, and proxies")
+    pvp.add_argument("--no-probe", action="store_true")
+    pvp.add_argument("--json", action="store_true")
+    pvp = pv.add_parser("list", help="list configured provider profiles (redacted)")
+    pvp.add_argument("--json", action="store_true")
+    pvp = pv.add_parser("add", help="add or update a named provider profile (0600)")
+    pvp.add_argument("name")
+    pvp.add_argument("--preset", default="")
+    pvp.add_argument("--protocol", default="", choices=["", *providers.PROVIDERS])
+    pvp.add_argument("--base-url", default="")
+    pvp.add_argument("--model", default="")
+    pvp.add_argument("--models", default="", help="comma-separated model list")
+    pvp.add_argument("--api-key-env", default="")
+    pvp.add_argument("--api-key-stdin", action="store_true", help="read API key from stdin (never argv)")
+    pvp.add_argument("--auth", default="")
+    pvp.add_argument("--use", action="store_true", help="activate and hot-switch live session")
+    pvp.add_argument("--json", action="store_true")
+    pvp = pv.add_parser("test", help="test connectivity for a provider profile")
+    pvp.add_argument("name")
+    pvp.add_argument("--model", default=None)
+    pvp.add_argument("--timeout", type=float, default=15.0)
+    pvp.add_argument("--json", action="store_true")
+    pvp = pv.add_parser("use", help="activate a provider profile and hot-switch live canonical session")
+    pvp.add_argument("name")
+    pvp.add_argument("--model", default=None)
+    pvp.add_argument("--json", action="store_true")
+    pvp = pv.add_parser("remove", help="remove a configured provider profile")
+    pvp.add_argument("name")
+    pvp.add_argument("--json", action="store_true")
     p = sub.add_parser("cron", help="manage persistent schedules, triggers, pre-filters, and autonomous budget")
     p.set_defaults(func=cmd_cron)
     cr = p.add_subparsers(dest="action")

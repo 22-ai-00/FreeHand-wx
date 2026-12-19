@@ -33,7 +33,7 @@ def test_bootstrap_idempotent_and_gitignore_excludes_secrets(tmp_path):
         assert (home.root / name).is_file()
     assert (home.bin_dir / ".gitkeep").is_file()
     assert (home.topics_dir / ".gitkeep").is_file()
-    for skill_name in ("problem-solving", "browser-control", "desktop-control", "skill-learning"):
+    for skill_name in ("problem-solving", "browser-control", "desktop-control", "skill-learning", "self-config"):
         assert (home.skills_dir / skill_name / "SKILL.md").is_file()
 
     # Customize files; re-bootstrap must not overwrite them.
@@ -184,7 +184,8 @@ def test_assistant_skills_discovered_only_when_present(tmp_path):
 
     found = session.skills(tmp_path, project=False)
     by_name = {s["name"]: s for s in found}
-    assert {"problem-solving", "browser-control", "desktop-control", "skill-learning", "wenyao-notes"} <= set(by_name)
+    assert {"problem-solving", "browser-control", "desktop-control", "skill-learning",
+            "self-config", "wenyao-notes"} <= set(by_name)
     assert by_name["wenyao-notes"]["path"] == str(skill_file)
     ctx = session.context_block(tmp_path, project=False)
     assert "wenyao-notes: Organize Ray field notes" in ctx

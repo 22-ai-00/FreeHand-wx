@@ -3,8 +3,8 @@
 FreeHand-wx adds a minimalist, local-first persistent assistant layer anchored at `~/.ray-fh`
 (overridable via `FREEHAND_ASSISTANT_HOME`), keeping upstream `~/.freehand` and the core runtime untouched.
 
-Install with `./install.sh` (or `uv tool install --force "freehand-ai[feishu] @ git+https://github.com/22-ai-00/FreeHand-wx.git"`),
-which provides both `freehand-wx` and `freehand` commands with Feishu WebSocket support (`[feishu]` extra) enabled by default.
+Install with `./install.sh` (or `uv tool install --force "freehand-ai[all] @ git+https://github.com/22-ai-00/FreeHand-wx.git"`),
+which provides both `freehand-wx` and `freehand` commands with all channel extras (`lark-oapi` + `websockets`) enabled by default.
 
 ## Quick Overview
 
@@ -12,10 +12,10 @@ which provides both `freehand-wx` and `freehand` commands with Feishu WebSocket 
   assistant session (`主生命流 · Ray`), Feishu WebSocket / Telegram / Local messaging adapters, background workers,
   and the proactive scheduler.
 - **Portable Memory Home (`~/.ray-fh`)**: `SELF.md`, `USER.md`, `MAP.md`, `topics/`, `MEMORY.md`,
-  `AUTOBIOGRAPHY.md`, `journal/`, `skills/` (4 pre-seeded starter skills: `problem-solving`, `browser-control`,
-  `desktop-control`, `skill-learning`), and `bin/` — auto-versioned in a local Git repo with 1-turn `/veto`
-  rollback. Runtime DBs (`*.sqlite`), tokens, `channels.json`, `daemon.json`, `assistant.json`, and
-  `reflection.json` are excluded via `.gitignore` and defense-in-depth unstaging.
+  `AUTOBIOGRAPHY.md`, `journal/`, `skills/` (5 pre-seeded starter skills: `problem-solving`, `browser-control`,
+  `desktop-control`, `skill-learning`, `self-config`), and `bin/` — auto-versioned in a local Git repo with 1-turn
+  `/veto` rollback. Runtime DBs (`*.sqlite`), tokens, `channels.json`, `providers.json`, `daemon.json`,
+  `assistant.json`, and `reflection.json` are excluded via `.gitignore` and defense-in-depth unstaging.
 - **Unified Context & Auto-Recall**: startup `<assistant-context>` includes a read-only host capability probe
   (OS/GUI, `cua-driver`, browser/Playwright MCP, host tools) plus `MAP.md`. Each incoming canonical turn runs
   prompt-cache-safe auto-recall over `episodes.sqlite` FTS5 and 1-hop `[[topic-slug]]` links across `topics/`,
@@ -88,7 +88,67 @@ export FEISHU_DOMAIN=feishu   # or lark
 
 # Telegram (pure-stdlib long polling)
 export TELEGRAM_BOT_TOKEN=...
+
+# Discord (Gateway WS v10 + stdlib REST; requires `[channels]` / `[all]`)
+export DISCORD_BOT_TOKEN=...
+
+# Slack (Socket Mode WS + stdlib Web API; requires `[channels]` / `[all]`)
+export SLACK_APP_TOKEN=xapp-...
+export SLACK_BOT_TOKEN=xoxb-...
+
+# DingTalk (Stream Mode WS + OpenAPI/sessionWebhook; requires `[channels]` / `[all]`)
+export DINGTALK_CLIENT_ID=...
+export DINGTALK_CLIENT_SECRET=...
+
+# Email (pure-stdlib IMAP polling + SMTP TLS/SSL threaded replies)
+export EMAIL_IMAP_HOST=imap.example.com
+export EMAIL_SMTP_HOST=smtp.example.com
+export EMAIL_ADDRESS=bot@example.com
+export EMAIL_PASSWORD=...
 ```
+
+Configure channels non-interactively and hot-reload without restarting the daemon:
+
+```sh
+freehand gateway add-channel discord --env-ref bot_token=DISCORD_BOT_TOKEN --reload
+freehand gateway remove-channel discord --reload
+freehand gateway reload
+```
+
+Cross-channel proactive notifications support automatic failover (`auto`, default), broadcast (`all`), or a
+specific platform:
+
+```sh
+freehand notify "Build finished" --channel auto
+freehand notify "Important alert" --channel all
+freehand notify "Detailed report" --channel email --subject "Daily Digest"
+```
+
+---
+
+## 3b. Unified Model Providers & Coding-Tool Subscriptions (`~/.ray-fh/providers.json`)
+
+Manage named provider profiles (mode `0600`, gitignored, redacted in CLI/API output) and hot-switch the active
+canonical session without restarting the daemon. Explicit `FREEHAND_*` env vars always take precedence over
+`providers.json`:
+
+```sh
+# Read-only discovery of local OAuth, coding-tool CLIs (codex/claude/agy/dsh/ollama), env vars & proxies
+freehand provider detect --json
+
+# Add a preset or custom endpoint (pass literal secrets via stdin only)
+freehand provider add grok --preset grok --api-key-env XAI_API_KEY --use
+printf '%s' "$API_KEY" | freehand provider add custom-gw --protocol openai-chat \
+  --base-url https://api.example.com/v1 --model your-model --api-key-stdin --use
+
+# Test connectivity, list redacted profiles, hot-switch, or remove
+freehand provider test custom-gw --json
+freehand provider list --json
+freehand provider use grok
+freehand provider remove custom-gw
+```
+
+In gateway chats, use `/providers` and `/model [profile|profile:model|model]`.
 
 Security is default-deny in Python before any LLM call:
 

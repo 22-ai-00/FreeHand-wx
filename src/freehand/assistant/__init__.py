@@ -22,6 +22,7 @@ from freehand.assistant.home import (
     epochs_dir,
     existing_assistant_skills_dir,
     format_host_capabilities,
+    gateway_cli_command,
     get_canonical_session_id,
     ideas_cli_command,
     ideas_db_path,
@@ -33,6 +34,8 @@ from freehand.assistant.home import (
     memory_cli_command,
     notify_cli_command,
     probe_host_capabilities,
+    provider_cli_command,
+    providers_config_path,
     reflect_cli_command,
     rotate_canonical_session,
     rsi_cli_command,
@@ -48,6 +51,7 @@ from freehand.assistant.home import (
     workspace_dir,
 )
 from freehand.assistant.ideas import IdeaStore
+from freehand.assistant.providers import ProviderStore
 from freehand.assistant.recall import build_recall_context, strip_recalled_memory
 from freehand.assistant.rolling import RollingConfig
 from freehand.assistant.rsi import RsiManager
@@ -62,6 +66,7 @@ __all__ = [
     "DEFAULT_DAEMON_PORT",
     "EpisodeStore",
     "IdeaStore",
+    "ProviderStore",
     "RollingConfig",
     "RsiManager",
     "SchedulerManager",
@@ -83,6 +88,7 @@ __all__ = [
     "epochs_dir",
     "existing_assistant_skills_dir",
     "format_host_capabilities",
+    "gateway_cli_command",
     "get_canonical_session_id",
     "ideas_cli_command",
     "ideas_db_path",
@@ -94,6 +100,8 @@ __all__ = [
     "memory_cli_command",
     "notify_cli_command",
     "probe_host_capabilities",
+    "provider_cli_command",
+    "providers_config_path",
     "reflect_cli_command",
     "rotate_canonical_session",
     "rsi_cli_command",

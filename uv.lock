@@ -453,6 +453,11 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "lark-oapi" },
+    { name = "websockets" },
+]
+channels = [
+    { name = "lark-oapi" },
+    { name = "websockets" },
 ]
 copilot = [
     { name = "microsoft-copilot-sdk", marker = "python_full_version >= '3.11'" },
@@ -473,6 +478,7 @@ requires-dist = [
     { name = "anthropic", specifier = ">=1.13,<2" },
     { name = "google-auth", extras = ["requests"], marker = "extra == 'vertex'", specifier = ">=2,<3" },
     { name = "lark-oapi", marker = "extra == 'all'", specifier = ">=1.4" },
+    { name = "lark-oapi", marker = "extra == 'channels'", specifier = ">=1.4" },
     { name = "lark-oapi", marker = "extra == 'feishu'", specifier = ">=1.4" },
     { name = "microsoft-copilot-sdk", marker = "python_full_version >= '3.11' and extra == 'copilot'", specifier = "==2.0.6" },
     { name = "pillow", marker = "python_full_version >= '3.11'", specifier = ">=13.0.0" },
@@ -480,8 +486,10 @@ requires-dist = [
     { name = "pyflakes", marker = "extra == 'dev'", specifier = ">=3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "rich", specifier = ">=13.7" },
+    { name = "websockets", marker = "extra == 'all'", specifier = ">=13" },
+    { name = "websockets", marker = "extra == 'channels'", specifier = ">=13" },
 ]
-provides-extras = ["dev", "feishu", "all", "copilot", "vertex"]
+provides-extras = ["dev", "feishu", "channels", "all", "copilot", "vertex"]
 
 [[package]]
 name = "google-auth"

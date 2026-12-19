@@ -10,6 +10,8 @@
     "Current connection": "当前连接", "Gateway": "网关",
     "Gateway status": "网关状态", "Daemon & Assistant": "守护进程与主生命流",
     "Adapters": "通道适配器", "Pending Pairing Requests": "待审批配对请求",
+    "Reload": "热重载", "Model Providers": "模型与订阅配置", "Active profile": "当前配置",
+    "No saved provider profiles yet.": "暂无已保存的模型配置。",
     "Paired Owners": "已配对主人", "Group Bindings": "群聊绑定",
     "Approve": "批准", "Open Ray session": "打开主生命流",
     "Memory & Epoch": "记忆与纪元", "Epoch": "当前纪元", "Episodes": "记忆条数", "Snapshots": "快照提交",
