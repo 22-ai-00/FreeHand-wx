@@ -540,6 +540,18 @@ def _default_profile_name(canon: str) -> str:
     return canon.replace("/", "-")
 
 
+def is_headless_linux(
+    env: dict[str, str] | None = None,
+    platform: str | None = None,
+) -> bool:
+    """Return True when running on Linux without an X11 or Wayland display."""
+    plat = sys.platform if platform is None else platform
+    if not str(plat or "").startswith("linux"):
+        return False
+    source = os.environ if env is None else env
+    return not (str(source.get("DISPLAY") or "").strip() or str(source.get("WAYLAND_DISPLAY") or "").strip())
+
+
 def _login_command(canon: str, *, no_browser: bool = False) -> list[str] | None:
     if canon == "agy-sub":
         exe = shutil.which("agy")
@@ -599,7 +611,7 @@ def _logout_command(canon: str) -> list[str] | None:
 def run_interactive_login(
     provider_id: str,
     *,
-    no_browser: bool = False,
+    no_browser: bool | None = None,
     force: bool = False,
     model: str = "",
     effort: str = "",
@@ -618,6 +630,8 @@ def run_interactive_login(
     sec_fn = secret_fn or _default_secret
     out_fn = output_fn or _default_output
     run_fn = runner_fn or _default_runner
+    auto_headless = (no_browser is None) and is_headless_linux()
+    effective_no_browser = auto_headless if no_browser is None else bool(no_browser)
     canon = asst_providers.resolve_provider_alias(provider_id, prefer_subscription=True)
     raw_lower = str(provider_id or "").strip().lower()
     use_preset = canon if canon in asst_providers.PROVIDER_PRESETS else raw_lower
@@ -633,8 +647,10 @@ def run_interactive_login(
         if not entry.get("installed"):
             return {"ok": False, "provider": use_preset, "error": entry.get("detail") or f"{use_preset} CLI missing."}
         if not entry.get("authenticated") or force:
-            cmd = _login_command(use_preset, no_browser=no_browser)
+            cmd = _login_command(use_preset, no_browser=effective_no_browser)
             if cmd is not None:
+                if auto_headless:
+                    out_fn("Headless Linux detected (no DISPLAY/WAYLAND_DISPLAY); using non-browser auth flow.")
                 out_fn(f"Starting interactive login: {' '.join(cmd)}")
                 clean_env = sub_bridge.build_clean_env(loopback_no_proxy=True)
                 rc = run_fn(cmd, clean_env)
@@ -784,6 +800,7 @@ def run_model_picker(
     profile_name: str = "",
     refresh: bool = False,
     list_only: bool = False,
+    no_browser: bool | None = None,
     home_root: Path | None = None,
     input_fn: Callable[[str], str] | None = None,
     secret_fn: Callable[[str], str] | None = None,
@@ -884,6 +901,7 @@ def run_model_picker(
         if ans in ("", "y", "yes"):
             return run_interactive_login(
                 chosen_id,
+                no_browser=no_browser,
                 profile_name=profile_name,
                 activate=True,
                 interactive=True,
@@ -1149,8 +1167,42 @@ def run_setup_wizard(
         if choice == "install":
             from freehand.gateway import service as gw_service
 
-            installer = service_installer or gw_service.install_service
-            svc_res = installer("auto", start=True)
+            if service_installer is not None:
+                svc_res = dict(service_installer("auto", start=True))
+            else:
+                svc_res = dict(gw_service.install_service("auto", start=True, daemon_starter=daemon_starter))
+
+            if svc_res.get("systemd_unavailable") and not svc_res.get("running"):
+                reason = redact_detail(str(svc_res.get("systemd_reason") or "systemd unavailable"))
+                out_fn(
+                    f"Systemd unavailable ({reason}); falling back to persistent background daemon "
+                    "(`freehand daemon start`)."
+                )
+                try:
+                    if daemon_starter is not None:
+                        started_info = daemon_starter()
+                    else:
+                        from freehand import daemon
+
+                        started_info = daemon.ensure(Path.cwd(), persistent=True, start_gateway=True)
+                    fb_st = dict(started_info) if isinstance(started_info, dict) else {}
+                    if daemon_status_fn is not None:
+                        probed = daemon_status_fn()
+                        if isinstance(probed, dict) and probed:
+                            fb_st = {**fb_st, **probed}
+                    fb_st.setdefault("running", True)
+                    if isinstance(fb_st.get("url"), str) and "/?" in fb_st["url"]:
+                        fb_st["url"] = fb_st["url"].split("/?", 1)[0]
+                    svc_res = {
+                        **svc_res,
+                        "fallback": "daemon",
+                        "started": True,
+                        "running": bool(fb_st.get("running")),
+                        "status": fb_st,
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    svc_res["start_error"] = f"{reason}; daemon fallback failed: {redact_detail(str(exc))}"
+
             st = svc_res.get("status") if isinstance(svc_res.get("status"), dict) else {}
             if not st and svc_res.get("started"):
                 if daemon_status_fn is not None:
@@ -1159,16 +1211,28 @@ def run_setup_wizard(
                     from freehand import daemon
 
                     st = daemon.status()
-            out_fn(f"Installed service config: {svc_res.get('path')}")
-            if svc_res.get("running"):
-                out_fn(f"Service running (pid={st.get('pid')}).")
-            elif svc_res.get("started"):
-                out_fn("Service loaded; still warming up (check `freehand doctor`).")
-            elif svc_res.get("start_error"):
-                out_fn(f"Service wrote config, start failed: {redact_detail(str(svc_res['start_error']))}")
-                out_fn(f"Manual enable: {svc_res.get('hint', '')}")
-            if svc_res.get("linger_tip"):
-                out_fn(f"Tip (Linux boot persistence): {svc_res['linger_tip']}")
+            if svc_res.get("fallback") == "daemon":
+                reason = redact_detail(str(svc_res.get("systemd_reason") or "systemd unavailable"))
+                out_fn(
+                    f"Systemd unavailable ({reason}); started persistent background daemon instead."
+                )
+                if svc_res.get("running"):
+                    safe_fb_url = str(st.get("url") or "").split("/?", 1)[0]
+                    pid_txt = f"pid={st.get('pid')}" if st.get("pid") else "running"
+                    out_fn(f"Persistent daemon running ({pid_txt}{', ' + safe_fb_url if safe_fb_url else ''}).")
+            else:
+                out_fn(f"Installed service config: {svc_res.get('path')}")
+                if svc_res.get("running"):
+                    out_fn(f"Service running (pid={st.get('pid')}).")
+                elif svc_res.get("started"):
+                    out_fn("Service loaded; still warming up (check `freehand doctor`).")
+                elif svc_res.get("start_error"):
+                    out_fn(f"Service wrote config, start failed: {redact_detail(str(svc_res['start_error']))}")
+                    out_fn(f"Manual enable: {svc_res.get('hint', '')}")
+                if svc_res.get("linger_enabled") is True:
+                    out_fn("Linux boot persistence enabled (loginctl enable-linger succeeded).")
+                elif svc_res.get("linger_tip"):
+                    out_fn(f"Tip (Linux SSH logout persistence): {svc_res['linger_tip']}")
             results["daemon"] = {"ok": True, "action": "install", **svc_res}
         elif choice == "once":
             if daemon_starter is not None:

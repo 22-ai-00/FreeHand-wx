@@ -1257,8 +1257,11 @@ def cmd_gateway(args: argparse.Namespace) -> int:
     if action == "service-config":
         as_json = bool(getattr(args, "json", False))
         no_start = bool(getattr(args, "no_start", False))
+        scope = str(getattr(args, "scope", "auto") or "auto")
         if args.uninstall:
-            res = gw_service.uninstall_service(args.platform, label=args.label or "", stop=not no_start)
+            res = gw_service.uninstall_service(
+                args.platform, label=args.label or "", stop=not no_start, scope=scope
+            )
             print(json.dumps(res, indent=2))
             return 0
         if args.install:
@@ -1267,11 +1270,20 @@ def cmd_gateway(args: argparse.Namespace) -> int:
                 label=args.label or "",
                 port=args.port,
                 start=not no_start,
+                scope=scope,
             )
             if as_json:
                 print(json.dumps(res, indent=2, ensure_ascii=False))
                 return 0
-            print(f"Wrote {res['path']}")
+            if res.get("fallback") == "daemon":
+                st = res.get("status") or {}
+                reason = res.get("systemd_reason") or "systemd unavailable"
+                print(f"Systemd unavailable ({reason}); fell back to persistent daemon (`freehand daemon start`).")
+                if res.get("running"):
+                    print(f"Persistent daemon running (pid={st.get('pid')}, url={st.get('url', '')}).")
+                return 0
+            if not res.get("start_error") or Path(res["path"]).exists():
+                print(f"Wrote {res['path']}")
             if res.get("running"):
                 st = res.get("status") or {}
                 print(f"Service running (pid={st.get('pid')}, url={st.get('url', '')}).")
@@ -1286,8 +1298,10 @@ def cmd_gateway(args: argparse.Namespace) -> int:
                 print(f"Skipped start ({res['skipped_start']}).\nEnable with:\n  {res['hint']}")
             else:
                 print(f"Enable with:\n  {res['hint']}")
-            if res.get("linger_tip"):
-                print(f"Linux boot persistence tip: {res['linger_tip']}")
+            if res.get("linger_enabled") is True:
+                print("Linux boot persistence enabled (loginctl enable-linger succeeded).")
+            elif res.get("linger_tip"):
+                print(f"Linux SSH logout persistence tip: {res['linger_tip']}")
             return 1 if res.get("start_error") else 0
         target = gw_service.resolve_platform(args.platform)
         if target == "macos":
@@ -1296,7 +1310,9 @@ def cmd_gateway(args: argparse.Namespace) -> int:
             ), end="")
         else:
             print(gw_service.render_systemd_unit(
-                service_name=args.label or gw_service.DEFAULT_SYSTEMD_NAME, port=args.port
+                service_name=args.label or gw_service.DEFAULT_SYSTEMD_NAME,
+                port=args.port,
+                scope=scope,
             ), end="")
         return 0
     print(f"Unknown gateway action {action!r}", file=sys.stderr)
@@ -1869,7 +1885,7 @@ def cmd_auth(args: argparse.Namespace) -> int:
     if action == "login":
         res = auth_wizard.run_interactive_login(
             args.provider,
-            no_browser=bool(getattr(args, "no_browser", False)),
+            no_browser=True if getattr(args, "no_browser", False) else None,
             force=bool(getattr(args, "force", False)),
             model=str(getattr(args, "model", "") or ""),
             effort=str(getattr(args, "effort", "") or ""),
@@ -3261,8 +3277,14 @@ def main(argv: list[str] | None = None) -> int:
     gp.add_argument("--sender-id", default="local-owner")
     gp.add_argument("--group", action="store_true")
     gp.add_argument("--timeout", type=float, default=120.0)
-    gp = g.add_parser("service-config", help="render or install launchd (macOS) or systemd --user (Linux) config")
+    gp = g.add_parser("service-config", help="render or install launchd (macOS) or systemd (Linux) config")
     gp.add_argument("--platform", default="auto", choices=["auto", "macos", "linux"])
+    gp.add_argument(
+        "--scope",
+        default="auto",
+        choices=["auto", "user", "system"],
+        help="Linux systemd scope: auto (root->system, else user), user, or system",
+    )
     gp.add_argument("--install", action="store_true")
     gp.add_argument("--uninstall", action="store_true")
     gp.add_argument(

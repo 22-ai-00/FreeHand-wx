@@ -1,12 +1,16 @@
 """Tests for fresh-machine install.sh, loopback proxy bypass, service-config, setup, home init, and doctor."""
 from __future__ import annotations
 
+import getpass
 import http.server
 import json
 import os
 import plistlib
+import re
+import shutil
 import stat
 import subprocess
+import sys
 import threading
 import urllib.request
 from pathlib import Path
@@ -298,31 +302,35 @@ def test_service_config_sanitizes_path_prebootstraps_and_activates(tmp_path, mon
     assert un_calls[1][:2] == ["launchctl", "unload"]
     assert not Path(res["path"]).exists()
 
-    # Linux systemctl --user enable --now + disable --now + daemon-reload.
+    # Linux systemctl --user enable --now + loginctl enable-linger + disable --now + daemon-reload.
     lin_calls: list[list[str]] = []
+    cur_user = getpass.getuser()
     lin_res = gw_service.install_service(
         "linux",
         label="ray-test",
         port=18902,
+        scope="user",
         runner=lambda c: (lin_calls.append(c) or (0, "", "")),
         status_fn=lambda: {"running": True, "pid": 5151, "url": "http://127.0.0.1:18902"},
         wait_s=0.5,
     )
     assert lin_res["started"] is True and lin_res["running"] is True
-    assert lin_res.get("linger_tip", "").startswith("loginctl enable-linger ")
+    assert lin_res["linger_enabled"] is True
     assert lin_calls == [
         ["systemctl", "--user", "daemon-reload"],
-        ["systemctl", "--user", "enable", "--now", "ray-test"],
+        ["systemctl", "--user", "enable", "--now", "ray-test.service"],
+        ["loginctl", "enable-linger", cur_user],
     ]
     lin_un_calls: list[list[str]] = []
     lin_un = gw_service.uninstall_service(
         "linux",
         label="ray-test",
+        scope="user",
         runner=lambda c: (lin_un_calls.append(c) or (0, "", "")),
     )
     assert lin_un["removed"] is True and lin_un["unloaded"] is True
     assert lin_un_calls == [
-        ["systemctl", "--user", "disable", "--now", "ray-test"],
+        ["systemctl", "--user", "disable", "--now", "ray-test.service"],
         ["systemctl", "--user", "daemon-reload"],
     ]
 
@@ -481,3 +489,419 @@ def test_home_init_setup_walkthrough_backup_and_doctor(tmp_path, monkeypatch, ca
 
     # Ensure assistant_home.AssistantHome.ensure() matches bootstrap() contract.
     assert assistant_home.AssistantHome(empty_home).ensure()["head"]
+
+
+def test_install_sh_posix_wget_xdg_and_linux_capabilities(tmp_path):
+    dash_bin = shutil.which("dash")
+    for sh_exe in ("sh", "bash", *([dash_bin] if dash_bin else [])):
+        assert subprocess.run([sh_exe, "-n", str(INSTALL_SH)], check=False).returncode == 0
+
+    # Strict POSIX bashism scan across non-comment lines of install.sh.
+    bashism_patterns = [
+        r"(?:^|[;&|]\s*)local\s+",
+        r"\[\[",
+        r"\]\]",
+        r"(?:^|[;&|]\s*)source\s+",
+        r"\$'",
+        r"\bset\s+-o\s+pipefail\b",
+        r"(?:^|[;&|]\s*)function\s+[A-Za-z_]",
+        r"(?:^|\s)[A-Za-z_][A-Za-z0-9_]*=\(",
+    ]
+    code_lines = [
+        ln for ln in INSTALL_SH.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    joined = "\n".join(code_lines)
+    for pat in bashism_patterns:
+        assert re.search(pat, joined, re.MULTILINE) is None, f"bashism matched {pat!r}"
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    runner_sh = dash_bin or "/bin/sh"
+
+    # --help focuses on fresh install only (does not advertise --from-backup).
+    help_res = subprocess.run(
+        [runner_sh, str(INSTALL_SH), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin"},
+    )
+    assert help_res.returncode == 0
+    assert "--from-backup" not in help_res.stdout
+
+    # $XDG_BIN_HOME/uv detection skips auto-installing uv even when uv is absent from PATH.
+    xdg_bin = tmp_path / "xdg-bin"
+    _make_fake_uv(xdg_bin)
+    xdg_dry = subprocess.run(
+        [runner_sh, str(INSTALL_SH), "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin", "XDG_BIN_HOME": str(xdg_bin)},
+    )
+    assert xdg_dry.returncode == 0
+    assert "astral.sh/uv/install.sh" not in xdg_dry.stdout
+    assert 'uv tool install --force --python ">=3.11"' in xdg_dry.stdout
+
+    # Minimal POSIX bin dir with NO curl, only fake wget (plus dirname/uname/id/etc.).
+    mini_bin = tmp_path / "mini-bin"
+    mini_bin.mkdir()
+    for tool in ("dirname", "pwd", "cat", "sh", "tr", "id", "mkdir", "chmod"):
+        found = shutil.which(tool)
+        if found:
+            (mini_bin / tool).symlink_to(found)
+    wget_log = tmp_path / "wget.log"
+    fake_wget = mini_bin / "wget"
+    fake_wget.write_text(
+        f"#!/bin/sh\n"
+        f'echo "$@" >> "{wget_log}"\n'
+        f"cat <<'SCRIPT'\n"
+        f'mkdir -p "$HOME/.local/bin"\n'
+        f'cat >"$HOME/.local/bin/uv" <<\'UVEOF\'\n'
+        f"#!/bin/sh\n"
+        f'[ "$1 $2" = "tool dir" ] && echo "$HOME/.local/bin"\n'
+        f"exit 0\n"
+        f"UVEOF\n"
+        f'chmod 755 "$HOME/.local/bin/uv"\n'
+        f"SCRIPT\n",
+        encoding="utf-8",
+    )
+    fake_wget.chmod(0o755)
+    fake_uname = mini_bin / "uname"
+    fake_uname.write_text("#!/bin/sh\necho Linux\n", encoding="utf-8")
+    fake_uname.chmod(0o755)
+
+    wget_dry = subprocess.run(
+        [runner_sh, str(INSTALL_SH), "--dry-run", "--github"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"HOME": str(fake_home), "PATH": str(mini_bin), "TERM": "dumb"},
+    )
+    assert wget_dry.returncode == 0
+    assert "wget -qO- https://astral.sh/uv/install.sh | sh" in wget_dry.stdout
+    assert "curl -LsSf" not in wget_dry.stdout
+    assert "https://github.com/22-ai-00/FreeHand-wx/archive/refs/heads/main.tar.gz" in wget_dry.stdout
+
+    wget_real = subprocess.run(
+        [runner_sh, str(INSTALL_SH), "--no-setup"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            "HOME": str(fake_home),
+            "PATH": str(mini_bin),
+            "TERM": "dumb",
+            "SSH_CONNECTION": "1.2.3.4 2222 5.6.7.8 22",
+        },
+    )
+    assert wget_real.returncode == 0, wget_real.stderr
+    assert "-qO- https://astral.sh/uv/install.sh" in wget_log.read_text(encoding="utf-8")
+    assert "Linux headless SSH" in wget_real.stdout
+    assert "ssh -L 18790:127.0.0.1:18790" in wget_real.stdout
+    assert "Service: systemd" in wget_real.stdout
+    assert "no Chrome/Chromium detected" in wget_real.stdout
+
+    # Neither curl nor wget exits 1 with crisp distro install hints.
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    no_fetch_bin = tmp_path / "no-fetch-bin"
+    no_fetch_bin.mkdir()
+    for tool in ("dirname", "pwd", "cat", "sh"):
+        found = shutil.which(tool)
+        if found:
+            (no_fetch_bin / tool).symlink_to(found)
+    no_fetch = subprocess.run(
+        [runner_sh, str(INSTALL_SH), "--no-setup"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"HOME": str(empty_home), "PATH": str(no_fetch_bin), "TERM": "dumb"},
+    )
+    assert no_fetch.returncode == 1
+    assert "apt-get install -y curl" in no_fetch.stderr
+    assert "dnf install -y curl" in no_fetch.stderr
+
+
+def test_linux_systemd_user_system_and_container_fallback(tmp_path, monkeypatch, capsys):
+    fake_home = tmp_path / "linux-home"
+    ray_home = tmp_path / "ray-linux"
+    etc_systemd = tmp_path / "etc-systemd"
+    run_user = tmp_path / "run-user"
+    fake_home.mkdir()
+    etc_systemd.mkdir()
+    (run_user / "1000").mkdir(parents=True)
+    (run_user / "1000" / "bus").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
+    monkeypatch.setenv("FREEHAND_ASSISTANT_HOME", str(ray_home))
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.setattr(gw_service, "_SYSTEMD_SYSTEM_DIR", etc_systemd)
+    monkeypatch.setattr(gw_service, "_RUN_USER_DIR", run_user)
+    monkeypatch.setattr(gw_service, "_has_system_systemd", lambda: True)
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:9")
+    monkeypatch.setenv("PATH", "/tmp/bad-bin:/usr/bin:/usr/local/bin:/bin:/usr/bin")
+
+    # Mode 1: non-root systemd --user + XDG_RUNTIME_DIR auto-fill + loginctl enable-linger (both ok and fail).
+    monkeypatch.setattr(gw_service, "_effective_uid", lambda: 1000)
+    assert gw_service.resolve_linux_scope("auto") == "user"
+    user_calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def user_runner_linger_fail(cmd: list[str], env: dict[str, str] | None) -> tuple[int, str, str]:
+        user_calls.append((cmd, env))
+        if cmd[0] == "loginctl":
+            return 1, "", "Access denied"
+        return 0, "", ""
+
+    res_u = gw_service.install_service(
+        "linux",
+        scope="auto",
+        port=18910,
+        runner=user_runner_linger_fail,
+        status_fn=lambda: {"running": True, "pid": 3101, "url": "http://127.0.0.1:18910"},
+        wait_s=0.2,
+    )
+    user_unit = fake_home / ".config" / "systemd" / "user" / "freehand-gateway.service"
+    assert user_unit.is_file()
+    u_txt = user_unit.read_text(encoding="utf-8")
+    assert "WantedBy=default.target" in u_txt
+    assert "User=" not in u_txt
+    assert "/opt/homebrew/bin" not in u_txt
+    assert "/tmp/bad-bin" not in u_txt
+    assert "ALL_PROXY" not in u_txt
+    path_line = next(ln for ln in u_txt.splitlines() if ln.startswith('Environment="PATH='))
+    path_val = path_line.split('PATH=', 1)[1].rstrip('"')
+    path_parts = path_val.split(":")
+    assert path_parts == list(dict.fromkeys(path_parts))
+    for req_dir in ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+        assert req_dir in path_parts
+    # Confirm non-ephemeral $HOME/.local/bin is included ahead of standard dirs on real Linux hosts.
+    monkeypatch.setattr("pathlib.Path.home", lambda: Path("/home/demo"))
+    demo_path = gw_service.build_service_path(
+        "/tmp/bad-bin:/usr/bin:/usr/local/bin:/bin:/usr/bin",
+        tool_bin_dir="/opt/freehand/bin",
+        platform="linux",
+    ).split(":")
+    assert demo_path == [
+        "/opt/freehand/bin",
+        "/home/demo/.local/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
+    assert res_u["scope"] == "user" and res_u["started"] is True and res_u["running"] is True
+    assert res_u["linger_enabled"] is False
+    assert res_u["linger_tip"].startswith("sudo loginctl enable-linger ")
+    for _cmd, env in user_calls:
+        assert env is not None
+        assert env["XDG_RUNTIME_DIR"] == str(run_user / "1000")
+        assert env["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={run_user / '1000' / 'bus'}"
+    assert [c for c, _ in user_calls] == [
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "--now", "freehand-gateway.service"],
+        ["loginctl", "enable-linger", getpass.getuser()],
+    ]
+
+    un_u_calls: list[tuple[list[str], dict[str, str] | None]] = []
+    un_u = gw_service.uninstall_service(
+        "linux",
+        scope="user",
+        runner=lambda c, e: (un_u_calls.append((c, e)) or (0, "", "")),
+    )
+    assert un_u["removed"] is True and un_u["unloaded"] is True and not user_unit.exists()
+    assert [c for c, _ in un_u_calls] == [
+        ["systemctl", "--user", "disable", "--now", "freehand-gateway.service"],
+        ["systemctl", "--user", "daemon-reload"],
+    ]
+    assert un_u_calls[0][1] is not None and un_u_calls[0][1]["XDG_RUNTIME_DIR"] == str(run_user / "1000")
+
+    # Non-root explicit --scope system via CLI emits User=<user>, Environment="HOME=...", multi-user.target.
+    assert cli.main(["gateway", "service-config", "--platform", "linux", "--scope", "system"]) == 0
+    sys_stdout = capsys.readouterr().out
+    assert f"User={getpass.getuser()}" in sys_stdout
+    assert f'Environment="HOME={fake_home}"' in sys_stdout
+    assert "WantedBy=multi-user.target" in sys_stdout
+
+    # Mode 2: root auto-resolves to system scope under /etc/systemd/system.
+    monkeypatch.setattr(gw_service, "_effective_uid", lambda: 0)
+    assert gw_service.resolve_linux_scope("auto") == "system"
+    sys_calls: list[list[str]] = []
+    res_s = gw_service.install_service(
+        "linux",
+        scope="auto",
+        port=18911,
+        runner=lambda c, _e: (sys_calls.append(c) or (0, "", "")),
+        status_fn=lambda: {"running": True, "pid": 3102, "url": "http://127.0.0.1:18911"},
+        wait_s=0.2,
+    )
+    sys_unit = etc_systemd / "freehand-gateway.service"
+    assert sys_unit.is_file()
+    s_txt = sys_unit.read_text(encoding="utf-8")
+    assert "WantedBy=multi-user.target" in s_txt
+    assert f'Environment="HOME={fake_home}"' in s_txt
+    assert "User=" not in s_txt
+    assert res_s["scope"] == "system" and res_s["started"] is True and res_s["running"] is True
+    assert sys_calls == [
+        ["systemctl", "daemon-reload"],
+        ["systemctl", "enable", "--now", "freehand-gateway.service"],
+    ]
+    un_s_calls: list[list[str]] = []
+    un_s = gw_service.uninstall_service(
+        "linux",
+        scope="auto",
+        runner=lambda c, _e: (un_s_calls.append(c) or (0, "", "")),
+    )
+    assert un_s["removed"] is True and un_s["unloaded"] is True and not sys_unit.exists()
+    assert un_s_calls == [
+        ["systemctl", "disable", "--now", "freehand-gateway.service"],
+        ["systemctl", "daemon-reload"],
+    ]
+
+    # Mode 3a: container / WSL with no /run/systemd/system falls back cleanly to daemon start.
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(gw_service, "_effective_uid", lambda: 1000)
+    monkeypatch.setattr(gw_service, "_has_system_systemd", lambda: False)
+    started_flag: list[bool] = []
+    res_fb = gw_service.install_service(
+        "linux",
+        scope="auto",
+        daemon_starter=lambda: (
+            started_flag.append(True) or {"url": "http://127.0.0.1:18912/?token=hide-me", "pid": 4444}
+        ),
+    )
+    assert started_flag == [True]
+    assert res_fb["systemd_unavailable"] is True and res_fb["fallback"] == "daemon"
+    assert res_fb["started"] is True and res_fb["running"] is True
+    assert res_fb["status"]["url"] == "http://127.0.0.1:18912"
+
+    # Mode 3b: DBus failure from systemctl --user falls back cleanly to daemon start.
+    dbus_fb: list[bool] = []
+    res_dbus = gw_service.install_service(
+        "linux",
+        scope="user",
+        runner=lambda _c, _e: (1, "", "Failed to connect to bus: No medium found"),
+        daemon_starter=lambda: (
+            dbus_fb.append(True) or {"url": "http://127.0.0.1:18913/?token=hide-too", "pid": 4445}
+        ),
+    )
+    assert dbus_fb == [True]
+    assert res_dbus["systemd_unavailable"] is True and res_dbus["fallback"] == "daemon"
+    assert res_dbus["status"]["url"] == "http://127.0.0.1:18913"
+
+    # Mode 3c: freehand setup gracefully falls back to daemon start without crashing.
+    setup_logs: list[str] = []
+    setup_started: list[bool] = []
+    setup_answers = iter(["n", "n", "n", "y"])
+    setup_res = auth_wizard.run_setup_wizard(
+        home_root=tmp_path / "ray-container",
+        input_fn=lambda _p: next(setup_answers),
+        output_fn=setup_logs.append,
+        daemon_starter=lambda: (
+            setup_started.append(True) or {"url": "http://127.0.0.1:18914/?token=secret-t", "pid": 4446}
+        ),
+    )
+    assert setup_res["ok"] is True
+    assert setup_started == [True]
+    assert setup_res["sections"]["daemon"]["fallback"] == "daemon"
+    assert setup_res["sections"]["daemon"]["running"] is True
+    joined_setup = "\n".join(setup_logs)
+    assert "Systemd unavailable" in joined_setup
+    assert "secret-t" not in joined_setup
+
+
+def test_headless_linux_auto_no_browser_auth_and_model(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    agy_state = tmp_path / "agy_ok"
+    codex_state = tmp_path / "codex_ok"
+    for name, st_file in (("agy", agy_state), ("codex", codex_state)):
+        script = bin_dir / name
+        script.write_text(
+            f"#!{sys.executable}\n"
+            f"import pathlib, sys\n"
+            f"st = pathlib.Path({str(st_file)!r})\n"
+            f"if sys.argv[1:] in (['login', '--status'], ['login', 'status']):\n"
+            f"    if st.exists():\n"
+            f"        print('Logged in using ChatGPT' if {name!r} == 'codex' else 'ok')\n"
+            f"        sys.exit(0)\n"
+            f"    sys.exit(1)\n"
+            f"sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setattr(
+        auth_wizard,
+        "discover_provider_models",
+        lambda pid, force_refresh=False, timeout=12.0: {
+            "ok": True,
+            "provider": pid,
+            "source": "mock",
+            "supports_http_mcp": True,
+            "models": ["demo-model"],
+            "available_models": [],
+            "thought_levels": ["low"],
+            "engines": ["parked-mcp"],
+            "error": "",
+        },
+    )
+
+    assert auth_wizard.is_headless_linux() is True
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], _env: dict[str, str]) -> int:
+        ran.append(cmd)
+        if Path(cmd[0]).name == "agy":
+            agy_state.write_text("1", encoding="utf-8")
+        elif Path(cmd[0]).name == "codex":
+            codex_state.write_text("1", encoding="utf-8")
+        return 0
+
+    # CLI `freehand auth login agy` (no --no-browser flag) auto-uses --no-browser on headless Linux.
+    monkeypatch.setattr(auth_wizard, "_default_runner", fake_run)
+    assert cli.main(["auth", "login", "agy", "--model", "demo-model", "--effort", "low", "--engine", "parked-mcp"]) == 0
+    assert ran[-1][1:] == ["login", "--no-browser"]
+
+    # `codex` auto-uses --device-auth on headless Linux.
+    assert auth_wizard.run_interactive_login(
+        "codex",
+        force=True,
+        interactive=False,
+        home_root=tmp_path / "ray-codex",
+        output_fn=lambda _s: None,
+        runner_fn=fake_run,
+    )["ok"] is True
+    assert ran[-1][1:] == ["login", "--device-auth"]
+
+    # `run_model_picker` hitting the login gate also auto-uses --no-browser on headless Linux.
+    agy_state.unlink(missing_ok=True)
+    picker_ans = iter(["1", "y", "1", "1", "1"])
+    assert auth_wizard.run_model_picker(
+        home_root=tmp_path / "ray-picker",
+        input_fn=lambda _p: next(picker_ans),
+        output_fn=lambda _s: None,
+        runner_fn=fake_run,
+    )["ok"] is True
+    assert ran[-1][1:] == ["login", "--no-browser"]
+
+    # With DISPLAY set, Linux GUI does NOT force --no-browser.
+    monkeypatch.setenv("DISPLAY", ":0")
+    assert auth_wizard.is_headless_linux() is False
+    assert auth_wizard.run_interactive_login(
+        "agy",
+        force=True,
+        interactive=False,
+        home_root=tmp_path / "ray-gui",
+        output_fn=lambda _s: None,
+        runner_fn=fake_run,
+    )["ok"] is True
+    assert ran[-1][1:] == ["login"]

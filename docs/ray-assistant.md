@@ -3,18 +3,18 @@
 FreeHand-wx adds a minimalist, local-first persistent assistant layer anchored at `~/.ray-fh`
 (overridable via `FREEHAND_ASSISTANT_HOME`), keeping upstream `~/.freehand` and the core runtime untouched.
 
-Install with the one-command installer (auto-installs `uv` unless `--no-auto-uv`, uses Python `>=3.11`,
-falls back to the GitHub tarball when `git` is absent, installs `[all]` + `socksio`, updates `PATH`, and hands off
-to `freehand setup` when a TTY is available):
+Install fresh on macOS or Linux with the one-command POSIX `sh` installer (checks `$XDG_BIN_HOME/uv`,
+`~/.local/bin/uv`, and `~/.cargo/bin/uv`; auto-installs `uv` via `curl` or `wget` unless `--no-auto-uv`;
+uses Python `>=3.11`; falls back to the GitHub tarball when `git` is absent; installs `[all]` + `socksio`;
+updates `PATH`; prints Linux SSH/`systemd`/browser checks; and hands off to `freehand setup` on a TTY):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
-# Or migrate from a backup tarball:
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash -s -- \
-  --from-backup ~/ray-backup.tar.gz
+# Or with wget (minimal Linux / POSIX sh):
+wget -qO- https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | sh
 ```
 
-Local checkouts also work via `./install.sh` (with `--setup`, `--no-setup`, `--no-auto-uv`, `--from-backup <path>`,
+Local checkouts also work via `./install.sh` (with `--setup`, `--no-setup`, `--no-auto-uv`,
 `--feishu`, `--no-channels`, `--editable`, and `--dry-run`), providing both `freehand-wx` and `freehand`.
 Loopback HTTP calls (`127.0.0.1`, `localhost`, `::1`) always bypass proxy environment variables while remote calls
 continue respecting host proxy settings (including SOCKS proxies via `socksio`).
@@ -80,10 +80,31 @@ write or remove the unit file):
 freehand gateway service-config --platform macos
 freehand gateway service-config --platform macos --install
 
-# Linux systemd --user unit
-freehand gateway service-config --platform linux
-freehand gateway service-config --platform linux --install
+# Linux systemd unit (--scope auto|user|system; default auto)
+freehand gateway service-config --platform linux --scope auto
+freehand gateway service-config --platform linux --scope auto --install
+freehand gateway service-config --platform linux --scope system --install
+freehand gateway service-config --platform linux --scope user --uninstall
 ```
+
+Linux `service-config --install` handles three environments automatically (all with a clean deduplicated `PATH`
+containing the tool's `bin_dir`, `$HOME/.local/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`
+and zero proxy/secret/ephemeral env vars):
+
+- **Non-root with active `systemd --user`**: auto-fills `XDG_RUNTIME_DIR=/run/user/<uid>` when unset (for SSH
+  sessions), writes `~/.config/systemd/user/freehand-gateway.service`, runs `daemon-reload` + `enable --now`,
+  and tries `loginctl enable-linger <user>` (printing `sudo loginctl enable-linger $USER` if privileges are needed).
+- **`root` or explicit `--scope system`**: writes `/etc/systemd/system/freehand-gateway.service` with
+  `WantedBy=multi-user.target` and `Environment=HOME=...` (plus `User=<user>` when rendered for a non-root user),
+  and runs `systemctl daemon-reload` + `systemctl enable --now`.
+- **Container / WSL / headless Linux without active `systemd` or DBus**: does not crash; prints a clear notice
+  and falls back to `freehand daemon start` (persistent background daemon).
+
+Headless Linux / SSH tips:
+
+- Forward the Web IDE port over SSH: `ssh -L 18790:127.0.0.1:18790 user@host`.
+- `freehand auth login`, `freehand model`, and `freehand setup` automatically default to `--no-browser` /
+  `--device-auth` when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set on Linux.
 
 Combined health check (environment, assistant home, redacted auth, daemon, and gateway):
 
@@ -189,6 +210,8 @@ freehand setup [--from-backup ~/ray-backup.tar.gz] [model|channels|daemon]
 Full `freehand setup` bootstraps `~/.ray-fh` (or restores `--from-backup` and shows the missing credentials
 checklist), binds a model with optional live connectivity test, configures an optional `0600` channel, enables
 proactive living presets (default Y), and installs/starts the 7×24 service with a pairing hint when needed.
+On headless Linux (no `DISPLAY` or `WAYLAND_DISPLAY`), `freehand auth login`, `freehand model`, and
+`freehand setup` automatically default to `--no-browser` (`agy login --no-browser` / `codex login --device-auth`).
 
 Friendly aliases map directly to presets: `agy`/`antigravity`/`antigravity-acp` -> `agy-sub`,
 `codex`/`openai-codex` -> `codex-sub`, `claude`/`claude-code` -> `claude-sub`, `grok` -> `grok-sub`,

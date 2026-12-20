@@ -87,13 +87,20 @@
 
 支持平台：**macOS 与 Linux**（CLI 与 Web 界面也可在 WSL2 中运行；**Native Windows: coming soon**）。
 
-### 方式 1：一键安装脚本（推荐）
+### 方式 1：macOS & Linux 全新一键安装（推荐）
 
-一行命令自动完成全流程：检测并按需自动安装 `uv`（可加 `--no-auto-uv` 禁用）、指定 `--python ">=3.11"` 避免旧系统 Python、缺失 `git` 时自动回退 GitHub tarball、默认安装全部通道依赖 `[all]`（`lark-oapi` + `websockets`）及纯 Python SOCKS 支持（`socksio`），自动更新 shell `PATH`，并在交互终端（含 `curl ... | bash`）下直接引导进入 `freehand setup`。
+一行命令自动完成全流程（兼容严格 POSIX `sh`/`dash`，支持 Ubuntu/Debian/RHEL/Alpine/VPS/SSH/容器）：
+- 同时支持 `curl` 与 `wget` 自动安装 `uv`（检测 `$XDG_BIN_HOME/uv`、`~/.local/bin/uv`、`~/.cargo/bin/uv`；可加 `--no-auto-uv` 禁用）；
+- 强制 `--python ">=3.11"` 避免旧系统 Python；
+- 缺失 `git` 时自动回退 GitHub tarball；
+- 默认安装全部通道依赖 `[all]`（`lark-oapi` + `websockets`）及纯 Python SOCKS 支持（`socksio`），自动更新 shell `PATH`，并输出本机能力检测（无头 SSH、`systemd`、Chrome/Chromium），在交互终端下直接引导进入 `freehand setup`。
 
 ```bash
-# 从 GitHub 一键安装（推荐，支持无 uv / 无 git / 仅 Python 3.9 的裸机）
+# 从 GitHub 全新安装（curl）
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
+
+# 或使用 wget（无需预装 curl，兼容最小化 Linux / POSIX sh）
+wget -qO- https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | sh
 
 # 或在本地仓库中运行
 ./install.sh                  # 默认含全部通道 ([all]: lark-oapi + websockets)
@@ -103,21 +110,8 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.s
 ./install.sh --setup          # 安装后直接进入 freehand setup
 ./install.sh --no-setup       # 跳过交互式向导（CI / 自动化）
 ./install.sh --no-auto-uv     # 不自动安装 uv（缺失时直接报错）
-./install.sh --from-backup ~/ray-backup.tar.gz  # 安装后自动恢复备份并引导绑定凭证
 ./install.sh --dry-run        # 仅预览安装步骤
 ```
-
-### 换新机器一键迁移（2 步）
-
-1. **旧机器导出记忆与技能**（自动执行 SQLite 在线备份与 SHA-256 校验，绝不导出密钥）：
-   ```bash
-   freehand home export ~/ray-backup.tar.gz
-   ```
-2. **新机器一键安装并恢复**（或已安装时直接运行 `freehand setup --from-backup ~/ray-backup.tar.gz`）：
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash -s -- --from-backup ~/ray-backup.tar.gz
-   ```
-   恢复完成后向导会列出缺失的凭证清单，依次引导绑定模型、消息通道、主动心跳与 7×24 开机自启。
 
 ### 方式 2：`uv tool install` 直接安装
 
@@ -206,6 +200,7 @@ freehand gateway reload
 ```bash
 # 一键预初始化 ~/.ray-fh、生成干净 PATH 的开机自启配置并实际加载启动（--no-start 仅写文件）
 freehand gateway service-config --install
+freehand gateway service-config --install --scope auto   # Linux: auto | user | system
 
 # 综合体检：一次性检查环境、~/.ray-fh、auth（脱敏）、daemon 与 gateway 状态
 freehand doctor
@@ -215,6 +210,11 @@ freehand doctor --json
 freehand daemon start
 freehand daemon status
 ```
+
+**Linux 无头服务器 / SSH 提示**：
+- **Web IDE 端口转发**：`ssh -L 18790:127.0.0.1:18790 user@host`，本机浏览器打开 `http://127.0.0.1:18790`。
+- **服务作用域（`--scope auto|user|system`）**：非 root 且 `systemd --user` 可用时自动写入 `~/.config/systemd/user/freehand-gateway.service` 并补齐 `XDG_RUNTIME_DIR`、尝试 `loginctl enable-linger`（若提示需提权则执行 `sudo loginctl enable-linger $USER` 以在 SSH 断开后保持常驻）；`root` 或显式 `--scope system` 时写入 `/etc/systemd/system/freehand-gateway.service`；无 systemd 的容器/WSL 环境自动平滑回退到 `freehand daemon start`。
+- **无浏览器 OAuth**：Linux 无 `DISPLAY`/`WAYLAND_DISPLAY` 时，`freehand auth login`、`freehand model`、`freehand setup` 会自动启用 `--no-browser` / `--device-auth`。
 
 ### 4. 配对 Owner 与启用主动生命心跳
 
@@ -245,7 +245,7 @@ freehand web                             # 打开浏览器工作台（点击顶�
 
 | 分类 | CLI 命令 | 网关斜杠指令 |
 |---|---|---|
-| 常驻与体检 | `freehand setup [--from-backup <tar.gz>]` · `freehand doctor [--json]` · `freehand daemon start\|stop\|restart\|status` | `/status`, `/help` |
+| 常驻与体检 | `freehand setup` · `freehand doctor [--json]` · `freehand daemon start\|stop\|restart\|status` | `/status`, `/help` |
 | 模型与订阅 | `freehand provider detect\|list\|add\|test\|use\|remove` | `/providers`, `/model [profile]` |
 | 网关与热重载 | `freehand gateway allow\|approve\|bind\|add-channel\|remove-channel\|reload\|service-config` | `/bind`, `/unbind`, `/new`, `/stop` |
 | 记忆与回滚 | `freehand memory search\|recent\|history\|veto\|rollover` | `/veto`, `/rollover` |

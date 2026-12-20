@@ -1,12 +1,9 @@
 #!/bin/sh
 # Install FreeHand-wx (Ray / 文鳐) with uv.
 #
-# One-command fresh-machine install:
+# One-command fresh-machine install (macOS & Linux):
 #   curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
-#
-# Migrate from an existing backup:
-#   curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash -s -- \
-#     --from-backup ~/ray-backup.tar.gz
+#   wget -qO- https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | sh
 #
 # Local checkout:
 #   ./install.sh                  # installs with all channel extras ([all]: lark-oapi + websockets) by default
@@ -44,10 +41,19 @@ Options:
   --setup               Run `freehand setup` automatically after install
   --no-setup            Skip the post-install `freehand setup` prompt/handoff
   --no-auto-uv          Fail instead of auto-installing uv when uv is missing
-  --from-backup <path>  Restore backup tarball via `freehand setup --from-backup <path>`
   --dry-run             Print the resolved install steps and exit
   -h, --help            Show this help message
 EOF
+}
+
+detect_uv_installer() {
+    if command -v curl >/dev/null 2>&1; then
+        uv_fetch="curl"
+    elif command -v wget >/dev/null 2>&1; then
+        uv_fetch="wget"
+    else
+        uv_fetch=""
+    fi
 }
 
 prepend_path() {
@@ -151,6 +157,9 @@ fi
 has_uv=0
 if command -v uv >/dev/null 2>&1; then
     has_uv=1
+elif [ -n "${XDG_BIN_HOME:-}" ] && [ -x "$XDG_BIN_HOME/uv" ]; then
+    prepend_path "$XDG_BIN_HOME"
+    has_uv=1
 elif [ -x "$HOME/.local/bin/uv" ]; then
     prepend_path "$HOME/.local/bin"
     has_uv=1
@@ -159,9 +168,16 @@ elif [ -x "$HOME/.cargo/bin/uv" ]; then
     has_uv=1
 fi
 
+uv_fetch=""
+detect_uv_installer
+
 if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$has_uv" -eq 0 ] && [ "$NO_AUTO_UV" -eq 0 ]; then
-        echo "curl -LsSf https://astral.sh/uv/install.sh | sh"
+        if [ "$uv_fetch" = "wget" ]; then
+            echo "wget -qO- https://astral.sh/uv/install.sh | sh"
+        else
+            echo "curl -LsSf https://astral.sh/uv/install.sh | sh"
+        fi
     fi
     if [ "$EDITABLE" -eq 1 ]; then
         echo "uv tool install --force --python \"$PYTHON_SPEC\" --editable \"$install_spec\""
@@ -183,20 +199,35 @@ if [ "$has_uv" -eq 0 ]; then
         echo "error: uv is required to install FreeHand-wx." >&2
         echo "Install uv first with:" >&2
         echo "  curl -LsSf https://astral.sh/uv/install.sh | sh" >&2
+        echo "  # or: wget -qO- https://astral.sh/uv/install.sh | sh" >&2
         exit 1
     fi
-    if ! command -v curl >/dev/null 2>&1; then
-        echo "error: curl is required to auto-install uv." >&2
-        echo "Install uv manually, then re-run this script." >&2
+    if [ "$uv_fetch" = "curl" ]; then
+        echo "Installing uv..."
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+    elif [ "$uv_fetch" = "wget" ]; then
+        echo "Installing uv..."
+        wget -qO- https://astral.sh/uv/install.sh | sh
+    else
+        echo "error: curl or wget is required to auto-install uv." >&2
+        echo "Install curl first, then re-run this script:" >&2
+        echo "  Debian/Ubuntu: sudo apt-get update && sudo apt-get install -y curl" >&2
+        echo "  RHEL/Fedora:   sudo dnf install -y curl" >&2
+        echo "  Alpine:        apk add curl" >&2
         exit 1
     fi
-    echo "Installing uv..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    [ -d "$HOME/.local/bin" ] && prepend_path "$HOME/.local/bin"
-    [ -d "$HOME/.cargo/bin" ] && prepend_path "$HOME/.cargo/bin"
+    if [ -n "${XDG_BIN_HOME:-}" ] && [ -d "$XDG_BIN_HOME" ]; then
+        prepend_path "$XDG_BIN_HOME"
+    fi
+    if [ -d "$HOME/.local/bin" ]; then
+        prepend_path "$HOME/.local/bin"
+    fi
+    if [ -d "$HOME/.cargo/bin" ]; then
+        prepend_path "$HOME/.cargo/bin"
+    fi
     if ! command -v uv >/dev/null 2>&1; then
         echo "error: uv installation finished, but uv was not found on PATH." >&2
-        echo "Expected it under $HOME/.local/bin/uv or $HOME/.cargo/bin/uv." >&2
+        echo "Expected it under ${XDG_BIN_HOME:-$HOME/.local/bin}/uv, $HOME/.local/bin/uv, or $HOME/.cargo/bin/uv." >&2
         exit 1
     fi
 fi
@@ -207,7 +238,10 @@ else
     uv tool install --force --python "$PYTHON_SPEC" "$install_spec"
 fi
 
-bin_dir="$(uv tool dir --bin 2>/dev/null || echo "${XDG_BIN_HOME:-$HOME/.local/bin}")"
+bin_dir="$(uv tool dir --bin 2>/dev/null || true)"
+if [ -z "$bin_dir" ]; then
+    bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+fi
 echo
 echo "FreeHand-wx installed into $bin_dir."
 
@@ -238,8 +272,40 @@ echo "Host capabilities check:"
 os_name="$(uname -s 2>/dev/null || echo unknown)"
 if [ "$os_name" = "Darwin" ]; then
     echo "  - Desktop: macOS GUI available"
+    echo "  - Service: macOS launchd available"
+elif [ "$os_name" = "Linux" ]; then
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then
+        echo "  - Desktop: Linux GUI (Wayland + X11)"
+    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        echo "  - Desktop: Linux GUI (Wayland)"
+    elif [ -n "${DISPLAY:-}" ]; then
+        echo "  - Desktop: Linux GUI (X11)"
+    elif [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ] || [ -n "${SSH_CLIENT:-}" ]; then
+        echo "  - Desktop: Linux headless SSH (auto --no-browser; Web IDE: ssh -L 18790:127.0.0.1:18790)"
+    else
+        echo "  - Desktop: Linux headless (no X11/Wayland display)"
+    fi
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        uid_now="$(id -u 2>/dev/null || echo 1)"
+        if [ "$uid_now" = "0" ]; then
+            echo "  - Service: systemd system scope available (/etc/systemd/system)"
+        else
+            xdg_rt="${XDG_RUNTIME_DIR:-}"
+            if [ -z "$xdg_rt" ] && [ -d "/run/user/$uid_now" ]; then
+                xdg_rt="/run/user/$uid_now"
+            fi
+            if [ -n "$xdg_rt" ] && XDG_RUNTIME_DIR="$xdg_rt" systemctl --user show-environment >/dev/null 2>&1; then
+                cur_user="$(id -un 2>/dev/null || echo "${USER:-user}")"
+                echo "  - Service: systemd --user available (tip: loginctl enable-linger $cur_user)"
+            else
+                echo "  - Service: systemd detected, user bus unavailable (use --scope system or freehand daemon start)"
+            fi
+        fi
+    else
+        echo "  - Service: systemd not active (container/WSL/headless — will fall back to freehand daemon start)"
+    fi
 elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    echo "  - Desktop: Linux GUI available"
+    echo "  - Desktop: $os_name GUI available"
 else
     echo "  - Desktop: headless ($os_name)"
 fi
@@ -249,8 +315,10 @@ else
     echo "  - Desktop control: cua-driver not installed (optional for native GUI automation)"
 fi
 browser_note=""
-if [ -d "/Applications/Google Chrome.app" ] || command -v google-chrome >/dev/null 2>&1 \
-    || command -v chromium >/dev/null 2>&1; then
+if [ "$os_name" = "Darwin" ] && [ -d "/Applications/Google Chrome.app" ]; then
+    browser_note="Chrome/Chromium found"
+elif command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1 \
+    || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
     browser_note="Chrome/Chromium found"
 else
     browser_note="no Chrome/Chromium detected"
