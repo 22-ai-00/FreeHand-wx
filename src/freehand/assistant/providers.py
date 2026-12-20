@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -180,7 +181,109 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "default_model": "dsh-sub/default",
         "label": "DeepSeek Harness CLI bridge",
     },
+    "copilot-acp": {
+        "protocol": runtime_providers.CHAT,
+        "api_base": "",
+        "api_key_env": None,
+        "auth": "subscription_bridge",
+        "backend": "copilot-acp",
+        "default_model": "copilot-acp/default",
+        "label": "GitHub Copilot CLI ACP bridge",
+    },
 }
+
+PROVIDER_ALIASES: dict[str, str] = {
+    "agy": "agy-sub",
+    "antigravity": "agy-sub",
+    "antigravity-acp": "agy-sub",
+    "codex": "codex-sub",
+    "openai-codex": "codex-sub",
+    "claude": "claude-sub",
+    "claude-code": "claude-sub",
+    "grok": "grok-sub",
+    "cursor": "cursor-sub",
+    "cursor-agent": "cursor-sub",
+    "dsh": "dsh-sub",
+    "copilot": "copilot-acp",
+}
+
+VALID_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high", "xhigh", "max")
+VALID_ENGINES: tuple[str, ...] = ("", "parked-mcp", "replay")
+
+
+def resolve_provider_alias(name: str, *, prefer_subscription: bool = True) -> str:
+    """Resolve friendly provider aliases (`agy`, `codex`, `claude`, `copilot`, etc.) to canonical preset keys."""
+    key = str(name or "").strip().lower()
+    if not key:
+        return ""
+    if prefer_subscription and key in PROVIDER_ALIASES:
+        return PROVIDER_ALIASES[key]
+    if key in PROVIDER_PRESETS:
+        return key
+    return PROVIDER_ALIASES.get(key, key)
+
+
+@dataclass
+class ProviderProfile:
+    """Redacted provider profile record with backwards-compatible optional `effort` and `engine` fields."""
+
+    name: str
+    active: bool = False
+    preset: str = ""
+    protocol: str = runtime_providers.CHAT
+    api_base: str = ""
+    auth: str = "auto"
+    backend: str = ""
+    model: str = ""
+    models: list[str] = field(default_factory=list)
+    effort: str = ""
+    engine: str = ""
+    api_key_env: str = ""
+    api_key_masked: str = ""
+    has_api_key: bool = False
+    env_present: bool = False
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "active": self.active,
+            "preset": self.preset,
+            "protocol": self.protocol,
+            "api_base": self.api_base,
+            "auth": self.auth,
+            "backend": self.backend,
+            "model": self.model,
+            "models": list(self.models),
+            "effort": self.effort,
+            "engine": self.engine,
+            "api_key_env": self.api_key_env,
+            "api_key_masked": self.api_key_masked,
+            "has_api_key": self.has_api_key,
+            "env_present": self.env_present,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ProviderProfile":
+        return cls(
+            name=str(data.get("name") or ""),
+            active=bool(data.get("active")),
+            preset=str(data.get("preset") or ""),
+            protocol=str(data.get("protocol") or runtime_providers.CHAT),
+            api_base=str(data.get("api_base") or ""),
+            auth=str(data.get("auth") or "auto"),
+            backend=str(data.get("backend") or ""),
+            model=str(data.get("model") or ""),
+            models=[str(m) for m in (data.get("models") or [])],
+            effort=str(data.get("effort") or ""),
+            engine=str(data.get("engine") or ""),
+            api_key_env=str(data.get("api_key_env") or ""),
+            api_key_masked=str(data.get("api_key_masked") or ""),
+            has_api_key=bool(data.get("has_api_key")),
+            env_present=bool(data.get("env_present")),
+            updated_at=float(data.get("updated_at") or 0.0),
+        )
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9]+")
 _ENV_CANDIDATES = (
@@ -249,26 +352,44 @@ def _default_data() -> dict[str, Any]:
     return {"active": "", "profiles": {}}
 
 
+def _validate_effort(effort: str) -> str:
+    val = str(effort or "").strip().lower()
+    if val not in VALID_EFFORTS:
+        choices = ", ".join(e for e in VALID_EFFORTS if e)
+        raise ProviderError(f"Invalid effort {effort!r}; expected one of: {choices}.")
+    return val
+
+
+def _validate_engine(engine: str) -> str:
+    val = str(engine or "").strip().lower()
+    if val not in VALID_ENGINES:
+        choices = ", ".join(e for e in VALID_ENGINES if e)
+        raise ProviderError(f"Invalid engine {engine!r}; expected one of: {choices}.")
+    return val
+
+
 def _redact_profile(name: str, raw: dict[str, Any], active: str) -> dict[str, Any]:
     has_key = bool(raw.get("api_key"))
     key_env = str(raw.get("api_key_env") or "")
     env_present = bool(key_env and os.environ.get(key_env))
-    return {
-        "name": name,
-        "active": name == active,
-        "preset": str(raw.get("preset") or ""),
-        "protocol": str(raw.get("protocol") or runtime_providers.CHAT),
-        "api_base": str(raw.get("api_base") or ""),
-        "auth": str(raw.get("auth") or "auto"),
-        "backend": str(raw.get("backend") or ""),
-        "model": str(raw.get("model") or ""),
-        "models": list(raw.get("models") or []),
-        "api_key_env": key_env,
-        "api_key_masked": mask_secret(raw.get("api_key")) if has_key else "",
-        "has_api_key": has_key,
-        "env_present": env_present,
-        "updated_at": float(raw.get("updated_at") or 0.0),
-    }
+    return ProviderProfile(
+        name=name,
+        active=name == active,
+        preset=str(raw.get("preset") or ""),
+        protocol=str(raw.get("protocol") or runtime_providers.CHAT),
+        api_base=str(raw.get("api_base") or ""),
+        auth=str(raw.get("auth") or "auto"),
+        backend=str(raw.get("backend") or ""),
+        model=str(raw.get("model") or ""),
+        models=list(raw.get("models") or []),
+        effort=str(raw.get("effort") or ""),
+        engine=str(raw.get("engine") or ""),
+        api_key_env=key_env,
+        api_key_masked=mask_secret(raw.get("api_key")) if has_key else "",
+        has_api_key=has_key,
+        env_present=env_present,
+        updated_at=float(raw.get("updated_at") or 0.0),
+    ).to_dict()
 
 
 def _sync_key_to_auth(env_name: str, raw_key: str | None) -> None:
@@ -318,7 +439,14 @@ def profile_to_overrides(
         )
         # Keep the loopback bridge bearer token strictly in process memory (never written to auth.json).
         os.environ[sub_bridge.BRIDGE_TOKEN_ENV] = token
-        return {
+        effort = str(raw.get("effort") or "").strip().lower()
+        engine = str(raw.get("engine") or "").strip().lower()
+        fb: dict[str, str] = {"profile": name}
+        if effort:
+            fb["effort"] = effort
+        if engine:
+            fb["engine"] = engine
+        out_bridge: dict[str, Any] = {
             "provider": runtime_providers.CHAT,
             "profile_name": name,
             "profile_auth": "subscription_bridge",
@@ -327,7 +455,11 @@ def profile_to_overrides(
             # runtime/agent.py reads `api_key_env` only when session auth is "auto" or "api_key".
             "auth": "api_key",
             "api_key_env": sub_bridge.BRIDGE_TOKEN_ENV,
+            "request_extra": {"freehand_bridge": fb},
         }
+        if effort:
+            out_bridge["reasoning_effort"] = effort
+        return out_bridge
     out: dict[str, Any] = {"provider": proto, "profile_name": name}
     api_base = str(raw.get("api_base") or "").strip()
     if api_base:
@@ -337,6 +469,9 @@ def profile_to_overrides(
         out["model"] = chosen_model
     if auth_mode:
         out["auth"] = auth_mode
+    effort = str(raw.get("effort") or "").strip().lower()
+    if effort:
+        out["reasoning_effort"] = effort
     key_env = str(raw.get("api_key_env") or "").strip()
     raw_key = str(raw.get("api_key") or "").strip()
     if raw_key:
@@ -389,6 +524,8 @@ class ProviderStore:
         api_key: str | None = None,
         api_key_env: str = "",
         auth: str = "",
+        effort: str = "",
+        engine: str = "",
         activate: bool = False,
     ) -> dict[str, Any]:
         prof_name = _normalize_name(name)
@@ -396,9 +533,15 @@ class ProviderStore:
         p_defaults: dict[str, Any] = {}
         if preset_key:
             if preset_key not in PROVIDER_PRESETS:
-                choices = ", ".join(sorted(PROVIDER_PRESETS))
-                raise ProviderError(f"Unknown preset {preset!r}; expected one of: {choices}.")
+                mapped = PROVIDER_ALIASES.get(preset_key)
+                if mapped and mapped in PROVIDER_PRESETS:
+                    preset_key = mapped
+                else:
+                    choices = ", ".join(sorted(PROVIDER_PRESETS))
+                    raise ProviderError(f"Unknown preset {preset!r}; expected one of: {choices}.")
             p_defaults = dict(PROVIDER_PRESETS[preset_key])
+        eff_effort = _validate_effort(effort)
+        eff_engine = _validate_engine(engine)
 
         eff_proto = str(protocol or p_defaults.get("protocol") or runtime_providers.CHAT).strip()
         if eff_proto not in runtime_providers.PROVIDERS:
@@ -459,6 +602,10 @@ class ProviderStore:
             "api_key_env": eff_key_env,
             "updated_at": time.time(),
         }
+        if eff_effort:
+            record["effort"] = eff_effort
+        if eff_engine:
+            record["engine"] = eff_engine
         if eff_backend:
             record["backend"] = eff_backend
         if clean_key:
@@ -471,6 +618,11 @@ class ProviderStore:
                 # Preserve existing literal key when updating unrelated fields.
                 record["api_key"] = prev["api_key"]
                 record["api_key_env"] = prev.get("api_key_env") or _profile_key_env(prof_name)
+            if isinstance(prev, dict):
+                if not eff_effort and prev.get("effort"):
+                    record["effort"] = str(prev["effort"])
+                if not eff_engine and prev.get("engine"):
+                    record["engine"] = str(prev["engine"])
             data["profiles"][prof_name] = record
             if activate or not data.get("active"):
                 data["active"] = prof_name
@@ -524,16 +676,21 @@ class ProviderStore:
         name: str,
         *,
         model: str | None = None,
+        effort: str | None = None,
+        engine: str | None = None,
         bridge_url: str = "",
         bridge_token: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Activate *name* (and optional default model override); returns (redacted_profile, session_overrides)."""
+        """Activate *name* (and optional default model/effort/engine overrides)."""
         prof_name = _normalize_name(name)
+        eff_effort = _validate_effort(effort) if effort is not None else None
+        eff_engine = _validate_engine(engine) if engine is not None else None
         with self._lock:
             data = self._load()
             raw = data["profiles"].get(prof_name)
             if not isinstance(raw, dict):
                 raise ProviderNotFoundError(f"No provider profile named {prof_name!r}.")
+            mutated = False
             if model is not None and str(model).strip():
                 chosen = str(model).strip()
                 if str(raw.get("auth") or "") == "subscription_bridge":
@@ -546,6 +703,22 @@ class ProviderStore:
                 if chosen not in models:
                     models.insert(0, chosen)
                 raw["models"] = models
+                mutated = True
+            if eff_effort is not None:
+                raw = dict(raw)
+                if eff_effort:
+                    raw["effort"] = eff_effort
+                else:
+                    raw.pop("effort", None)
+                mutated = True
+            if eff_engine is not None:
+                raw = dict(raw)
+                if eff_engine:
+                    raw["engine"] = eff_engine
+                else:
+                    raw.pop("engine", None)
+                mutated = True
+            if mutated:
                 raw["updated_at"] = time.time()
                 data["profiles"][prof_name] = raw
             data["active"] = prof_name
@@ -664,7 +837,7 @@ def detect_host_providers(home_root: Path | None = None, *, probe_local: bool = 
         "settings_present": claude_settings.is_file(),
         "env_keys": claude_env_names,
     }
-    for tool in ("agy", "grok", "cursor-agent", "dsh", "ollama"):
+    for tool in ("agy", "grok", "copilot", "cursor-agent", "dsh", "ollama"):
         coding_tools[tool] = {"cli": bool(shutil.which(tool))}
 
     readiness: dict[str, Any] = {
@@ -672,6 +845,7 @@ def detect_host_providers(home_root: Path | None = None, *, probe_local: bool = 
         "agy_models_available": 0,
         "grok_authenticated": False,
         "claude_cli": bool(coding_tools["claude"]["cli"]),
+        "copilot_acp_cli": bool(coding_tools["copilot"]["cli"]),
         "cursor_agent_cli": bool(coding_tools["cursor-agent"]["cli"]),
         "dsh_cli": bool(coding_tools["dsh"]["cli"]),
     }

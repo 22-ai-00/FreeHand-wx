@@ -15,6 +15,7 @@ HELP_TEXT = (
     "- `/stop` — interrupt the active turn in this chat's session\n"
     "- `/model [profile|profile:model|name]` — show or switch model/provider profile\n"
     "- `/providers` — list configured provider profiles (redacted) and active model\n"
+    "- `/auth [provider]` — show redacted subscription CLI and API-key auth status\n"
     "- `/new` — start a fresh session (rotates canonical session in DM)\n"
     "- `/veto [--dry-run]` — revert the most recent assistant-home Git snapshot\n"
     "- `/rollover [--keep N]` (alias `/compact`) — archive current epoch and roll transcript safely\n"
@@ -445,6 +446,11 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
             return "Nothing is running in this session."
         controller.interrupt()
         return "Stop requested."
+    if cmd == "/auth":
+        from freehand.assistant import auth_wizard
+        target = rest.split()[0] if rest.split() else None
+        status_data = auth_wizard.get_auth_status(target)
+        return auth_wizard.format_auth_status(status_data, markdown=True)
     if cmd == "/providers":
         from freehand.assistant import providers as asst_providers
         store = getattr(manager.hub, "providers", None)
@@ -458,8 +464,15 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
             key_state = p.get("api_key_masked") or (
                 f"env:{p['api_key_env']}" if p.get("api_key_env") else p.get("auth")
             )
+            extras: list[str] = []
+            if p.get("effort"):
+                extras.append(f"effort={p['effort']}")
+            if p.get("engine"):
+                extras.append(f"engine={p['engine']}")
+            extra_txt = f" [{', '.join(extras)}]" if extras else ""
             lines.append(
-                f"- `{p['name']}`{mark} [{p.get('protocol')}] model=`{p.get('model') or '(unset)'}` ({key_state})"
+                f"- `{p['name']}`{mark} [{p.get('protocol')}] model=`{p.get('model') or '(unset)'}`"
+                f"{extra_txt} ({key_state})"
             )
         return "\n".join(lines)
     if cmd == "/model":
@@ -470,7 +483,20 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         arg = rest
         if not arg:
             st = controller.state()
-            return f"Current model: `{st.get('model') or '(unset)'}` ({st.get('provider')})"
+            store = getattr(manager.hub, "providers", None) or asst_providers.ProviderStore()
+            summary = store.readonly_summary()
+            active = str(summary.get("active") or "")
+            extras: list[str] = []
+            if active:
+                for p in summary.get("profiles") or []:
+                    if p.get("name") == active:
+                        if p.get("effort"):
+                            extras.append(f"effort={p['effort']}")
+                        if p.get("engine"):
+                            extras.append(f"engine={p['engine']}")
+                        break
+            extra_txt = f" [{', '.join(extras)}]" if extras else ""
+            return f"Current model: `{st.get('model') or '(unset)'}` ({st.get('provider')}){extra_txt}"
         store = getattr(manager.hub, "providers", None) or asst_providers.ProviderStore()
         prof_part, sep, model_part = arg.partition(":")
         candidate_prof = prof_part.strip().lower()
@@ -490,9 +516,15 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
             except Exception as exc:  # noqa: BLE001
                 return f"Could not switch provider profile: {exc}"
             suffix = " (will apply after the current turn finishes)" if res.get("deferred") else ""
+            extras = []
+            if prof.get("effort"):
+                extras.append(f"effort={prof['effort']}")
+            if prof.get("engine"):
+                extras.append(f"engine={prof['engine']}")
+            extra_txt = f", {', '.join(extras)}" if extras else ""
             return (
                 f"Switched to profile `{prof['name']}` "
-                f"(`{prof.get('protocol')}`, model=`{prof.get('model') or '(unset)'}`){suffix}."
+                f"(`{prof.get('protocol')}`, model=`{prof.get('model') or '(unset)'}`{extra_txt}){suffix}."
             )
         try:
             controller.configure("model", arg)

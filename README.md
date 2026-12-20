@@ -137,10 +137,19 @@ npm start          # 直接运行（不打包）
 
 ## 5 分钟上手指南
 
-### 1. 配置模型或订阅（支持对话内自助热切换）
+### 1. 配置模型或订阅（支持 Hermes 式交互向导与热切换）
 
 ```bash
-# 探测本机已登录订阅、CLI 工具（codex/claude/agy/dsh/ollama）、环境变量与本地代理
+# 交互式向导（模型、通道、守护进程均可跳过）
+freehand setup
+
+# 交互式登录与模型选择（支持 agy/codex/claude/grok/copilot/cursor/dsh 与 API Key）
+freehand auth status
+freehand auth login agy
+freehand model
+freehand model --provider agy --model gemini-4-neon --effort low --engine parked-mcp
+
+# 探测本机已登录订阅、CLI 工具（codex/claude/agy/grok/copilot/dsh/ollama）、环境变量与本地代理
 freehand provider detect
 
 # 添加预设或任意第三方 OpenAI/Anthropic 兼容端点（密钥走 stdin，不落命令行历史）
@@ -152,6 +161,10 @@ printf '%s' "$API_KEY" | freehand provider add my-proxy --protocol openai-chat \
 freehand provider test my-proxy
 freehand provider use my-proxy
 ```
+
+`agy-sub` 默认使用 **Parked-MCP** 引擎（常驻 `agy acp --stdio` 子进程 + 本地回环 HTTP MCP，
+`thought_level` 与模型热切换，工具仍由 FreeHand 执行并记录；`--engine replay` 可回退至一次性 Replay）。
+`copilot-acp` 通过 `copilot --acp --stdio` 接入。
 
 你也可以使用 `freehand login`（ChatGPT / Codex / Copilot OAuth），或临时通过环境变量
 `FREEHAND_PROVIDER` / `FREEHAND_API_BASE` / `FREEHAND_API_KEY` / `FREEHAND_MODEL` 覆盖。

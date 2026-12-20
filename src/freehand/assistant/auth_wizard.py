@@ -1,0 +1,1050 @@
+"""Hermes-style interactive authentication, model picker, and setup wizards for FreeHand-wx.
+
+Pure Python stdlib only. Persists profiles in `0600` `~/.ray-fh/providers.json` and channels in
+`0600` `~/.ray-fh/channels.json`, redacts emails and credentials from all status/JSON/log outputs,
+and hot-switches the running Hub daemon when online.
+"""
+from __future__ import annotations
+
+import getpass
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from freehand.assistant import providers as asst_providers
+from freehand.assistant import sub_bridge
+from freehand.runtime import auth as runtime_auth
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SECRET_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{8,}\b"),
+    re.compile(r"\bxox[abp]-[A-Za-z0-9-]{8,}\b"),
+    re.compile(r"\bxapp-[A-Za-z0-9-]{8,}\b"),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+)
+
+_SUBSCRIPTION_META: tuple[dict[str, str], ...] = (
+    {"id": "agy-sub", "label": "Antigravity CLI (ACP)", "binary": "agy"},
+    {"id": "codex-sub", "label": "Codex CLI (ChatGPT sub)", "binary": "codex"},
+    {"id": "claude-sub", "label": "Claude Code CLI", "binary": "claude"},
+    {"id": "grok-sub", "label": "Grok Build CLI", "binary": "grok"},
+    {"id": "copilot-acp", "label": "GitHub Copilot CLI (ACP)", "binary": "copilot"},
+    {"id": "cursor-sub", "label": "Cursor Agent CLI", "binary": "cursor-agent"},
+    {"id": "dsh-sub", "label": "DeepSeek Harness CLI", "binary": "dsh"},
+)
+
+_API_KEY_META: tuple[dict[str, str], ...] = (
+    {"id": "chatgpt", "label": "ChatGPT / Codex OAuth", "env": ""},
+    {"id": "openai", "label": "OpenAI API", "env": "OPENAI_API_KEY"},
+    {"id": "anthropic", "label": "Anthropic API", "env": "ANTHROPIC_API_KEY"},
+    {"id": "deepseek", "label": "DeepSeek API", "env": "DEEPSEEK_API_KEY"},
+    {"id": "openrouter", "label": "OpenRouter API", "env": "OPENROUTER_API_KEY"},
+    {"id": "xai", "label": "xAI Grok API", "env": "XAI_API_KEY"},
+    {"id": "ollama", "label": "Ollama (local)", "env": ""},
+)
+
+_SUB_IDS = {item["id"] for item in _SUBSCRIPTION_META}
+_DEFAULT_THOUGHT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_ENGINE_CHOICES: tuple[str, ...] = ("parked-mcp", "replay")
+
+_CHANNEL_TEMPLATES: dict[str, tuple[tuple[str, str, bool], ...]] = {
+    "feishu": (
+        ("app_id", "FEISHU_APP_ID", False),
+        ("app_secret", "FEISHU_APP_SECRET", True),
+        ("domain", "FEISHU_DOMAIN", False),
+    ),
+    "telegram": (("bot_token", "TELEGRAM_BOT_TOKEN", True),),
+    "discord": (("bot_token", "DISCORD_BOT_TOKEN", True),),
+    "slack": (
+        ("app_token", "SLACK_APP_TOKEN", True),
+        ("bot_token", "SLACK_BOT_TOKEN", True),
+    ),
+    "dingtalk": (
+        ("client_id", "DINGTALK_CLIENT_ID", False),
+        ("client_secret", "DINGTALK_CLIENT_SECRET", True),
+    ),
+    "email": (
+        ("imap_host", "EMAIL_IMAP_HOST", False),
+        ("smtp_host", "EMAIL_SMTP_HOST", False),
+        ("address", "EMAIL_ADDRESS", False),
+        ("password", "EMAIL_PASSWORD", True),
+    ),
+}
+
+
+def redact_detail(text: str) -> str:
+    """Strip email addresses and token-like substrings before storing, printing JSON, or replying in chat."""
+    cleaned = " ".join(str(text or "").split())
+    cleaned = _EMAIL_RE.sub("<redacted>", cleaned)
+    for pat in _SECRET_RES:
+        cleaned = pat.sub("<redacted>", cleaned)
+    return cleaned[:220]
+
+
+def _default_output(line: str) -> None:
+    print(line, flush=True)
+
+
+def _default_input(prompt: str) -> str:
+    try:
+        return input(prompt)
+    except EOFError:
+        return ""
+
+
+def _default_secret(prompt: str) -> str:
+    if sys.stdin.isatty():
+        try:
+            return getpass.getpass(prompt).strip()
+        except (EOFError, KeyboardInterrupt):
+            return ""
+    return sys.stdin.readline().strip()
+
+
+def _default_runner(argv: list[str], env: dict[str, str]) -> int:
+    proc = subprocess.run(argv, env=env, check=False)
+    return int(proc.returncode)
+
+
+def _run_quiet(argv: list[str], *, timeout: float = 5.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            env=sub_bridge.build_clean_env(loopback_no_proxy=True),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, float(timeout)),
+            check=False,
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return -1, "", str(exc)
+
+
+def _profile_map(home_root: Path | None) -> tuple[str, dict[str, dict[str, Any]]]:
+    summary = asst_providers.readonly_summary(home_root=home_root)
+    active = str(summary.get("active") or "")
+    by_preset: dict[str, dict[str, Any]] = {}
+    for prof in summary.get("profiles") or []:
+        key = str(prof.get("backend") or prof.get("preset") or prof.get("name") or "").lower()
+        if prof.get("active") or key not in by_preset:
+            by_preset[key] = prof
+        by_preset[str(prof.get("name") or "").lower()] = prof
+    return active, by_preset
+
+
+def _check_subscription_status(
+    meta: dict[str, str],
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    pid = meta["id"]
+    binary = meta["binary"]
+    exe = shutil.which(binary)
+    if pid == "copilot-acp":
+        try:
+            cmd = sub_bridge.resolve_copilot_acp_command()
+            exe = cmd[0]
+        except sub_bridge.BridgeError:
+            cmd = []
+        if not exe:
+            return {
+                "id": pid,
+                "label": meta["label"],
+                "kind": "subscription",
+                "installed": False,
+                "authenticated": False,
+                "badge": "✗",
+                "status": "missing",
+                "detail": f"`{binary}` not found on PATH",
+            }
+        probe = sub_bridge.probe_copilot_acp_support(cmd, timeout=min(timeout, 4.0))
+        gh_exe = shutil.which("gh")
+        authed = False
+        detail = str(probe.get("detail") or "")
+        rc, out, err = _run_quiet([exe, "auth", "status"], timeout=min(timeout, 4.0))
+        if rc == 0 and not sub_bridge._AUTH_HINT_RE.search(f"{out}\n{err}"):
+            authed = True
+            detail = f"{detail}; signed in" if detail else "signed in"
+        elif gh_exe:
+            rc2, out2, err2 = _run_quiet([gh_exe, "auth", "status"], timeout=min(timeout, 4.0))
+            if rc2 == 0:
+                authed = True
+                detail = f"{detail}; gh authenticated" if detail else "gh authenticated"
+            else:
+                detail = redact_detail(out2 or err2 or detail or "login required")
+        return {
+            "id": pid,
+            "label": meta["label"],
+            "kind": "subscription",
+            "installed": True,
+            "authenticated": authed and bool(probe.get("supported")),
+            "acp_supported": bool(probe.get("supported")),
+            "badge": "✓" if (authed and probe.get("supported")) else "○",
+            "status": "ready" if (authed and probe.get("supported")) else "needs_login",
+            "detail": redact_detail(detail),
+        }
+
+    if not exe:
+        return {
+            "id": pid,
+            "label": meta["label"],
+            "kind": "subscription",
+            "installed": False,
+            "authenticated": False,
+            "badge": "✗",
+            "status": "missing",
+            "detail": f"`{binary}` not found on PATH",
+        }
+
+    if pid == "agy-sub":
+        rc, out, err = _run_quiet([exe, "login", "--status"], timeout=timeout)
+        authed = rc == 0
+        detail = "Google OAuth signed in" if authed else (err or out or "Not signed in")
+    elif pid == "codex-sub":
+        info = sub_bridge.check_codex_auth(timeout=timeout, binary=exe)
+        authed = bool(info.get("chatgpt_logged_in"))
+        detail = str(info.get("detail") or ("Logged in using ChatGPT" if authed else "Not signed in"))
+    elif pid == "claude-sub":
+        rc, out, err = _run_quiet([exe, "auth", "status", "--json"], timeout=timeout)
+        authed = rc == 0
+        detail = "Claude CLI signed in" if authed else (err or out or "Not signed in")
+    elif pid == "grok-sub":
+        info = sub_bridge.probe_grok_auth(timeout=timeout, binary=exe)
+        authed = bool(info.get("authenticated"))
+        detail = "Grok CLI authenticated" if authed else str(info.get("detail") or "Not signed in")
+    elif pid == "cursor-sub":
+        rc, out, err = _run_quiet([exe, "status"], timeout=timeout)
+        combined = f"{out}\n{err}"
+        authed = rc == 0 and not sub_bridge._AUTH_HINT_RE.search(combined)
+        detail = "Cursor CLI signed in" if authed else (combined or "Not signed in")
+    else:  # dsh-sub
+        rc, out, err = _run_quiet([exe, "--version"], timeout=timeout)
+        authed = rc == 0
+        detail = (out or err or "dsh ready").strip()
+
+    return {
+        "id": pid,
+        "label": meta["label"],
+        "kind": "subscription",
+        "installed": True,
+        "authenticated": authed,
+        "badge": "✓" if authed else "○",
+        "status": "ready" if authed else "needs_login",
+        "detail": redact_detail(detail),
+    }
+
+
+def _check_api_status(
+    meta: dict[str, str],
+    prof: dict[str, Any] | None,
+) -> dict[str, Any]:
+    pid = meta["id"]
+    env_name = meta.get("env") or ""
+    if pid == "chatgpt":
+        has_login = False
+        try:
+            has_login = bool(runtime_auth.Store().has_login())
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "id": pid,
+            "label": meta["label"],
+            "kind": "oauth",
+            "installed": True,
+            "authenticated": has_login,
+            "badge": "✓" if has_login else "○",
+            "status": "ready" if has_login else "needs_login",
+            "detail": "ChatGPT OAuth token present" if has_login else "Run `freehand login chatgpt`",
+        }
+    if pid == "ollama":
+        installed = bool(shutil.which("ollama"))
+        return {
+            "id": pid,
+            "label": meta["label"],
+            "kind": "local",
+            "installed": installed,
+            "authenticated": installed,
+            "badge": "·" if installed else "✗",
+            "status": "local" if installed else "missing",
+            "detail": "Local endpoint http://127.0.0.1:11434/v1" if installed else "`ollama` not found on PATH",
+        }
+    env_set = bool(env_name and os.environ.get(env_name))
+    saved_key = False
+    try:
+        saved_key = bool(env_name and env_name in runtime_auth.Store().api_keys())
+    except Exception:  # noqa: BLE001
+        pass
+    prof_key = bool(prof and (prof.get("has_api_key") or prof.get("env_present")))
+    configured = env_set or saved_key or prof_key
+    if env_set:
+        detail = f"env:{env_name}"
+    elif saved_key:
+        detail = f"saved:{env_name}"
+    elif prof and prof.get("api_key_masked"):
+        detail = f"profile:{prof['api_key_masked']}"
+    else:
+        detail = f"Needs {env_name}" if env_name else "Needs API key"
+    return {
+        "id": pid,
+        "label": meta["label"],
+        "kind": "api_key",
+        "installed": True,
+        "authenticated": configured,
+        "badge": "·",
+        "status": "configured" if configured else "unconfigured",
+        "detail": redact_detail(detail),
+    }
+
+
+def get_auth_status(
+    provider: str | None = None,
+    *,
+    home_root: Path | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Return safe, redacted login status across subscription CLIs and configured API-key providers."""
+    active_name, by_key = _profile_map(home_root)
+    target = asst_providers.resolve_provider_alias(provider, prefer_subscription=True) if provider else ""
+    entries: list[dict[str, Any]] = []
+
+    for meta in _SUBSCRIPTION_META:
+        if target and meta["id"] != target:
+            continue
+        item = _check_subscription_status(meta, timeout=timeout)
+        prof = by_key.get(meta["id"])
+        if prof:
+            item["profile"] = prof["name"]
+            item["active"] = bool(prof.get("active"))
+            item["model"] = str(prof.get("model") or "")
+            item["effort"] = str(prof.get("effort") or "")
+            item["engine"] = str(prof.get("engine") or "")
+        else:
+            item["active"] = False
+        entries.append(item)
+
+    for meta in _API_KEY_META:
+        if target and meta["id"] != target and not (
+            provider and provider.strip().lower() == meta["id"]
+        ):
+            continue
+        prof = by_key.get(meta["id"])
+        item = _check_api_status(meta, prof)
+        if prof:
+            item["profile"] = prof["name"]
+            item["active"] = bool(prof.get("active"))
+            item["model"] = str(prof.get("model") or "")
+            item["effort"] = str(prof.get("effort") or "")
+            item["engine"] = str(prof.get("engine") or "")
+        else:
+            item["active"] = False
+        entries.append(item)
+
+    if not entries and target:
+        prof = by_key.get(target) or by_key.get((provider or "").strip().lower())
+        if prof:
+            entries.append({
+                "id": prof["name"],
+                "label": f"Custom profile ({prof.get('protocol')})",
+                "kind": "profile",
+                "installed": True,
+                "authenticated": bool(prof.get("has_api_key") or prof.get("env_present")),
+                "badge": "·",
+                "status": "configured" if (prof.get("has_api_key") or prof.get("env_present")) else "unconfigured",
+                "detail": redact_detail(prof.get("api_key_masked") or prof.get("api_base") or prof.get("auth") or ""),
+                "profile": prof["name"],
+                "active": bool(prof.get("active")),
+                "model": str(prof.get("model") or ""),
+                "effort": str(prof.get("effort") or ""),
+                "engine": str(prof.get("engine") or ""),
+            })
+        else:
+            return {
+                "ok": False,
+                "active_profile": active_name,
+                "providers": [],
+                "error": f"Unknown provider {provider!r}.",
+            }
+
+    return {"ok": True, "active_profile": active_name, "providers": entries}
+
+
+def format_auth_status(
+    status_data: dict[str, Any],
+    *,
+    use_color: bool = False,
+    markdown: bool = False,
+) -> str:
+    """Format `get_auth_status()` output cleanly for TTY CLI or gateway `/auth`."""
+    entries = status_data.get("providers") or []
+    active = status_data.get("active_profile") or "none"
+    if not entries:
+        return str(status_data.get("error") or "No providers found.")
+    header = f"Auth status (active profile: `{active}`):" if markdown else f"Auth status (active profile: {active}):"
+    lines = [header]
+    for item in entries:
+        badge = item.get("badge") or "·"
+        if use_color and not markdown:
+            if badge == "✓":
+                badge = f"\033[32m{badge}\033[0m"
+            elif badge == "○":
+                badge = f"\033[33m{badge}\033[0m"
+            elif badge == "✗":
+                badge = f"\033[31m{badge}\033[0m"
+        mark = " *" if item.get("active") else ""
+        pid = f"`{item['id']}`" if markdown else f"{item['id']:<12}"
+        extras: list[str] = []
+        if item.get("model"):
+            extras.append(f"model={item['model']}")
+        if item.get("effort"):
+            extras.append(f"effort={item['effort']}")
+        if item.get("engine"):
+            extras.append(f"engine={item['engine']}")
+        meta_tail = f" [{', '.join(extras)}]" if extras else ""
+        detail = f" — {item['detail']}" if item.get("detail") else ""
+        prefix = "- " if markdown else "  "
+        lines.append(f"{prefix}{badge} {pid}{mark}{meta_tail}{detail}")
+    return "\n".join(lines)
+
+
+def discover_provider_models(
+    provider_id: str,
+    *,
+    force_refresh: bool = False,
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    """Discover selectable models (and `thought_level` options for `agy-sub`)."""
+    canon = asst_providers.resolve_provider_alias(provider_id, prefer_subscription=True)
+    if canon == "agy-sub":
+        cat = sub_bridge.probe_agy_acp_catalog(timeout=timeout, force_refresh=force_refresh)
+        base_opts = [o["value"] for o in ((cat.get("config_options") or {}).get("model") or []) if o.get("value")]
+        level_opts = [
+            o["value"] for o in ((cat.get("config_options") or {}).get("thought_level") or []) if o.get("value")
+        ]
+        models = base_opts or list(cat.get("models") or [])
+        return {
+            "ok": bool(cat.get("ok")),
+            "provider": canon,
+            "source": str(cat.get("source") or "acp"),
+            "supports_http_mcp": bool(cat.get("supports_http_mcp")),
+            "models": models,
+            "available_models": list(cat.get("available_models") or []),
+            "thought_levels": level_opts or list(_DEFAULT_THOUGHT_LEVELS),
+            "engines": list(_ENGINE_CHOICES),
+            "error": str(cat.get("error") or ""),
+        }
+    if canon == "copilot-acp":
+        probe = sub_bridge.probe_copilot_acp_support(timeout=min(timeout, 5.0))
+        return {
+            "ok": bool(probe.get("supported")),
+            "provider": canon,
+            "source": "acp_probe",
+            "supports_http_mcp": False,
+            "models": ["default"],
+            "available_models": [{"modelId": "default", "name": "Copilot default"}],
+            "thought_levels": [],
+            "engines": ["replay"],
+            "error": "" if probe.get("supported") else str(probe.get("detail") or ""),
+        }
+    if canon in _SUB_IDS:
+        return {
+            "ok": True,
+            "provider": canon,
+            "source": "default",
+            "supports_http_mcp": False,
+            "models": ["default"],
+            "available_models": [{"modelId": "default", "name": f"{canon} default"}],
+            "thought_levels": [],
+            "engines": ["replay"],
+            "error": "",
+        }
+    preset = asst_providers.PROVIDER_PRESETS.get(provider_id.strip().lower()) or asst_providers.PROVIDER_PRESETS.get(
+        canon
+    )
+    default_model = str((preset or {}).get("default_model") or "")
+    models = [default_model] if default_model else []
+    return {
+        "ok": True,
+        "provider": canon,
+        "source": "preset",
+        "supports_http_mcp": False,
+        "models": models,
+        "available_models": [{"modelId": m, "name": m} for m in models],
+        "thought_levels": [],
+        "engines": [],
+        "error": "",
+    }
+
+
+def _hot_switch_hub(
+    profile_name: str,
+    *,
+    model: str = "",
+    effort: str | None = None,
+    engine: str | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from freehand.attach import discover_hub
+
+        payload: dict[str, Any] = {"name": profile_name}
+        if model:
+            payload["model"] = model
+        if effort is not None:
+            payload["effort"] = effort
+        if engine is not None:
+            payload["engine"] = engine
+        return discover_hub().request("/api/assistant/providers/use", payload)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _prompt_choice(
+    title: str,
+    items: list[tuple[str, str]],
+    *,
+    default_idx: int = 0,
+    allow_custom: bool = False,
+    custom_label: str = "Enter custom model name",
+    input_fn: Callable[[str], str],
+    output_fn: Callable[[str], None],
+) -> str:
+    output_fn(title)
+    for idx, (val, label) in enumerate(items, 1):
+        suffix = f"  ({label})" if label and label != val else ""
+        mark = " [default]" if (idx - 1) == default_idx else ""
+        output_fn(f"  {idx}. {val}{suffix}{mark}")
+    if allow_custom:
+        output_fn(f"  {len(items) + 1}. {custom_label}")
+    default_num = default_idx + 1 if items else 1
+    raw = input_fn(f"Select [1-{len(items) + (1 if allow_custom else 0)}] (Enter={default_num}): ").strip()
+    if not raw:
+        return items[default_idx][0] if items else ""
+    if raw.isdigit():
+        pick = int(raw)
+        if 1 <= pick <= len(items):
+            return items[pick - 1][0]
+        if allow_custom and pick == len(items) + 1:
+            return input_fn("Custom value: ").strip()
+    return raw
+
+
+def _default_profile_name(canon: str) -> str:
+    return canon.replace("/", "-")
+
+
+def _login_command(canon: str, *, no_browser: bool = False) -> list[str] | None:
+    if canon == "agy-sub":
+        exe = shutil.which("agy")
+        if not exe:
+            return None
+        return [exe, "login", "--no-browser"] if no_browser else [exe, "login"]
+    if canon == "codex-sub":
+        exe = shutil.which("codex")
+        if not exe:
+            return None
+        return [exe, "login", "--device-auth"] if no_browser else [exe, "login"]
+    if canon == "grok-sub":
+        exe = shutil.which("grok")
+        return [exe, "login"] if exe else None
+    if canon == "claude-sub":
+        exe = shutil.which("claude")
+        return [exe, "auth", "login"] if exe else None
+    if canon == "cursor-sub":
+        exe = shutil.which("cursor-agent")
+        return [exe, "login"] if exe else None
+    if canon == "copilot-acp":
+        try:
+            cmd = sub_bridge.resolve_copilot_acp_command()
+            return [cmd[0], "login"]
+        except sub_bridge.BridgeError:
+            gh = shutil.which("gh")
+            return [gh, "auth", "login"] if gh else None
+    return None
+
+
+def _logout_command(canon: str) -> list[str] | None:
+    if canon == "agy-sub":
+        exe = shutil.which("agy")
+        return [exe, "logout"] if exe else None
+    if canon == "codex-sub":
+        exe = shutil.which("codex")
+        return [exe, "logout"] if exe else None
+    if canon == "grok-sub":
+        exe = shutil.which("grok")
+        return [exe, "logout"] if exe else None
+    if canon == "claude-sub":
+        exe = shutil.which("claude")
+        return [exe, "auth", "logout"] if exe else None
+    if canon == "cursor-sub":
+        exe = shutil.which("cursor-agent")
+        return [exe, "logout"] if exe else None
+    if canon == "copilot-acp":
+        try:
+            cmd = sub_bridge.resolve_copilot_acp_command()
+            return [cmd[0], "logout"]
+        except sub_bridge.BridgeError:
+            gh = shutil.which("gh")
+            return [gh, "auth", "logout"] if gh else None
+    return None
+
+
+def run_interactive_login(
+    provider_id: str,
+    *,
+    no_browser: bool = False,
+    force: bool = False,
+    model: str = "",
+    effort: str = "",
+    engine: str = "",
+    profile_name: str = "",
+    activate: bool = True,
+    interactive: bool = True,
+    home_root: Path | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    secret_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] | None = None,
+    runner_fn: Callable[[list[str], dict[str, str]], int] | None = None,
+) -> dict[str, Any]:
+    """Authenticate a subscription CLI or API-key provider, select model/options, save, and hot-switch."""
+    in_fn = input_fn or _default_input
+    sec_fn = secret_fn or _default_secret
+    out_fn = output_fn or _default_output
+    run_fn = runner_fn or _default_runner
+    canon = asst_providers.resolve_provider_alias(provider_id, prefer_subscription=True)
+    raw_lower = str(provider_id or "").strip().lower()
+    use_preset = canon if canon in asst_providers.PROVIDER_PRESETS else raw_lower
+    if use_preset not in asst_providers.PROVIDER_PRESETS:
+        return {"ok": False, "error": f"Unknown provider {provider_id!r}."}
+
+    preset = asst_providers.PROVIDER_PRESETS[use_preset]
+    store = asst_providers.ProviderStore(home_root=home_root)
+    api_key: str | None = None
+    if preset.get("auth") == "subscription_bridge":
+        st = get_auth_status(use_preset, home_root=home_root)
+        entry = (st.get("providers") or [{}])[0]
+        if not entry.get("installed"):
+            return {"ok": False, "provider": use_preset, "error": entry.get("detail") or f"{use_preset} CLI missing."}
+        if not entry.get("authenticated") or force:
+            cmd = _login_command(use_preset, no_browser=no_browser)
+            if cmd is not None:
+                out_fn(f"Starting interactive login: {' '.join(cmd)}")
+                clean_env = sub_bridge.build_clean_env(loopback_no_proxy=True)
+                rc = run_fn(cmd, clean_env)
+                if rc != 0 and use_preset == "claude-sub":
+                    alt = [cmd[0], "setup-token"]
+                    out_fn(f"Retrying with: {' '.join(alt)}")
+                    rc = run_fn(alt, clean_env)
+                if rc != 0 and use_preset == "copilot-acp" and shutil.which("gh"):
+                    alt = [shutil.which("gh") or "gh", "auth", "login"]
+                    out_fn(f"Retrying with: {' '.join(alt)}")
+                    rc = run_fn(alt, clean_env)
+                if rc != 0:
+                    return {
+                        "ok": False,
+                        "provider": use_preset,
+                        "error": f"Interactive login command exited with code {rc}.",
+                    }
+        verify = get_auth_status(use_preset, home_root=home_root)
+        v_entry = (verify.get("providers") or [{}])[0]
+        if not v_entry.get("authenticated") and use_preset != "dsh-sub":
+            return {
+                "ok": False,
+                "provider": use_preset,
+                "error": f"Login verification failed for {use_preset}: {v_entry.get('detail') or 'not signed in'}",
+            }
+    elif preset.get("auth") == "chatgpt":
+        return {"ok": False, "provider": use_preset, "error": "Use `freehand login chatgpt` for ChatGPT OAuth."}
+    elif preset.get("auth") == "api_key":
+        key = sec_fn(f"{preset.get('label', use_preset)} API key (not shown): ").strip()
+        if not key:
+            return {"ok": False, "provider": use_preset, "error": "No API key provided; nothing was saved."}
+        api_key = key
+
+    disc = discover_provider_models(use_preset, force_refresh=True)
+    chosen_model = str(model or "").strip()
+    chosen_effort = str(effort or "").strip().lower()
+    chosen_engine = str(engine or "").strip().lower()
+    if not chosen_model:
+        models = list(disc.get("models") or [])
+        if interactive and models:
+            items = [(m, m) for m in models]
+            chosen_model = _prompt_choice(
+                f"Select model for {use_preset}:",
+                items,
+                default_idx=0,
+                allow_custom=True,
+                input_fn=in_fn,
+                output_fn=out_fn,
+            )
+        else:
+            chosen_model = models[0] if models else str(preset.get("default_model") or "")
+    if use_preset == "agy-sub":
+        if not chosen_effort and interactive:
+            levels = list(disc.get("thought_levels") or _DEFAULT_THOUGHT_LEVELS)
+            chosen_effort = _prompt_choice(
+                "Select thought_level for agy-sub:",
+                [(lvl, lvl) for lvl in levels],
+                default_idx=0,
+                input_fn=in_fn,
+                output_fn=out_fn,
+            )
+        if not chosen_engine:
+            if interactive:
+                chosen_engine = _prompt_choice(
+                    "Select engine for agy-sub:",
+                    [("parked-mcp", "persistent ACP + loopback MCP, recommended"), ("replay", "one-shot replay")],
+                    default_idx=0,
+                    input_fn=in_fn,
+                    output_fn=out_fn,
+                )
+            else:
+                chosen_engine = "parked-mcp"
+
+    pname = profile_name.strip() or _default_profile_name(use_preset)
+    prof = store.add_profile(
+        pname,
+        preset=use_preset,
+        model=chosen_model,
+        api_key=api_key,
+        effort=chosen_effort,
+        engine=chosen_engine,
+        activate=activate,
+    )
+    hot = _hot_switch_hub(
+        prof["name"],
+        model=chosen_model,
+        effort=chosen_effort if use_preset == "agy-sub" else None,
+        engine=chosen_engine if use_preset == "agy-sub" else None,
+    ) if activate else None
+    out_fn(
+        f"Saved profile `{prof['name']}` ({prof['model']}"
+        + (f", effort={prof['effort']}" if prof.get("effort") else "")
+        + (f", engine={prof['engine']}" if prof.get("engine") else "")
+        + ")."
+    )
+    return {"ok": True, "provider": use_preset, "profile": prof, "hub": hot}
+
+
+def run_logout(
+    provider_id: str,
+    *,
+    yes: bool = False,
+    home_root: Path | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] | None = None,
+    runner_fn: Callable[[list[str], dict[str, str]], int] | None = None,
+) -> dict[str, Any]:
+    """Run official CLI logout for a subscription backend or remove a stored API-key profile."""
+    in_fn = input_fn or _default_input
+    out_fn = output_fn or _default_output
+    run_fn = runner_fn or _default_runner
+    canon = asst_providers.resolve_provider_alias(provider_id, prefer_subscription=True)
+    if not yes:
+        ans = in_fn(f"Sign out / remove credentials for {canon}? [y/N]: ").strip().lower()
+        if ans not in ("y", "yes"):
+            return {"ok": False, "cancelled": True, "provider": canon, "error": "Cancelled."}
+
+    if canon in _SUB_IDS:
+        cmd = _logout_command(canon)
+        if cmd is None:
+            return {"ok": False, "provider": canon, "error": f"No CLI binary found to log out from {canon}."}
+        rc = run_fn(cmd, sub_bridge.build_clean_env(loopback_no_proxy=True))
+        if rc != 0:
+            return {"ok": False, "provider": canon, "error": f"Logout exited with code {rc}."}
+        out_fn(f"Logged out from {canon}.")
+        return {"ok": True, "provider": canon}
+
+    store = asst_providers.ProviderStore(home_root=home_root)
+    target_name = provider_id.strip().lower()
+    try:
+        res = store.remove_profile(target_name)
+    except asst_providers.ProviderNotFoundError:
+        try:
+            res = store.remove_profile(canon)
+        except asst_providers.ProviderNotFoundError as exc:
+            return {"ok": False, "provider": canon, "error": str(exc)}
+    out_fn(f"Removed stored profile `{res['name']}`.")
+    return {"ok": True, "provider": res["name"], "removed": True}
+
+
+def run_model_picker(
+    *,
+    provider: str = "",
+    model: str = "",
+    effort: str = "",
+    engine: str = "",
+    profile_name: str = "",
+    refresh: bool = False,
+    list_only: bool = False,
+    home_root: Path | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    secret_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] | None = None,
+    runner_fn: Callable[[list[str], dict[str, str]], int] | None = None,
+) -> dict[str, Any]:
+    """Hermes-style interactive or non-interactive model selector writing `0600` `providers.json`."""
+    in_fn = input_fn or _default_input
+    sec_fn = secret_fn or _default_secret
+    out_fn = output_fn or _default_output
+    store = asst_providers.ProviderStore(home_root=home_root)
+
+    if list_only:
+        st = get_auth_status(provider or None, home_root=home_root)
+        return {
+            "ok": bool(st.get("ok")),
+            "active_profile": st.get("active_profile") or "",
+            "providers": st.get("providers") or [],
+            "profiles": store.list_profiles(),
+        }
+
+    # Non-interactive direct selection when flags are passed.
+    if provider or model:
+        raw_p = provider.strip()
+        if not raw_p:
+            summary = store.readonly_summary()
+            active = str(summary.get("active") or "")
+            for p in summary.get("profiles") or []:
+                if p.get("name") == active:
+                    raw_p = str(p.get("backend") or p.get("preset") or p.get("name") or "")
+                    break
+        if not raw_p:
+            return {"ok": False, "error": "Specify --provider when no active profile is configured."}
+        canon = asst_providers.resolve_provider_alias(raw_p, prefer_subscription=True)
+        use_preset = canon if canon in asst_providers.PROVIDER_PRESETS else raw_p.lower()
+        if use_preset not in asst_providers.PROVIDER_PRESETS:
+            return {"ok": False, "error": f"Unknown provider {raw_p!r}."}
+        preset = asst_providers.PROVIDER_PRESETS[use_preset]
+        chosen_model = model.strip() or str(preset.get("default_model") or "")
+        chosen_effort = effort.strip().lower()
+        chosen_engine = engine.strip().lower()
+        if use_preset == "agy-sub" and not chosen_engine:
+            chosen_engine = "parked-mcp"
+        pname = profile_name.strip() or _default_profile_name(use_preset)
+        try:
+            prof = store.add_profile(
+                pname,
+                preset=use_preset,
+                model=chosen_model,
+                effort=chosen_effort,
+                engine=chosen_engine,
+                activate=True,
+            )
+        except asst_providers.ProviderError as exc:
+            return {"ok": False, "error": str(exc)}
+        hot = _hot_switch_hub(
+            prof["name"],
+            model=chosen_model,
+            effort=chosen_effort or None,
+            engine=chosen_engine or None,
+        )
+        return {"ok": True, "profile": prof, "hub": hot}
+
+    # Interactive picker flow.
+    status_data = get_auth_status(home_root=home_root)
+    entries = list(status_data.get("providers") or [])
+    if not entries:
+        return {"ok": False, "error": "No providers available."}
+    picker_items: list[tuple[str, str]] = []
+    default_idx = 0
+    for idx, item in enumerate(entries):
+        active_mark = " *" if item.get("active") else ""
+        label = f"{item.get('badge', '·')} {item['label']}{active_mark}"
+        picker_items.append((item["id"], label))
+        if item.get("active"):
+            default_idx = idx
+    chosen_id = _prompt_choice(
+        "Select provider:",
+        picker_items,
+        default_idx=default_idx,
+        input_fn=in_fn,
+        output_fn=out_fn,
+    )
+    chosen_entry = next((e for e in entries if e["id"] == chosen_id), None)
+    if chosen_entry is None:
+        chosen_id = asst_providers.resolve_provider_alias(chosen_id, prefer_subscription=True)
+        chosen_entry = next((e for e in entries if e["id"] == chosen_id), None)
+    if chosen_entry is None:
+        return {"ok": False, "error": f"Unknown provider selection {chosen_id!r}."}
+
+    # Login gate for unsigned subscription providers.
+    if chosen_entry.get("kind") == "subscription" and not chosen_entry.get("authenticated"):
+        if not chosen_entry.get("installed"):
+            return {"ok": False, "error": chosen_entry.get("detail") or f"{chosen_id} CLI is not installed."}
+        ans = in_fn(
+            f"Not signed in to {chosen_entry['label']}. Start interactive login now? [Y/n]: "
+        ).strip().lower()
+        if ans in ("", "y", "yes"):
+            return run_interactive_login(
+                chosen_id,
+                profile_name=profile_name,
+                activate=True,
+                interactive=True,
+                home_root=home_root,
+                input_fn=in_fn,
+                secret_fn=sec_fn,
+                output_fn=out_fn,
+                runner_fn=runner_fn,
+            )
+        return {"ok": False, "cancelled": True, "error": f"Sign in to {chosen_id} first."}
+
+    disc = discover_provider_models(chosen_id, force_refresh=refresh)
+    models = list(disc.get("models") or [])
+    if not models:
+        chosen_model = in_fn(f"Enter model name for {chosen_id}: ").strip()
+    else:
+        chosen_model = _prompt_choice(
+            f"Select model for {chosen_id} ({disc.get('source', 'catalog')}):",
+            [(m, m) for m in models],
+            default_idx=0,
+            allow_custom=True,
+            input_fn=in_fn,
+            output_fn=out_fn,
+        )
+    chosen_effort = effort.strip().lower()
+    chosen_engine = engine.strip().lower()
+    if chosen_id == "agy-sub":
+        if not chosen_effort:
+            levels = list(disc.get("thought_levels") or _DEFAULT_THOUGHT_LEVELS)
+            chosen_effort = _prompt_choice(
+                "Select thought_level:",
+                [(lvl, lvl) for lvl in levels],
+                default_idx=0,
+                input_fn=in_fn,
+                output_fn=out_fn,
+            )
+        if not chosen_engine:
+            chosen_engine = _prompt_choice(
+                "Select engine:",
+                [("parked-mcp", "persistent ACP + loopback MCP, recommended"), ("replay", "one-shot replay")],
+                default_idx=0,
+                input_fn=in_fn,
+                output_fn=out_fn,
+            )
+
+    pname = profile_name.strip() or _default_profile_name(chosen_id)
+    prof = store.add_profile(
+        pname,
+        preset=chosen_id,
+        model=chosen_model,
+        effort=chosen_effort,
+        engine=chosen_engine,
+        activate=True,
+    )
+    hot = _hot_switch_hub(
+        prof["name"],
+        model=chosen_model,
+        effort=chosen_effort or None,
+        engine=chosen_engine or None,
+    )
+    return {"ok": True, "profile": prof, "hub": hot}
+
+
+def run_setup_wizard(
+    section: str | None = None,
+    *,
+    home_root: Path | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    secret_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] | None = None,
+    runner_fn: Callable[[list[str], dict[str, str]], int] | None = None,
+) -> dict[str, Any]:
+    """Lightweight first-principles setup wizard chaining `model`, `channels`, and `daemon`."""
+    in_fn = input_fn or _default_input
+    sec_fn = secret_fn or _default_secret
+    out_fn = output_fn or _default_output
+    target = str(section or "").strip().lower()
+    if target and target not in ("model", "channels", "daemon"):
+        return {"ok": False, "error": f"Unknown setup section {section!r}; choose model, channels, or daemon."}
+    sections = [target] if target else ["model", "channels", "daemon"]
+    results: dict[str, Any] = {}
+
+    if "model" in sections:
+        ans = "y" if target == "model" else in_fn("Configure model / subscription now? [Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            results["model"] = run_model_picker(
+                home_root=home_root,
+                input_fn=in_fn,
+                secret_fn=sec_fn,
+                output_fn=out_fn,
+                runner_fn=runner_fn,
+            )
+        else:
+            results["model"] = {"skipped": True}
+
+    if "channels" in sections:
+        ans = "y" if target == "channels" else in_fn("Configure a messaging channel now? [y/N]: ").strip().lower()
+        if ans in ("y", "yes"):
+            plat = _prompt_choice(
+                "Select messaging channel:",
+                [(k, k) for k in _CHANNEL_TEMPLATES],
+                default_idx=0,
+                input_fn=in_fn,
+                output_fn=out_fn,
+            ).strip().lower()
+            if plat in _CHANNEL_TEMPLATES:
+                from freehand.gateway.security import ChannelStore
+
+                cfg: dict[str, Any] = {"enabled": True}
+                for key, env_default, is_secret in _CHANNEL_TEMPLATES[plat]:
+                    ref = in_fn(f"  {key} env var (Enter={env_default}, or type 'literal' to enter value): ").strip()
+                    if ref.lower() == "literal":
+                        val = sec_fn(f"  {key} value (not shown): ").strip() if is_secret else in_fn(
+                            f"  {key} value: "
+                        ).strip()
+                        if val:
+                            cfg[key] = val
+                    else:
+                        cfg[f"{key}_env"] = ref or env_default
+                ch_path = (Path(home_root).expanduser() / "channels.json") if home_root else None
+                ChannelStore(ch_path).set_adapter_config(plat, cfg)
+                reloaded = None
+                try:
+                    from freehand.attach import discover_hub
+
+                    reloaded = discover_hub().request("/api/gateway/reload", {})
+                except Exception:  # noqa: BLE001
+                    pass
+                out_fn(f"Saved channel `{plat}` to 0600 channels.json.")
+                results["channels"] = {"ok": True, "platform": plat, "reload": reloaded}
+            else:
+                results["channels"] = {"skipped": True}
+        else:
+            results["channels"] = {"skipped": True}
+
+    if "daemon" in sections:
+        ans = "y" if target == "daemon" else in_fn("Start or install background daemon now? [y/N]: ").strip().lower()
+        if ans in ("y", "yes"):
+            choice = _prompt_choice(
+                "Daemon action:",
+                [("start", "start persistent daemon now"), ("install", "install launchd/systemd auto-start"),
+                 ("skip", "skip for now")],
+                default_idx=0,
+                input_fn=in_fn,
+                output_fn=out_fn,
+            )
+            if choice == "start":
+                from freehand import daemon
+
+                state = daemon.start(persistent=True, start_gateway=True)
+                out_fn(f"Daemon running at {state.get('url', '(started)')}.")
+                results["daemon"] = {"ok": True, "action": "start"}
+            elif choice == "install":
+                from freehand.gateway import service as gw_service
+
+                res = gw_service.install_service("auto")
+                out_fn(f"Installed {res['path']}. Enable with: {res['hint']}")
+                results["daemon"] = {"ok": True, "action": "install", "path": res["path"]}
+            else:
+                results["daemon"] = {"skipped": True}
+        else:
+            results["daemon"] = {"skipped": True}
+
+    return {"ok": True, "sections": results}

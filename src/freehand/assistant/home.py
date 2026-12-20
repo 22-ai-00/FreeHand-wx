@@ -172,11 +172,18 @@ Slack, DingTalk, Email), configure it directly through the CLI — never echo ra
      `printf '%s' "$KEY" | freehand provider add <name> --protocol openai-chat --base-url <url>`
      `  --model <m> --api-key-stdin --use --json`
    - Or reference an env var: `freehand provider add grok --preset grok --api-key-env XAI_API_KEY --use --json`
+   - Interactive setup & binding (Hermes-style): `freehand auth status|login|logout <provider>`,
+     `freehand model` (or `--provider agy --model gemini-4-neon --effort low --engine parked-mcp`),
+     and `freehand setup [model|channels|daemon]`.
    - Or switch to a local coding-tool subscription bridge (zero API key; uses the tool's own login):
-     presets are `agy-sub`, `codex-sub`, `claude-sub`, `grok-sub`, `cursor-sub`, and `dsh-sub`.
-     Example: `freehand provider add local-agy --preset agy-sub --model gemini-4-neon-low --use --json`
+     presets are `agy-sub` (default `engine=parked-mcp` persistent ACP + loopback MCP; `engine=replay` opt-in),
+     `codex-sub`, `claude-sub`, `grok-sub`, `cursor-sub`, `dsh-sub`, and `copilot-acp`.
+     Friendly aliases work too (`agy`, `antigravity`, `codex`, `claude`, `grok`, `cursor`, `dsh`, `copilot`).
+     Example: `freehand provider add local-agy --preset agy-sub --model gemini-4-neon`
+     `  --effort low --engine parked-mcp --use --json`
      or `freehand provider add local-codex --preset codex-sub --use --json`.
-   - Test & hot-switch: `freehand provider test <name> --json` and `freehand provider use <name> [--model <m>] --json`
+   - Test & hot-switch: `freehand provider test <name> --json` and
+     `freehand provider use <name> [--model <m>] [--effort <e>] [--engine parked-mcp|replay] --json`
 2. **Messaging channels (`~/.ray-fh/channels.json`, `0600`) & live hot-reload**:
    - Add/update a channel and reload without restarting the daemon:
      `printf '%s' "$SECRET" | freehand gateway add-channel <platform> --env-ref ...`

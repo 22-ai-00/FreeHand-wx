@@ -1331,6 +1331,13 @@ class Controller:
         }
         if new_model:
             changes["model"] = new_model
+        if overrides.get("reasoning_effort"):
+            changes["reasoning_effort"] = str(overrides["reasoning_effort"])
+        req_extra = dict(self.agent.cfg.get("request_extra") or {})
+        req_extra.pop("freehand_bridge", None)
+        if isinstance(overrides.get("request_extra"), dict):
+            req_extra.update(overrides["request_extra"])
+        changes["request_extra"] = req_extra or None
         changes["api_key_env"] = session.providers.key_env({**self.agent.cfg, **changes}, prov)
         if new_proto != self.agent.provider.name:
             route_settings = {k: v for k, v in changes.items() if k not in ("model", "provider")}

@@ -148,18 +148,38 @@ freehand provider use grok
 freehand provider remove custom-gw
 ```
 
-In gateway chats, use `/providers` and `/model [profile|profile:model|model]`.
+In gateway chats, use `/auth`, `/providers`, and `/model [profile|profile:model|model]`.
+
+### Interactive Binding (`freehand auth`, `freehand model`, `freehand setup`)
+
+Hermes-style interactive setup commands write `0600` `~/.ray-fh/providers.json` (and `channels.json`),
+redact emails and tokens from status/JSON/gateway output, and hot-switch the running Hub daemon when online:
+
+```sh
+freehand auth status --json
+freehand auth login agy [--no-browser] [--model gemini-4-neon --effort low --engine parked-mcp]
+freehand auth logout agy
+freehand model [--refresh|--list]
+freehand model --provider agy --model gemini-4-neon --effort low --engine parked-mcp
+freehand setup [model|channels|daemon]
+```
+
+Friendly aliases map directly to presets: `agy`/`antigravity`/`antigravity-acp` -> `agy-sub`,
+`codex`/`openai-codex` -> `codex-sub`, `claude`/`claude-code` -> `claude-sub`, `grok` -> `grok-sub`,
+`cursor` -> `cursor-sub`, `dsh` -> `dsh-sub`, and `copilot` -> `copilot-acp`.
 
 ### Local Coding-Tool Subscription Bridge (`/api/bridge/v1/*`)
 
-Presets `agy-sub` (ACP v1 stdio), `codex-sub` (ChatGPT subscription via `codex exec`), `claude-sub`,
-`grok-sub`, `cursor-sub`, and `dsh-sub` let FreeHand reuse already-authenticated local CLIs with zero
-API keys. API-key env vars are stripped from child CLI processes, tool calls bridge cleanly via fenced
-`freehand-tool-call` blocks into OpenAI `tool_calls`, and the Hub exposes authenticated loopback routes
-`GET /api/bridge/v1/models` and `POST /api/bridge/v1/chat/completions` (JSON + SSE):
+Presets `agy-sub` (default **Parked-MCP** persistent `agy acp --stdio` session + pure-stdlib loopback
+HTTP MCP server exposing FreeHand's `bash` tool; `engine="replay"` opt-in/fallback), `codex-sub`
+(ChatGPT subscription via `codex exec`), `claude-sub`, `grok-sub`, `cursor-sub`, `dsh-sub`, and
+`copilot-acp` (`copilot --acp --stdio` Replay; honors `FREEHAND_COPILOT_ACP_COMMAND`,
+`HERMES_COPILOT_ACP_COMMAND`, and `COPILOT_CLI_PATH`) let FreeHand reuse already-authenticated local CLIs
+with zero API keys. API-key env vars are stripped from child CLI processes while preserving host proxy
+settings and adding `NO_PROXY`/`no_proxy` for `127.0.0.1,localhost`.
 
 ```sh
-freehand provider add local-agy --preset agy-sub --model gemini-4-neon-low --use
+freehand provider add local-agy --preset agy-sub --model gemini-4-neon --effort low --engine parked-mcp --use
 freehand provider test local-agy --json
 freehand provider add local-codex --preset codex-sub --use
 freehand provider test local-codex --json

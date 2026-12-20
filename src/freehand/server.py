@@ -1284,12 +1284,13 @@ class Handler(BaseHTTPRequestHandler):
     def bridge_chat_completions(self, data: dict[str, Any]) -> None:
         from freehand.assistant import sub_bridge
 
-        try:
-            model_name, text, tool_calls, prompt_chars = sub_bridge.execute_chat_completions(data)
-        except sub_bridge.BridgeError as exc:
-            self.json({"error": {"message": str(exc), "type": exc.code, "code": exc.code}}, exc.status)
-            return
+        req_headers = dict(self.headers)
         if data.get("stream") is True:
+            try:
+                _model_name, sse_iter = sub_bridge.stream_chat_completions(data, headers=req_headers)
+            except sub_bridge.BridgeError as exc:
+                self.json({"error": {"message": str(exc), "type": exc.code, "code": exc.code}}, exc.status)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1297,11 +1298,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            for chunk in sub_bridge.iter_completion_sse(model_name, text, tool_calls, prompt_chars=prompt_chars):
+            for chunk in sse_iter:
                 self.wfile.write(chunk)
-            self.wfile.flush()
+                self.wfile.flush()
             return
-        self.json(sub_bridge.build_completion_payload(model_name, text, tool_calls, prompt_chars=prompt_chars))
+        try:
+            res = sub_bridge.execute_chat_completions_rich(data, headers=req_headers)
+        except sub_bridge.BridgeError as exc:
+            self.json({"error": {"message": str(exc), "type": exc.code, "code": exc.code}}, exc.status)
+            return
+        self.json(
+            sub_bridge.build_completion_payload(
+                res["model"],
+                res["text"],
+                res["tool_calls"],
+                prompt_chars=res["prompt_chars"],
+                usage=res.get("usage"),
+            )
+        )
 
     def do_POST(self) -> None:
         self.hub.active = time.time()
@@ -1549,11 +1563,15 @@ class Handler(BaseHTTPRequestHandler):
             from freehand.assistant.providers import ProviderError, ProviderNotFoundError
             name = str(data.get("name") or data.get("profile") or "").strip()
             model = str(data.get("model") or "").strip() or None
+            effort = str(data["effort"]).strip() if "effort" in data and data.get("effort") is not None else None
+            engine = str(data["engine"]).strip() if "engine" in data and data.get("engine") is not None else None
             try:
                 bridge_url = f"{hub.url}/api/bridge/v1" if hub.url else ""
                 profile, overrides = hub.providers.use_profile(
                     name,
                     model=model,
+                    effort=effort,
+                    engine=engine,
                     bridge_url=bridge_url,
                     bridge_token=hub.token if bridge_url else "",
                 )
@@ -1837,6 +1855,7 @@ def make_server(
 
     def close_workbench() -> None:
         sub_bridge.clear_active_hub_bridge(bridge_base)
+        sub_bridge.shutdown_subscription_bridge()
         hub.scheduler.shutdown()
         hub.workers.shutdown()
         if hub.gateway is not None:

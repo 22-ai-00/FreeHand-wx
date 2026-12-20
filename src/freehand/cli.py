@@ -1710,7 +1710,12 @@ def cmd_provider(args: argparse.Namespace) -> int:
             key_info = p.get("api_key_masked") or (
                 f"env:{p['api_key_env']}" if p.get("api_key_env") else p.get("auth")
             )
-            print(f"  {mark} {p['name']}  [{p['protocol']}]  model={p.get('model') or '(unset)'}  "
+            extra_fields = ""
+            if p.get("effort"):
+                extra_fields += f"  effort={p['effort']}"
+            if p.get("engine"):
+                extra_fields += f"  engine={p['engine']}"
+            print(f"  {mark} {p['name']}  [{p['protocol']}]  model={p.get('model') or '(unset)'}{extra_fields}  "
                   f"base={p.get('api_base') or '(default)'}  ({key_info})")
         return 0
 
@@ -1731,15 +1736,22 @@ def cmd_provider(args: argparse.Namespace) -> int:
                 api_key=raw_key,
                 api_key_env=args.api_key_env or "",
                 auth=args.auth or "",
+                effort=getattr(args, "effort", "") or "",
+                engine=getattr(args, "engine", "") or "",
                 activate=bool(args.use),
             )
             hot: dict[str, Any] | None = None
             if args.use:
                 try:
-                    hot = discover_hub().request("/api/assistant/providers/use", {
+                    use_payload: dict[str, Any] = {
                         "name": prof["name"],
                         "model": args.model or "",
-                    })
+                    }
+                    if getattr(args, "effort", ""):
+                        use_payload["effort"] = args.effort
+                    if getattr(args, "engine", ""):
+                        use_payload["engine"] = args.engine
+                    hot = discover_hub().request("/api/assistant/providers/use", use_payload)
                 except AttachError:
                     hot = None
             out = {"ok": True, "profile": prof}
@@ -1766,13 +1778,20 @@ def cmd_provider(args: argparse.Namespace) -> int:
             return 0 if res.get("ok") else 1
 
         if action == "use":
-            prof, _ov = store.use_profile(args.name, model=args.model)
+            eff_arg = getattr(args, "effort", None)
+            eng_arg = getattr(args, "engine", None)
+            prof, _ov = store.use_profile(args.name, model=args.model, effort=eff_arg, engine=eng_arg)
             hot = None
             try:
-                hot = discover_hub().request("/api/assistant/providers/use", {
+                use_payload = {
                     "name": prof["name"],
                     "model": args.model or "",
-                })
+                }
+                if eff_arg is not None:
+                    use_payload["effort"] = eff_arg
+                if eng_arg is not None:
+                    use_payload["engine"] = eng_arg
+                hot = discover_hub().request("/api/assistant/providers/use", use_payload)
             except AttachError:
                 hot = None
             out = {"ok": True, "profile": prof}
@@ -1803,6 +1822,95 @@ def cmd_provider(args: argparse.Namespace) -> int:
 
     print(f"Unknown provider action {action!r}", file=sys.stderr)
     return 2
+
+
+def cmd_auth(args: argparse.Namespace) -> int:
+    """Interactive authentication status, login, and logout for local subscription CLIs and API providers."""
+    from freehand.assistant import auth_wizard
+
+    action = getattr(args, "action", None) or "status"
+    as_json = bool(getattr(args, "json", False))
+    if action == "status":
+        data = auth_wizard.get_auth_status(getattr(args, "provider", None))
+        if as_json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            print(auth_wizard.format_auth_status(data, use_color=sys.stdout.isatty()))
+        return 0 if data.get("ok") else 1
+    if action == "login":
+        res = auth_wizard.run_interactive_login(
+            args.provider,
+            no_browser=bool(getattr(args, "no_browser", False)),
+            force=bool(getattr(args, "force", False)),
+            model=str(getattr(args, "model", "") or ""),
+            effort=str(getattr(args, "effort", "") or ""),
+            engine=str(getattr(args, "engine", "") or ""),
+            profile_name=str(getattr(args, "profile", "") or ""),
+            activate=not bool(getattr(args, "no_activate", False)),
+            interactive=sys.stdin.isatty() and not as_json,
+        )
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif not res.get("ok"):
+            print(str(res.get("error") or "Login failed."), file=sys.stderr)
+        return 0 if res.get("ok") else 1
+    if action == "logout":
+        res = auth_wizard.run_logout(
+            args.provider,
+            yes=bool(getattr(args, "yes", False)),
+        )
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif not res.get("ok"):
+            print(str(res.get("error") or "Logout failed."), file=sys.stderr)
+        return 0 if res.get("ok") else 1
+    print(f"Unknown auth action {action!r}", file=sys.stderr)
+    return 2
+
+
+def cmd_model(args: argparse.Namespace) -> int:
+    """Hermes-style interactive or non-interactive model and subscription engine selector."""
+    from freehand.assistant import auth_wizard
+
+    as_json = bool(getattr(args, "json", False))
+    res = auth_wizard.run_model_picker(
+        provider=str(getattr(args, "provider", "") or ""),
+        model=str(getattr(args, "model", "") or ""),
+        effort=str(getattr(args, "effort", "") or ""),
+        engine=str(getattr(args, "engine", "") or ""),
+        profile_name=str(getattr(args, "profile", "") or ""),
+        refresh=bool(getattr(args, "refresh", False)),
+        list_only=bool(getattr(args, "list", False)),
+    )
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif getattr(args, "list", False):
+        print(auth_wizard.format_auth_status(res, use_color=sys.stdout.isatty()))
+    elif res.get("ok"):
+        prof = res.get("profile") or {}
+        extras: list[str] = []
+        if prof.get("effort"):
+            extras.append(f"effort={prof['effort']}")
+        if prof.get("engine"):
+            extras.append(f"engine={prof['engine']}")
+        tail = f" ({', '.join(extras)})" if extras else ""
+        hot = res.get("hub") or {}
+        hot_tag = " [hot-switched live session]" if hot.get("hot_switched") else ""
+        print(f"Active model profile: {prof.get('name')} -> {prof.get('model')}{tail}{hot_tag}")
+    else:
+        print(str(res.get("error") or "Model selection cancelled."), file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Interactive setup wizard chaining model, channels, and daemon sections."""
+    from freehand.assistant import auth_wizard
+
+    res = auth_wizard.run_setup_wizard(getattr(args, "section", None))
+    if not res.get("ok"):
+        print(str(res.get("error") or "Setup failed."), file=sys.stderr)
+        return 1
+    return 0
 
 
 def cmd_home(args: argparse.Namespace) -> int:
@@ -3107,6 +3215,8 @@ def main(argv: list[str] | None = None) -> int:
     pvp.add_argument("--api-key-env", default="")
     pvp.add_argument("--api-key-stdin", action="store_true", help="read API key from stdin (never argv)")
     pvp.add_argument("--auth", default="")
+    pvp.add_argument("--effort", default="")
+    pvp.add_argument("--engine", default="", choices=["", "parked-mcp", "replay"])
     pvp.add_argument("--use", action="store_true", help="activate and hot-switch live session")
     pvp.add_argument("--json", action="store_true")
     pvp = pv.add_parser("test", help="test connectivity for a provider profile")
@@ -3117,10 +3227,45 @@ def main(argv: list[str] | None = None) -> int:
     pvp = pv.add_parser("use", help="activate a provider profile and hot-switch live canonical session")
     pvp.add_argument("name")
     pvp.add_argument("--model", default=None)
+    pvp.add_argument("--effort", default=None)
+    pvp.add_argument("--engine", default=None, choices=["", "parked-mcp", "replay"])
     pvp.add_argument("--json", action="store_true")
     pvp = pv.add_parser("remove", help="remove a configured provider profile")
     pvp.add_argument("name")
     pvp.add_argument("--json", action="store_true")
+    p = sub.add_parser("auth", help="manage interactive subscription CLI and API-key authentication")
+    p.set_defaults(func=cmd_auth)
+    au = p.add_subparsers(dest="action")
+    aup = au.add_parser("status", help="show redacted login status across subscription CLIs and API providers")
+    aup.add_argument("provider", nargs="?", default=None)
+    aup.add_argument("--json", action="store_true")
+    aup = au.add_parser("login", help="run official interactive login and bind the provider profile")
+    aup.add_argument("provider")
+    aup.add_argument("--no-browser", action="store_true")
+    aup.add_argument("--force", action="store_true")
+    aup.add_argument("--model", default="")
+    aup.add_argument("--effort", default="")
+    aup.add_argument("--engine", default="", choices=["", "parked-mcp", "replay"])
+    aup.add_argument("--profile", default="")
+    aup.add_argument("--no-activate", action="store_true")
+    aup.add_argument("--json", action="store_true")
+    aup = au.add_parser("logout", help="sign out from a subscription CLI or remove a stored API-key profile")
+    aup.add_argument("provider")
+    aup.add_argument("-y", "--yes", action="store_true")
+    aup.add_argument("--json", action="store_true")
+    p = sub.add_parser("model", help="interactive model and subscription engine picker (Hermes-style)")
+    p.add_argument("--provider", default="")
+    p.add_argument("--model", default="")
+    p.add_argument("--effort", default="")
+    p.add_argument("--engine", default="", choices=["", "parked-mcp", "replay"])
+    p.add_argument("--profile", default="")
+    p.add_argument("--refresh", action="store_true", help="bypass model catalog TTL cache")
+    p.add_argument("--list", action="store_true", help="list providers and auth status non-interactively")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_model)
+    p = sub.add_parser("setup", help="interactive setup wizard for model, channels, and daemon")
+    p.add_argument("section", nargs="?", default=None, choices=["model", "channels", "daemon"])
+    p.set_defaults(func=cmd_setup)
     p = sub.add_parser("cron", help="manage persistent schedules, triggers, pre-filters, and autonomous budget")
     p.set_defaults(func=cmd_cron)
     cr = p.add_subparsers(dest="action")
