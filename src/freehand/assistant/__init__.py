@@ -50,7 +50,10 @@ from freehand.assistant.home import (
     workers_db_path,
     workspace_dir,
 )
+from freehand.assistant import sub_bridge
 from freehand.assistant.ideas import IdeaStore
+from freehand.assistant.learning import compute_learning_scorecard, format_learning_scorecard
+from freehand.assistant.portable import doctor_home, export_home, import_home, teach_export, teach_import
 from freehand.assistant.providers import ProviderStore
 from freehand.assistant.recall import build_recall_context, strip_recalled_memory
 from freehand.assistant.rolling import RollingConfig
@@ -79,19 +82,24 @@ __all__ = [
     "budget_db_path",
     "build_recall_context",
     "channels_config_path",
+    "compute_learning_scorecard",
     "cron_cli_command",
     "daemon_config_path",
+    "doctor_home",
     "ensure_bin_on_path",
     "ensure_canonical_session",
     "ensure_daemon_config",
     "episodes_db_path",
     "epochs_dir",
     "existing_assistant_skills_dir",
+    "export_home",
     "format_host_capabilities",
+    "format_learning_scorecard",
     "gateway_cli_command",
     "get_canonical_session_id",
     "ideas_cli_command",
     "ideas_db_path",
+    "import_home",
     "is_canonical_session",
     "is_gateway_session",
     "journal_dir",
@@ -112,6 +120,9 @@ __all__ = [
     "skills_dir",
     "state_path",
     "strip_recalled_memory",
+    "sub_bridge",
+    "teach_export",
+    "teach_import",
     "topics_dir",
     "worker_cli_command",
     "workers_db_path",

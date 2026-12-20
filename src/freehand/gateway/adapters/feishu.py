@@ -9,11 +9,16 @@ import asyncio
 import inspect
 import io
 import json
+import mimetypes
+import os
 import re
+import shlex
+import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 from freehand.gateway.base import ReconnectLoop
@@ -28,6 +33,44 @@ _MARKDOWN_RE = re.compile(
     r"(```|`[^`\n]+`|^\s{0,3}#{1,6}\s+|^\s*(?:[-*+]|\d+\.)\s+|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?://|^\s*>\s+)",
     re.MULTILINE,
 )
+
+
+def transcribe_audio_file(
+    path: Path,
+    *,
+    cmd_template: str | None = None,
+    timeout: float = 60.0,
+) -> str:
+    """Optionally transcribe a local audio file via `FREEHAND_AUDIO_TRANSCRIBE_CMD` (shell=False)."""
+    template = os.environ.get("FREEHAND_AUDIO_TRANSCRIBE_CMD", "") if cmd_template is None else cmd_template
+    template = str(template or "").strip()
+    if not template:
+        return ""
+    try:
+        tokens = shlex.split(template)
+    except ValueError:
+        return ""
+    if not tokens:
+        return ""
+    path_str = str(path)
+    if any("{path}" in tok for tok in tokens):
+        argv = [tok.replace("{path}", path_str) for tok in tokens]
+    else:
+        argv = [*tokens, path_str]
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(timeout)),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
 
 
 def has_markdown_formatting(text: str) -> bool:
@@ -201,12 +244,21 @@ def parse_feishu_event(
         key = str(payload.get("image_key") or "")
         if key:
             attachments.append(Attachment(kind="image", name=f"{key}.png", mime="image/png", url=key))
-    elif msg_type in ("file", "audio", "media"):
+    elif msg_type == "audio":
         key = str(payload.get("file_key") or "")
-        name = str(payload.get("file_name") or key or msg_type)
-        kind = "audio" if msg_type == "audio" else "file"
+        name = str(payload.get("file_name") or (f"{key}.opus" if key else "audio.opus"))
         if key:
-            attachments.append(Attachment(kind=kind, name=name, url=key))
+            attachments.append(Attachment(kind="audio", name=name, mime="audio/opus", url=key))
+    elif msg_type == "media":
+        key = str(payload.get("file_key") or "")
+        name = str(payload.get("file_name") or (f"{key}.mp4" if key else "media.mp4"))
+        if key:
+            attachments.append(Attachment(kind="file", name=name, mime="video/mp4", url=key))
+    elif msg_type == "file":
+        key = str(payload.get("file_key") or "")
+        name = str(payload.get("file_name") or key or "file")
+        if key:
+            attachments.append(Attachment(kind="file", name=name, url=key))
     else:
         text = f"[{msg_type} message]"
 
@@ -443,24 +495,49 @@ class FeishuAdapter(PlatformAdapter):
         return st
 
     def _download_resource(self, message_id: str, attachment: Attachment) -> None:
-        if not attachment.url or not message_id or self._client is None:
+        if not attachment.url or not message_id:
+            return
+        rtype = "image" if attachment.kind == "image" else "file"
+        if self._client is not None:
+            try:
+                lark = self._load_lark()
+                req = (
+                    lark.api.im.v1.GetMessageResourceRequest.builder()
+                    .message_id(message_id)
+                    .file_key(attachment.url)
+                    .type(rtype)
+                    .build()
+                )
+                resp = self._client.im.v1.message_resource.get(req)
+                if resp.success() and resp.file is not None:
+                    data = resp.file.read()
+                    if isinstance(data, bytes):
+                        attachment.data = data
+                        attachment.size = len(data)
+                        return
+            except Exception:  # noqa: BLE001
+                pass
+        if not (self.app_id and self.app_secret):
             return
         try:
-            lark = self._load_lark()
-            rtype = "image" if attachment.kind == "image" else "file"
-            req = (
-                lark.api.im.v1.GetMessageResourceRequest.builder()
-                .message_id(message_id)
-                .file_key(attachment.url)
-                .type(rtype)
-                .build()
-            )
-            resp = self._client.im.v1.message_resource.get(req)
-            if resp.success() and resp.file is not None:
-                data = resp.file.read()
-                if isinstance(data, bytes):
-                    attachment.data = data
-                    attachment.size = len(data)
+            token = self.get_tenant_access_token()
+            url = f"{self._base_url()}/open-apis/im/v1/messages/{message_id}/resources/{attachment.url}?type={rtype}"
+            http_req = urllib.request.Request(url, method="GET", headers={"Authorization": f"Bearer {token}"})
+            with self._opener(http_req, timeout=20.0) as resp:
+                data = resp.read()
+                ctype = ""
+                hdrs = getattr(resp, "headers", None)
+                if hdrs is not None and hasattr(hdrs, "get"):
+                    ctype = str(hdrs.get("Content-Type") or "").split(";")[0].strip()
+            if isinstance(data, bytes) and data:
+                attachment.data = data
+                attachment.size = len(data)
+                if ctype:
+                    attachment.mime = ctype
+                    if "." not in attachment.name:
+                        ext = mimetypes.guess_extension(ctype) or ""
+                        if ext:
+                            attachment.name = f"{attachment.name}{ext}"
         except Exception:  # noqa: BLE001
             pass
 

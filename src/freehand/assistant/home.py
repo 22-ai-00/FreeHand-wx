@@ -172,6 +172,10 @@ Slack, DingTalk, Email), configure it directly through the CLI — never echo ra
      `printf '%s' "$KEY" | freehand provider add <name> --protocol openai-chat --base-url <url>`
      `  --model <m> --api-key-stdin --use --json`
    - Or reference an env var: `freehand provider add grok --preset grok --api-key-env XAI_API_KEY --use --json`
+   - Or switch to a local coding-tool subscription bridge (zero API key; uses the tool's own login):
+     presets are `agy-sub`, `codex-sub`, `claude-sub`, `grok-sub`, `cursor-sub`, and `dsh-sub`.
+     Example: `freehand provider add local-agy --preset agy-sub --model gemini-4-neon-low --use --json`
+     or `freehand provider add local-codex --preset codex-sub --use --json`.
    - Test & hot-switch: `freehand provider test <name> --json` and `freehand provider use <name> [--model <m>] --json`
 2. **Messaging channels (`~/.ray-fh/channels.json`, `0600`) & live hot-reload**:
    - Add/update a channel and reload without restarting the daemon:
@@ -1322,6 +1326,127 @@ def _readonly_providers_summary(hub: Any = None) -> dict[str, Any]:
         return store.readonly_summary()
     root = _resolve_home_path()
     return asst_providers.readonly_summary(home_root=root)
+
+
+def get_proactive_prefs(home_root: Path | None = None) -> dict[str, Any]:
+    """Strictly read-only lookup of pending_mentions, nudge_cooldown_factor, and quiet_until in assistant.json."""
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    data = _read_json(root / "assistant.json")
+    raw_mentions = data.get("pending_mentions")
+    mentions = [dict(m) for m in raw_mentions if isinstance(m, dict)] if isinstance(raw_mentions, list) else []
+    try:
+        factor = max(1.0, min(8.0, float(data.get("nudge_cooldown_factor") or 1.0)))
+    except (TypeError, ValueError):
+        factor = 1.0
+    try:
+        quiet_until = max(0.0, float(data.get("quiet_until") or 0.0))
+    except (TypeError, ValueError):
+        quiet_until = 0.0
+    return {
+        "pending_mentions": mentions,
+        "nudge_cooldown_factor": factor,
+        "quiet_until": quiet_until,
+    }
+
+
+def queue_pending_mention(
+    note: str,
+    *,
+    source: str = "manual",
+    home_root: Path | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Queue a concise 1-line '顺口提' note in assistant.json (zero new DBs) for the next substantive turn."""
+    clean = " ".join(str(note or "").split())[:240]
+    if not clean:
+        raise ValueError("Mention note must not be empty.")
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    target = root / "assistant.json"
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _LOCK:
+        data = _read_json(target)
+        raw = data.get("pending_mentions")
+        items = [dict(m) for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []
+        entry = {
+            "id": f"m_{uuid.uuid4().hex[:8]}",
+            "text": clean,
+            "source": str(source or "manual")[:60],
+            "created_at": ts,
+            "delivered": False,
+        }
+        items.append(entry)
+        # Keep the queue compact by retaining undelivered items plus a tiny tail of delivered ones.
+        if len(items) > 30:
+            undel = [m for m in items if not m.get("delivered")]
+            deliv = [m for m in items if m.get("delivered")][-10:]
+            items = (deliv + undel)[-30:]
+        data["pending_mentions"] = items
+        data["updated"] = ts
+        atomic_write_json(target, data, mode=0o600)
+    return entry
+
+
+def consume_next_mention(
+    *,
+    home_root: Path | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Return and mark delivered the oldest undelivered pending mention (read-only when none exist)."""
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    target = root / "assistant.json"
+    if not target.is_file():
+        return None
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _LOCK:
+        data = _read_json(target)
+        raw = data.get("pending_mentions")
+        if not isinstance(raw, list) or not raw:
+            return None
+        for idx, item in enumerate(raw):
+            if isinstance(item, dict) and not item.get("delivered") and str(item.get("text") or "").strip():
+                updated = {**item, "delivered": True, "delivered_at": ts}
+                new_list = list(raw)
+                new_list[idx] = updated
+                data["pending_mentions"] = new_list
+                data["updated"] = ts
+                atomic_write_json(target, data, mode=0o600)
+                return updated
+    return None
+
+
+def set_quiet_mode(
+    hours: float = 24.0,
+    *,
+    widen_factor: float = 2.0,
+    home_root: Path | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Adjust quiet_until and nudge_cooldown_factor inside assistant.json (hours<=0 clears quiet mode)."""
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    target = root / "assistant.json"
+    ts = time.time() if now_ts is None else float(now_ts)
+    hrs = float(hours)
+    with _LOCK:
+        data = _read_json(target)
+        if hrs <= 0:
+            data["quiet_until"] = 0.0
+            data["nudge_cooldown_factor"] = 1.0
+        else:
+            try:
+                cur_factor = max(1.0, float(data.get("nudge_cooldown_factor") or 1.0))
+            except (TypeError, ValueError):
+                cur_factor = 1.0
+            new_factor = min(8.0, round(cur_factor * max(1.0, float(widen_factor)), 2))
+            data["quiet_until"] = max(float(data.get("quiet_until") or 0.0), ts + hrs * 3600.0)
+            data["nudge_cooldown_factor"] = new_factor
+        data["updated"] = ts
+        atomic_write_json(target, data, mode=0o600)
+        return {
+            "quiet_until": float(data["quiet_until"]),
+            "nudge_cooldown_factor": float(data["nudge_cooldown_factor"]),
+            "active": float(data["quiet_until"]) > ts,
+            "quiet_until_iso": _iso_utc(data["quiet_until"]) if data["quiet_until"] > 0 else "",
+        }
 
 
 def assistant_info(hub: Any = None) -> dict[str, Any]:

@@ -22,6 +22,8 @@ HELP_TEXT = (
     "- `/cron [list|run <id>|pause <id>|resume <id>|del <id>|budget]` — manage schedules and daily budget\n"
     "- `/rsi [list|status|run <hypothesis>|promote <id>|reject <id>|veto]` — manage code-level RSI experiments\n"
     "- `/veto-code [--dry-run]` — revert the latest promoted RSI code commit and restart cleanly\n"
+    "- `/learning [days]` — read-only growth scorecard over existing DBs and Git history\n"
+    "- `/quiet [hours|off]` — pause/widen proactive nudges (`off` clears quiet mode)\n"
     "- `/bind <path|canonical>` — bind a group chat to a directory or the canonical session\n"
     "- `/unbind` — remove the group chat binding"
 )
@@ -416,6 +418,27 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         return _handle_rsi(manager, rest)
     if cmd == "/veto-code":
         return _handle_veto_code(manager, rest)
+    if cmd == "/learning":
+        from freehand.assistant import learning as learning_mod
+        tok = rest.split()[0] if rest.split() else "30"
+        days = int(tok) if tok.isdigit() and int(tok) > 0 else 30
+        return learning_mod.format_learning_scorecard(learning_mod.compute_learning_scorecard(days=days))
+    if cmd == "/quiet":
+        arg = rest.strip().lower()
+        if arg in ("off", "clear", "0", "resume"):
+            res = assistant_home.set_quiet_mode(0.0)
+            return f"Quiet mode cleared (cooldown factor reset to {res['nudge_cooldown_factor']:g}x)."
+        hours = 24.0
+        if arg:
+            try:
+                hours = float(arg)
+            except ValueError:
+                return "Usage: `/quiet [hours|off]`"
+        res = assistant_home.set_quiet_mode(hours=hours)
+        return (
+            f"Quiet mode enabled until {res['quiet_until_iso']} "
+            f"(proactive cooldown factor: {res['nudge_cooldown_factor']:g}x)."
+        )
     if cmd == "/stop":
         controller = manager.peek_controller(msg)
         if controller is None or not controller.busy:
@@ -455,7 +478,14 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         if candidate_prof in known_profiles:
             try:
                 chosen_model = model_part.strip() or None if sep else None
-                prof, overrides = store.use_profile(candidate_prof, model=chosen_model)
+                hub_url = str(getattr(manager.hub, "url", "") or "").rstrip("/")
+                hub_token = str(getattr(manager.hub, "token", "") or "")
+                prof, overrides = store.use_profile(
+                    candidate_prof,
+                    model=chosen_model,
+                    bridge_url=f"{hub_url}/api/bridge/v1" if hub_url else "",
+                    bridge_token=hub_token if hub_url else "",
+                )
                 res = controller.apply_provider_profile(overrides)
             except Exception as exc:  # noqa: BLE001
                 return f"Could not switch provider profile: {exc}"

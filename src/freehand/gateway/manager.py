@@ -33,6 +33,9 @@ KNOWN_PLATFORMS = ("local", *_EXTERNAL_PLATFORMS)
 
 _IMAGE_REF_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_QUIET_PHRASE_RE = re.compile(
+    r"(?i)(别打扰|少推送|不要推送|太频繁|别老发|少发点|quiet down|stop nudging|fewer notifications)"
+)
 PROGRESS_INTERVAL_S = 3.0
 _PROACTIVE_SOURCES = ("worker-handback:", "schedule:", "reflection:")
 
@@ -548,7 +551,24 @@ class GatewayManager:
         self.store.update_binding_session(msg.platform, msg.chat_id, controller.dir.name)
         return controller
 
-    def _prepare_attachments(self, attachments: list[Attachment]) -> tuple[list[tuple[str, bytes]], list[str]]:
+    @staticmethod
+    def _save_attachment_bytes(target_dir: Path, name: str, data: bytes) -> Path:
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        filename = f"{int(time.time())}-{uuid.uuid4().hex[:6]}-{_sanitize_filename(name)}"
+        target = target_dir / filename
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        return target
+
+    def _prepare_attachments(
+        self,
+        attachments: list[Attachment],
+        *,
+        session_dir: Path | None = None,
+    ) -> tuple[list[tuple[str, bytes]], list[str]]:
+        from freehand.gateway.adapters import feishu as feishu_mod
+
         images: list[tuple[str, bytes]] = []
         notes: list[str] = []
         for att in attachments:
@@ -556,16 +576,28 @@ class GatewayManager:
                 if att.path:
                     notes.append(f"[Attached file: {att.path}]")
                 continue
-            is_image = att.kind == "image" or att.mime.lower().startswith("image/")
+            mime_low = att.mime.lower()
+            is_image = att.kind == "image" or mime_low.startswith("image/")
+            is_audio = att.kind == "audio" or mime_low.startswith("audio/")
             if is_image and len(images) < IMAGES_MAX:
-                images.append((_sanitize_filename(att.name), att.data))
+                safe_name = _sanitize_filename(att.name)
+                images.append((safe_name, att.data))
+                if session_dir is not None:
+                    saved = self._save_attachment_bytes(session_dir / "attachments", safe_name, att.data)
+                    notes.append(f"[Attached image saved to: {saved}]")
                 continue
-            target_dir = assistant_home.attachments_dir()
-            filename = f"{int(time.time())}-{uuid.uuid4().hex[:6]}-{_sanitize_filename(att.name)}"
-            target = target_dir / filename
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(att.data)
+            if is_audio:
+                target_dir = (session_dir / "attachments") if session_dir is not None else (
+                    assistant_home.attachments_dir()
+                )
+                target = self._save_attachment_bytes(target_dir, att.name, att.data)
+                transcript = feishu_mod.transcribe_audio_file(target)
+                if transcript:
+                    notes.append(f"[Audio attachment saved to: {target}]\n[Audio transcript]: {transcript}")
+                else:
+                    notes.append(f"[Audio attachment saved to: {target} — inspect or transcribe via bash]")
+                continue
+            target = self._save_attachment_bytes(assistant_home.attachments_dir(), att.name, att.data)
             notes.append(f"[Attached file saved to: {target}]")
         return images, notes
 
@@ -610,8 +642,13 @@ class GatewayManager:
             self._send_reply(adapter, msg, hint)
             return {"status": "unbound", "async": False}
 
-        images, file_notes = self._prepare_attachments(msg.attachments)
+        images, file_notes = self._prepare_attachments(msg.attachments, session_dir=controller.dir)
         text = msg.text.strip()
+        if text and _QUIET_PHRASE_RE.search(text):
+            try:
+                assistant_home.set_quiet_mode(hours=12.0, widen_factor=1.5)
+            except OSError:
+                pass
         if file_notes:
             text = (text + "\n\n" if text else "") + "\n".join(file_notes)
         if not text and not images:

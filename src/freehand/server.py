@@ -267,7 +267,17 @@ class Hub:
     def ensure_assistant_session(self, *, reset: bool = False) -> Controller:
         """Open (or rotate) the single canonical persistent assistant session hosted on this Hub."""
         from freehand.assistant import home as assistant_home
-        d = assistant_home.ensure_canonical_session(reset=reset)
+        from freehand.assistant import providers as asst_providers
+
+        overrides = None
+        if self.url:
+            ov = asst_providers.active_profile_overrides(
+                bridge_url=f"{self.url}/api/bridge/v1",
+                bridge_token=self.token,
+            )
+            if ov.get("profile_auth") == "subscription_bridge":
+                overrides = ov
+        d = assistant_home.ensure_canonical_session(overrides=overrides, reset=reset)
         return self.controller(d.name)
 
     def assistant_summary(self) -> dict[str, Any]:
@@ -1039,6 +1049,15 @@ class Handler(BaseHTTPRequestHandler):
             if query.get("detect") == "1":
                 payload["detected"] = asst_providers.detect_host_providers(probe_local=query.get("probe", "1") != "0")
             self.json(payload)
+        elif parts == ["api", "assistant", "learning"]:
+            from freehand.assistant import learning as learning_mod
+            raw_days = str(query.get("days") or "30").strip()
+            days = int(raw_days) if raw_days.isdigit() else 30
+            self.json(learning_mod.compute_learning_scorecard(days=days))
+        elif parts == ["api", "bridge", "v1", "models"]:
+            from freehand.assistant import sub_bridge
+            discover = query.get("discover", "1") != "0"
+            self.json({"object": "list", "data": sub_bridge.list_bridge_models(discover=discover)})
         elif parts == ["api", "assistant", "rsi"]:
             from freehand.assistant.rsi import RsiError
             raw_limit = query.get("limit") or "30"
@@ -1262,6 +1281,28 @@ class Handler(BaseHTTPRequestHandler):
                 if inbox.put in c.listeners:
                     c.listeners.remove(inbox.put)
 
+    def bridge_chat_completions(self, data: dict[str, Any]) -> None:
+        from freehand.assistant import sub_bridge
+
+        try:
+            model_name, text, tool_calls, prompt_chars = sub_bridge.execute_chat_completions(data)
+        except sub_bridge.BridgeError as exc:
+            self.json({"error": {"message": str(exc), "type": exc.code, "code": exc.code}}, exc.status)
+            return
+        if data.get("stream") is True:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            for chunk in sub_bridge.iter_completion_sse(model_name, text, tool_calls, prompt_chars=prompt_chars):
+                self.wfile.write(chunk)
+            self.wfile.flush()
+            return
+        self.json(sub_bridge.build_completion_payload(model_name, text, tool_calls, prompt_chars=prompt_chars))
+
     def do_POST(self) -> None:
         self.hub.active = time.time()
         raw_path = urllib.parse.urlsplit(self.path).path
@@ -1270,8 +1311,20 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.json({"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
             return
+        parts = [p for p in raw_path.split("/") if p]
+        if parts == ["api", "bridge", "v1", "chat", "completions"]:
+            try:
+                self.bridge_chat_completions(self.body())
+            except ApiError as exc:
+                self.close_connection = True
+                self.json(exc.payload, exc.status)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:  # noqa: BLE001
+                self.json({"error": {"message": f"{type(exc).__name__}: {exc}", "code": "CLI_FAILED"}}, 502)
+            return
         try:
-            self.json(self.post([p for p in raw_path.split("/") if p], self.body()))
+            self.json(self.post(parts, self.body()))
         except ApiError as exc:
             if exc.status in (400, 413):              # perhaps refused before the body was read: as above
                 self.close_connection = True
@@ -1497,7 +1550,13 @@ class Handler(BaseHTTPRequestHandler):
             name = str(data.get("name") or data.get("profile") or "").strip()
             model = str(data.get("model") or "").strip() or None
             try:
-                profile, overrides = hub.providers.use_profile(name, model=model)
+                bridge_url = f"{hub.url}/api/bridge/v1" if hub.url else ""
+                profile, overrides = hub.providers.use_profile(
+                    name,
+                    model=model,
+                    bridge_url=bridge_url,
+                    bridge_token=hub.token if bridge_url else "",
+                )
             except ProviderNotFoundError as exc:
                 raise ApiError(404, str(exc), code="not_found") from None
             except ProviderError as exc:
@@ -1758,6 +1817,9 @@ def make_server(
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
     hub.url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    from freehand.assistant import sub_bridge
+    bridge_base = f"{hub.url}/api/bridge/v1"
+    sub_bridge.set_active_hub_bridge(bridge_base, hub.token)
     server_url = address(httpd, hub)
     hub_state_path = auth.home() / "hub.json"
     try:
@@ -1774,6 +1836,7 @@ def make_server(
     close = httpd.server_close
 
     def close_workbench() -> None:
+        sub_bridge.clear_active_hub_bridge(bridge_base)
         hub.scheduler.shutdown()
         hub.workers.shutdown()
         if hub.gateway is not None:

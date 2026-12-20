@@ -150,6 +150,25 @@ freehand provider remove custom-gw
 
 In gateway chats, use `/providers` and `/model [profile|profile:model|model]`.
 
+### Local Coding-Tool Subscription Bridge (`/api/bridge/v1/*`)
+
+Presets `agy-sub` (ACP v1 stdio), `codex-sub` (ChatGPT subscription via `codex exec`), `claude-sub`,
+`grok-sub`, `cursor-sub`, and `dsh-sub` let FreeHand reuse already-authenticated local CLIs with zero
+API keys. API-key env vars are stripped from child CLI processes, tool calls bridge cleanly via fenced
+`freehand-tool-call` blocks into OpenAI `tool_calls`, and the Hub exposes authenticated loopback routes
+`GET /api/bridge/v1/models` and `POST /api/bridge/v1/chat/completions` (JSON + SSE):
+
+```sh
+freehand provider add local-agy --preset agy-sub --model gemini-4-neon-low --use
+freehand provider test local-agy --json
+freehand provider add local-codex --preset codex-sub --use
+freehand provider test local-codex --json
+```
+
+Inbound Feishu `audio` / `image` / `file` attachments save cleanly with local file paths attached to the
+inbound prompt. Set `FREEHAND_AUDIO_TRANSCRIBE_CMD` (e.g. a local Whisper command supporting `{path}`) to
+auto-transcribe inbound audio.
+
 Security is default-deny in Python before any LLM call:
 
 - Unknown DM senders receive a short-lived one-time pairing code (`freehand gateway approve <CODE>`).
@@ -372,4 +391,30 @@ freehand rsi veto
 
 In gateway chats, use `/rsi`, `/rsi run <hypothesis>`, `/rsi promote <id>`, `/rsi reject <id>`, `/rsi veto`,
 or `/veto-code`.
+
+---
+
+## 12. Portable Home, Provenance Sharing, Growth Scorecard & Quiet Mode
+
+Zero new SQLite databases — every command below reuses the existing stores and `assistant.json`:
+
+```sh
+# Export/import assistant home (hot SQLite VACUUM INTO backups + SHA-256 manifest, zero secrets)
+freehand home export ~/ray-backup.tar.gz --json
+freehand home import ~/ray-backup.tar.gz --home ~/.ray-fh-restored --json
+freehand home doctor --json
+
+# Export/import skills and topics with provenance checksums & conflict guards (/veto reverts cleanly)
+freehand teach export ~/my-skills.tar.gz --skills self-config --topics my-topic --json
+freehand teach import ~/my-skills.tar.gz --json          # dry-run validation
+freehand teach import ~/my-skills.tar.gz --apply --json  # apply + Git snapshot
+
+# Read-only growth scorecard (also `/learning [days]` and GET /api/assistant/learning)
+freehand learning --days 30 --json
+
+# Queue a single-surface '顺口提' note or pause/widen proactive nudges (also `/quiet [hours|off]`)
+freehand proactive mention "Follow up on the weekly digest format"
+freehand notify "Low-urgency note" --mention
+freehand proactive quiet 24
+```
 

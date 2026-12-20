@@ -238,7 +238,29 @@ def _scan_map_entries(map_path: Path) -> dict[str, dict[str, Any]]:
     return entries
 
 
-def _recall_topics(home_root: Path, tokens: list[str]) -> list[str]:
+def _char_ngrams(text: str) -> set[str]:
+    """Return character bigrams and trigrams over NFKC-lowercased stripped text for fuzzy fallback recall."""
+    compact = re.sub(r"[\s.,!?;:~`'\"()\[\]{}<>/\\|@#$%^&*+=_\-。，！？；：～、（）【】《》“”‘’]+", "", _norm(text))
+    if len(compact) < 2:
+        return set()
+    grams: set[str] = set()
+    for i in range(len(compact) - 1):
+        grams.add(compact[i:i + 2])
+    for i in range(len(compact) - 2):
+        grams.add(compact[i:i + 3])
+    return grams
+
+
+def _jaccard_overlap(q_grams: set[str], doc_grams: set[str]) -> tuple[float, int]:
+    if not q_grams or not doc_grams:
+        return 0.0, 0
+    inter = len(q_grams & doc_grams)
+    if inter == 0:
+        return 0.0, 0
+    return inter / len(q_grams | doc_grams), inter
+
+
+def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> list[str]:
     """Read-only topic + 1-hop [[link]] associative recall across topics/*.md and MAP.md."""
     topics_map: dict[str, dict[str, Any]] = {}
     map_entries = _scan_map_entries(home_root / "MAP.md")
@@ -262,6 +284,7 @@ def _recall_topics(home_root: Path, tokens: list[str]) -> list[str]:
         return []
 
     scored: list[tuple[float, str, dict[str, Any]]] = []
+    matched_slugs: set[str] = set()
     for slug, info in topics_map.items():
         header_norm = _norm(f"{slug} {info['title']}")
         body_norm = _norm(info["body"])
@@ -274,6 +297,22 @@ def _recall_topics(home_root: Path, tokens: list[str]) -> list[str]:
             continue
         score = len(header_hits) * 2.0 + len(body_hits)
         scored.append((score, slug, info))
+        matched_slugs.add(slug)
+
+    if len(scored) < MAX_TOPIC_MATCHES and query:
+        q_grams = _char_ngrams(strip_recalled_memory(query))
+        if len(q_grams) >= 2:
+            fuzzy: list[tuple[float, str, dict[str, Any]]] = []
+            for slug, info in topics_map.items():
+                if slug in matched_slugs:
+                    continue
+                d_grams = _char_ngrams(f"{slug} {info['title']} {info['body'][:600]}")
+                jac, inter = _jaccard_overlap(q_grams, d_grams)
+                if jac >= 0.08 and inter >= 2:
+                    fuzzy.append((jac, slug, info))
+            fuzzy.sort(key=lambda item: (-item[0], item[1]))
+            scored.extend(fuzzy[: MAX_TOPIC_MATCHES - len(scored)])
+
     if not scored:
         return []
 
@@ -351,11 +390,33 @@ def _recall_episodes(
         combined = overlap * 0.65 + bm25_norm * 0.20 + recency * 0.15
         ranked.append((combined, row))
 
-    if not ranked:
-        return []
     ranked.sort(key=lambda item: (-item[0], -float(item[1].get("timestamp") or 0.0)))
+    kept_rows: list[dict[str, Any]] = [row for _score, row in ranked[:max_items]]
+
+    if len(kept_rows) < max_items:
+        q_grams = _char_ngrams(strip_recalled_memory(query))
+        if len(q_grams) >= 2:
+            seen_ids = set(excluded_ids) | {int(r["id"]) for r in kept_rows}
+            try:
+                recent_rows = store.recent(limit=40)
+            except Exception:  # noqa: BLE001
+                recent_rows = []
+            fuzzy: list[tuple[float, dict[str, Any]]] = []
+            for row in recent_rows:
+                rid = int(row["id"])
+                if rid in seen_ids:
+                    continue
+                hay = f"{row.get('user_text', '')}\n{row.get('assistant_text', '')}"
+                jac, inter = _jaccard_overlap(q_grams, _char_ngrams(hay))
+                if jac >= 0.08 and inter >= 2:
+                    fuzzy.append((jac, row))
+            fuzzy.sort(key=lambda item: (-item[0], -float(item[1].get("timestamp") or 0.0)))
+            kept_rows.extend(row for _sc, row in fuzzy[: max_items - len(kept_rows)])
+
+    if not kept_rows:
+        return []
     lines: list[str] = []
-    for _score, row in ranked[:max_items]:
+    for row in kept_rows:
         date_tag = str(row.get("iso_time") or "")[:10] or "past"
         u_snip = _clip_line(row.get("user_text") or "", 140)
         a_snip = _clip_line(row.get("assistant_text") or "", 160)
@@ -381,6 +442,7 @@ def build_recall_context(
     exclude_recent_turns: int | None = None,
     active_turns: int | None = None,
     now_ts: float | None = None,
+    consume_mention: bool = False,
 ) -> str:
     """Return a compact <recalled-memory>...</recalled-memory> block or '' when nothing relevant matches."""
     root = Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
@@ -397,7 +459,13 @@ def build_recall_context(
     excl = cfg.exclude_recent_turns if exclude_recent_turns is None else max(0, int(exclude_recent_turns))
     ts = time.time() if now_ts is None else float(now_ts)
 
-    topic_lines = _recall_topics(root, tokens)
+    mention_lines: list[str] = []
+    if consume_mention:
+        mention = assistant_home.consume_next_mention(home_root=root, now_ts=ts)
+        if mention and str(mention.get("text") or "").strip():
+            mention_lines.append(f"- [顺口提] {_clip_line(str(mention['text']), 220)}")
+
+    topic_lines = _recall_topics(root, tokens, query=query)
     episode_lines = _recall_episodes(
         target_db,
         query,
@@ -408,7 +476,7 @@ def build_recall_context(
         active_turns=active_turns,
         now_ts=ts,
     )
-    candidate_lines = topic_lines + episode_lines
+    candidate_lines = mention_lines + topic_lines + episode_lines
     if not candidate_lines:
         return ""
 

@@ -51,11 +51,14 @@
   - 默认拒绝陌生人，硬编码 Owner 配对与群聊隔离（在进入 LLM 前完成鉴权）。
 - **统一模型与编程工具订阅管理（`~/.ray-fh/providers.json`，`0600`）**：
   - 内置 `openai` / `chatgpt` / `codex` / `copilot` / `anthropic` / `claude` / `grok` / `xai` / `deepseek` /
-    `openrouter` / `ollama` / `custom` / `proxy` 预设，支持任意 OpenAI / Anthropic 兼容第三方地址与本地代理。
-  - `freehand provider detect` 只读探测本机已登录的 OAuth、编程工具 CLI/配置（`codex`、`claude`、`agy`、`dsh`、
-    `ollama`）、环境变量与本地代理端口（绝不打印原始密钥）。
-  - 通过 `--api-key-stdin` 安全录入，支持 `freehand provider test` 实测延迟、`freehand provider use` 或网关
-    `/model <profile>` **热切换当前主会话，无需重启守护进程**。
+    `openrouter` / `ollama` / `custom` / `proxy` 预设，并内置**本地编程工具订阅桥接**
+    （`agy-sub` / `codex-sub` / `claude-sub` / `grok-sub` / `cursor-sub` / `dsh-sub`）：通过 Hub
+    `/api/bridge/v1/*` 回环接口与 `freehand-tool-call` 协议桥接直接复用本机已登录订阅（零 API Key、
+    子进程剥离 API Key 环境变量）。
+  - `freehand provider detect` 只读探测本机已登录的 OAuth、编程工具 CLI/订阅就绪状态（`codex`、`claude`、
+    `agy`、`grok`、`cursor-agent`、`dsh`、`ollama`）、环境变量与本地代理端口（绝不打印原始密钥）。
+  - 通过 `--api-key-stdin` 安全录入，支持 `freehand provider test` 实测延迟/订阅就绪、`freehand provider use`
+    或网关 `/model <profile>` **热切换当前主会话，无需重启守护进程**。
 - **像人类一样的单一统一上下文**：
   - 只有一个主生命流（`主生命流 · Ray`），用 Git 版本化的 **`MAP.md` + `topics/<slug>.md` + `[[topic-slug]]`** 对事项分类并建立逻辑关系（依赖、关联、延续自、启发）。
   - **每轮自动情景召回（prompt-cache 安全）**：无损 SQLite FTS5 中文+英文情景库 `episodes.sqlite` + **1 跳 `[[link]]` 主题联想召回**，仅附加在当前输入消息前，绝不篡改历史前缀，写入情景库前自动剥离 `<recalled-memory>` 防止递归污染。
@@ -214,6 +217,8 @@ freehand web                             # 打开浏览器工作台（点击顶�
 | 模型与订阅 | `freehand provider detect\|list\|add\|test\|use\|remove` | `/providers`, `/model [profile]` |
 | 网关与热重载 | `freehand gateway allow\|approve\|bind\|add-channel\|remove-channel\|reload` | `/bind`, `/unbind`, `/new`, `/stop` |
 | 记忆与回滚 | `freehand memory search\|recent\|history\|veto\|rollover` | `/veto`, `/rollover` |
+| 便携迁移与分享 | `freehand home export\|import\|doctor` · `freehand teach export\|import` | — |
+| 成长评分与降噪 | `freehand learning [--days 30]` · `freehand proactive mention\|quiet\|list` | `/learning`, `/quiet` |
 | 后台 Worker | `freehand worker spawn\|list\|status\|result\|send\|cancel` | `/workers` |
 | 调度与心跳 | `freehand cron add\|list\|run\|budget\|install-living` | `/cron`, `/cron budget` |
 | 想法与反思 | `freehand ideas add\|list\|done` · `freehand reflect --tier light\|daily\|weekly` | — |

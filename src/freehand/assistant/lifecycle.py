@@ -237,6 +237,7 @@ def prepare_turn_recall(controller: Any, text: str, *, source: str = "") -> str:
             text,
             session_id=controller.dir.name,
             active_turns=active_turns,
+            consume_mention=True,
         )
     except Exception:  # noqa: BLE001  (recall must never break a user turn)
         return ""

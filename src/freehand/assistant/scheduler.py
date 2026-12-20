@@ -620,7 +620,20 @@ def check_idle_explore(home_root: Path | None = None, *, now_ts: float | None = 
     from freehand.assistant import ideas as ideas_mod
 
     root = Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
-    bud = budget_mod.readonly_status(root / "budget.sqlite", now_ts=now_ts)
+    now = time.time() if now_ts is None else float(now_ts)
+    prefs = assistant_home.get_proactive_prefs(root)
+    quiet_until = float(prefs.get("quiet_until") or 0.0)
+    if quiet_until > now:
+        return 1
+    factor = float(prefs.get("nudge_cooldown_factor") or 1.0)
+    if factor > 1.0:
+        scheds = readonly_list(root / "schedules.sqlite")
+        for s in scheds:
+            if s.get("name") == "idle-explore" and s.get("last_run_at"):
+                if (now - float(s["last_run_at"])) < (1800.0 * factor):
+                    return 1
+                break
+    bud = budget_mod.readonly_status(root / "budget.sqlite", now_ts=now)
     if bud.get("tripped") or bud.get("wind_down"):
         return 1
     open_ideas = ideas_mod.readonly_list(root / "ideas.sqlite", status="open", limit=1)
@@ -1015,7 +1028,8 @@ class SchedulerManager:
             f"- Update its status/notes via `{ideas_cli} update <id> --status exploring` or `done <id>`.\n"
             "- Record genuinely durable insights in `MEMORY.md` / `topics/` / `MAP.md` (`[[links]]`).\n"
             f"- ONLY call `{notify_cli} \"...\"` if you produce a concrete, high-value result worth "
-            "interrupting the owner; otherwise finish quietly."
+            "interrupting the owner; for low-urgency notes, queue a single-surface mention with "
+            f"`{notify_cli} \"...\" --mention` instead."
         )
         specs = (
             (

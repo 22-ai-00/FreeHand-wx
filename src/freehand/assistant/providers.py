@@ -126,6 +126,60 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "default_model": "",
         "label": "Local compatible proxy",
     },
+    "agy-sub": {
+        "protocol": runtime_providers.CHAT,
+        "api_base": "",
+        "api_key_env": None,
+        "auth": "subscription_bridge",
+        "backend": "agy-sub",
+        "default_model": "agy-sub/default",
+        "label": "Antigravity CLI subscription bridge (ACP)",
+    },
+    "codex-sub": {
+        "protocol": runtime_providers.CHAT,
+        "api_base": "",
+        "api_key_env": None,
+        "auth": "subscription_bridge",
+        "backend": "codex-sub",
+        "default_model": "codex-sub/default",
+        "label": "Codex CLI ChatGPT subscription bridge",
+    },
+    "claude-sub": {
+        "protocol": runtime_providers.CHAT,
+        "api_base": "",
+        "api_key_env": None,
+        "auth": "subscription_bridge",
+        "backend": "claude-sub",
+        "default_model": "claude-sub/default",
+        "label": "Claude Code CLI subscription bridge",
+    },
+    "grok-sub": {
+        "protocol": runtime_providers.CHAT,
+        "api_base": "",
+        "api_key_env": None,
+        "auth": "subscription_bridge",
+        "backend": "grok-sub",
+        "default_model": "grok-sub/default",
+        "label": "Grok Build CLI subscription bridge",
+    },
+    "cursor-sub": {
+        "protocol": runtime_providers.CHAT,
+        "api_base": "",
+        "api_key_env": None,
+        "auth": "subscription_bridge",
+        "backend": "cursor-sub",
+        "default_model": "cursor-sub/default",
+        "label": "Cursor Agent CLI subscription bridge",
+    },
+    "dsh-sub": {
+        "protocol": runtime_providers.CHAT,
+        "api_base": "",
+        "api_key_env": None,
+        "auth": "subscription_bridge",
+        "backend": "dsh-sub",
+        "default_model": "dsh-sub/default",
+        "label": "DeepSeek Harness CLI bridge",
+    },
 }
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9]+")
@@ -206,6 +260,7 @@ def _redact_profile(name: str, raw: dict[str, Any], active: str) -> dict[str, An
         "protocol": str(raw.get("protocol") or runtime_providers.CHAT),
         "api_base": str(raw.get("api_base") or ""),
         "auth": str(raw.get("auth") or "auto"),
+        "backend": str(raw.get("backend") or ""),
         "model": str(raw.get("model") or ""),
         "models": list(raw.get("models") or []),
         "api_key_env": key_env,
@@ -225,9 +280,54 @@ def _sync_key_to_auth(env_name: str, raw_key: str | None) -> None:
         pass
 
 
-def profile_to_overrides(name: str, raw: dict[str, Any], *, model: str | None = None) -> dict[str, Any]:
+def _normalize_bridge_model(backend: str, model: str) -> str:
+    cleaned = str(model or "").strip()
+    if not cleaned:
+        return f"{backend}/default"
+    if "/" in cleaned:
+        return cleaned
+    return f"{backend}/{cleaned}"
+
+
+def profile_to_overrides(
+    name: str,
+    raw: dict[str, Any],
+    *,
+    model: str | None = None,
+    bridge_url: str = "",
+    bridge_token: str = "",
+    start_bridge: bool = True,
+) -> dict[str, Any]:
     """Translate a stored profile dict into FreeHand session config overrides (never exposes raw keys)."""
     proto = str(raw.get("protocol") or runtime_providers.CHAT)
+    auth_mode = str(raw.get("auth") or "").strip()
+    if auth_mode == "subscription_bridge":
+        from freehand.assistant import sub_bridge
+
+        backend = str(raw.get("backend") or raw.get("preset") or "").strip().lower()
+        chosen_raw = str(model if model is not None else (raw.get("model") or "")).strip()
+        if not backend and "/" in chosen_raw:
+            backend = chosen_raw.partition("/")[0].strip().lower()
+        if backend not in sub_bridge.SUBSCRIPTION_BACKENDS:
+            raise ProviderError(f"Profile {name!r} has unknown subscription backend {backend!r}.")
+        eff_model = _normalize_bridge_model(backend, chosen_raw)
+        url, token = sub_bridge.resolve_bridge_endpoint(
+            bridge_url=bridge_url,
+            bridge_token=bridge_token,
+            start_ephemeral=start_bridge,
+        )
+        # Keep the loopback bridge bearer token strictly in process memory (never written to auth.json).
+        os.environ[sub_bridge.BRIDGE_TOKEN_ENV] = token
+        return {
+            "provider": runtime_providers.CHAT,
+            "profile_name": name,
+            "profile_auth": "subscription_bridge",
+            "api_base": url,
+            "model": eff_model,
+            # runtime/agent.py reads `api_key_env` only when session auth is "auto" or "api_key".
+            "auth": "api_key",
+            "api_key_env": sub_bridge.BRIDGE_TOKEN_ENV,
+        }
     out: dict[str, Any] = {"provider": proto, "profile_name": name}
     api_base = str(raw.get("api_base") or "").strip()
     if api_base:
@@ -235,7 +335,6 @@ def profile_to_overrides(name: str, raw: dict[str, Any], *, model: str | None = 
     chosen_model = str(model if model is not None else (raw.get("model") or "")).strip()
     if chosen_model:
         out["model"] = chosen_model
-    auth_mode = str(raw.get("auth") or "").strip()
     if auth_mode:
         out["auth"] = auth_mode
     key_env = str(raw.get("api_key_env") or "").strip()
@@ -325,7 +424,29 @@ class ProviderStore:
             eff_key_env = str(p_defaults["api_key_env"])
 
         eff_auth = str(auth or p_defaults.get("auth") or ("api_key" if (clean_key or eff_key_env) else "auto")).strip()
-        if eff_proto == runtime_providers.CHAT and not eff_base:
+        eff_backend = str(p_defaults.get("backend") or "").strip()
+        if eff_auth == "subscription_bridge":
+            from freehand.assistant import sub_bridge
+
+            if not eff_backend:
+                if preset_key in sub_bridge.SUBSCRIPTION_BACKENDS:
+                    eff_backend = preset_key
+                elif "/" in eff_model:
+                    eff_backend, _ = sub_bridge.parse_bridge_model(eff_model)
+            if eff_backend not in sub_bridge.SUBSCRIPTION_BACKENDS:
+                choices = ", ".join(sub_bridge.SUBSCRIPTION_BACKENDS)
+                raise ProviderError(
+                    f"subscription_bridge profile {prof_name!r} needs a valid backend ({choices})."
+                )
+            eff_proto = runtime_providers.CHAT
+            eff_base = ""
+            eff_key_env = ""
+            clean_key = ""
+            eff_model = _normalize_bridge_model(eff_backend, eff_model)
+            eff_models = [_normalize_bridge_model(eff_backend, m) for m in eff_models]
+            if eff_model not in eff_models:
+                eff_models.insert(0, eff_model)
+        elif eff_proto == runtime_providers.CHAT and not eff_base:
             raise ProviderError(f"Profile {prof_name!r} with protocol 'openai-chat' requires --base-url.")
 
         record: dict[str, Any] = {
@@ -338,6 +459,8 @@ class ProviderStore:
             "api_key_env": eff_key_env,
             "updated_at": time.time(),
         }
+        if eff_backend:
+            record["backend"] = eff_backend
         if clean_key:
             record["api_key"] = clean_key
 
@@ -396,7 +519,14 @@ class ProviderStore:
             ]
         return items
 
-    def use_profile(self, name: str, *, model: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    def use_profile(
+        self,
+        name: str,
+        *,
+        model: str | None = None,
+        bridge_url: str = "",
+        bridge_token: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Activate *name* (and optional default model override); returns (redacted_profile, session_overrides)."""
         prof_name = _normalize_name(name)
         with self._lock:
@@ -406,6 +536,10 @@ class ProviderStore:
                 raise ProviderNotFoundError(f"No provider profile named {prof_name!r}.")
             if model is not None and str(model).strip():
                 chosen = str(model).strip()
+                if str(raw.get("auth") or "") == "subscription_bridge":
+                    backend = str(raw.get("backend") or raw.get("preset") or "").strip().lower()
+                    if backend:
+                        chosen = _normalize_bridge_model(backend, chosen)
                 raw = dict(raw)
                 raw["model"] = chosen
                 models = list(raw.get("models") or [])
@@ -416,7 +550,13 @@ class ProviderStore:
                 data["profiles"][prof_name] = raw
             data["active"] = prof_name
             self._save(data)
-        overrides = profile_to_overrides(prof_name, raw, model=model)
+        overrides = profile_to_overrides(
+            prof_name,
+            raw,
+            model=raw.get("model") if model is not None and str(model).strip() else model,
+            bridge_url=bridge_url,
+            bridge_token=bridge_token,
+        )
         return _redact_profile(prof_name, raw, prof_name), overrides
 
     def readonly_summary(self) -> dict[str, Any]:
@@ -450,7 +590,12 @@ def readonly_summary(path: Path | None = None, *, home_root: Path | None = None)
     }
 
 
-def active_profile_overrides(home_root: Path | None = None) -> dict[str, Any]:
+def active_profile_overrides(
+    home_root: Path | None = None,
+    *,
+    bridge_url: str = "",
+    bridge_token: str = "",
+) -> dict[str, Any]:
     """Read-only lookup of the active profile's session overrides (returns {} if absent)."""
     target = _resolve_path(home_root=home_root)
     if not target.is_file():
@@ -466,7 +611,7 @@ def active_profile_overrides(home_root: Path | None = None) -> dict[str, Any]:
     prof = profiles.get(active)
     if not active or not isinstance(prof, dict):
         return {}
-    return profile_to_overrides(active, prof)
+    return profile_to_overrides(active, prof, bridge_url=bridge_url, bridge_token=bridge_token)
 
 
 def _probe_loopback(url: str, *, timeout: float = 0.5) -> dict[str, Any]:
@@ -519,8 +664,34 @@ def detect_host_providers(home_root: Path | None = None, *, probe_local: bool = 
         "settings_present": claude_settings.is_file(),
         "env_keys": claude_env_names,
     }
-    for tool in ("agy", "dsh", "ollama"):
+    for tool in ("agy", "grok", "cursor-agent", "dsh", "ollama"):
         coding_tools[tool] = {"cli": bool(shutil.which(tool))}
+
+    readiness: dict[str, Any] = {
+        "codex_chatgpt_logged_in": False,
+        "agy_models_available": 0,
+        "grok_authenticated": False,
+        "claude_cli": bool(coding_tools["claude"]["cli"]),
+        "cursor_agent_cli": bool(coding_tools["cursor-agent"]["cli"]),
+        "dsh_cli": bool(coding_tools["dsh"]["cli"]),
+    }
+    if probe_local:
+        from freehand.assistant import sub_bridge
+
+        if coding_tools["codex"]["cli"]:
+            c_info = sub_bridge.check_codex_auth(timeout=4.0)
+            coding_tools["codex"]["chatgpt_logged_in"] = bool(c_info.get("chatgpt_logged_in"))
+            readiness["codex_chatgpt_logged_in"] = bool(c_info.get("chatgpt_logged_in"))
+        if coding_tools["agy"]["cli"]:
+            a_info = sub_bridge.discover_agy_models(timeout=4.0, use_cache=True)
+            models = list(a_info.get("models") or [])
+            coding_tools["agy"]["models_available"] = len(models)
+            coding_tools["agy"]["models_sample"] = models[:8]
+            readiness["agy_models_available"] = len(models)
+        if coding_tools["grok"]["cli"]:
+            g_info = sub_bridge.probe_grok_auth(timeout=4.0)
+            coding_tools["grok"]["authenticated"] = bool(g_info.get("authenticated"))
+            readiness["grok_authenticated"] = bool(g_info.get("authenticated"))
 
     env_vars_present = [name for name in _ENV_CANDIDATES if os.environ.get(name)]
     local_endpoints: dict[str, Any] = {}
@@ -530,6 +701,7 @@ def detect_host_providers(home_root: Path | None = None, *, probe_local: bool = 
     return {
         "native_auth": native,
         "coding_tools": coding_tools,
+        "subscription_readiness": readiness,
         "env_vars_present": env_vars_present,
         "local_endpoints": local_endpoints,
         "configured_profiles": readonly_summary(home_root=home_root),
@@ -563,6 +735,18 @@ def test_profile(
     chosen_model = str(model or raw.get("model") or "").strip()
     token = _resolve_profile_secret(raw["name"], raw)
     t0 = time.monotonic()
+
+    if str(raw.get("auth") or "") == "subscription_bridge":
+        from freehand.assistant import sub_bridge
+
+        backend = str(raw.get("backend") or raw.get("preset") or "").strip().lower()
+        target_model = chosen_model or f"{backend}/default"
+        return sub_bridge.test_subscription_backend(
+            backend,
+            model=target_model,
+            profile=raw["name"],
+            timeout=timeout,
+        )
 
     if proto == runtime_providers.COPILOT:
         from freehand.runtime import copilot

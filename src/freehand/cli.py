@@ -1622,10 +1622,25 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
 
 def cmd_notify(args: argparse.Namespace) -> int:
-    """Deliver a proactive message to the owner's paired DM(s) through the running Hub."""
+    """Deliver a proactive message to the owner's paired DM(s), or queue a single-surface mention."""
+    from freehand.assistant import home as assistant_home
     from freehand.attach import AttachError, discover_hub
 
     as_json = bool(getattr(args, "json", False))
+    if getattr(args, "mention", False):
+        try:
+            entry = assistant_home.queue_pending_mention(
+                args.message,
+                source=str(getattr(args, "source", "") or "notify"),
+            )
+        except ValueError as exc:
+            print(json.dumps({"queued": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps({"queued": True, "mention": entry}, indent=2, ensure_ascii=False))
+        else:
+            print(f"Queued pending mention {entry['id']}: {entry['text']}")
+        return 0
     channel = str(getattr(args, "channel", "") or getattr(args, "platform", "") or "auto")
     try:
         client = discover_hub()
@@ -1669,6 +1684,12 @@ def cmd_provider(args: argparse.Namespace) -> int:
               f"saved_keys={nat['saved_api_key_names']}")
         for tool, info in data["coding_tools"].items():
             print(f"  {tool}: {info}")
+        sr = data.get("subscription_readiness") or {}
+        if sr:
+            print(f"Subscription readiness: codex_chatgpt={sr.get('codex_chatgpt_logged_in')}, "
+                  f"agy_models={sr.get('agy_models_available')}, grok_auth={sr.get('grok_authenticated')}, "
+                  f"claude_cli={sr.get('claude_cli')}, cursor_cli={sr.get('cursor_agent_cli')}, "
+                  f"dsh_cli={sr.get('dsh_cli')}")
         print(f"Env vars present: {', '.join(data['env_vars_present']) or 'none'}")
         for label, ep in data["local_endpoints"].items():
             print(f"  local {label}: reachable={ep['reachable']} (status={ep['status']}) {ep['url']}")
@@ -1737,7 +1758,9 @@ def cmd_provider(args: argparse.Namespace) -> int:
             if as_json:
                 print(json.dumps(res, indent=2, ensure_ascii=False))
             elif res.get("ok"):
-                print(f"OK: {res['profile']} [{res['protocol']}] HTTP {res['http_status']} ({res['latency_ms']}ms)")
+                extra = f" — {res['detail']}" if res.get("detail") else ""
+                print(f"OK: {res['profile']} [{res['protocol']}] HTTP {res['http_status']} "
+                      f"({res['latency_ms']}ms){extra}")
             else:
                 print(f"FAIL: {res['profile']} HTTP {res['http_status']} — {res.get('error')}", file=sys.stderr)
             return 0 if res.get("ok") else 1
@@ -1780,6 +1803,142 @@ def cmd_provider(args: argparse.Namespace) -> int:
 
     print(f"Unknown provider action {action!r}", file=sys.stderr)
     return 2
+
+
+def cmd_home(args: argparse.Namespace) -> int:
+    """Export, import, or health-check the portable assistant home (zero secrets exported)."""
+    from freehand.assistant import portable
+
+    action = getattr(args, "action", None) or "doctor"
+    as_json = bool(getattr(args, "json", False))
+    home_root = Path(args.home).expanduser() if getattr(args, "home", None) else None
+    try:
+        if action == "export":
+            res = portable.export_home(args.dest, home_root=home_root)
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(f"Exported {res['file_count']} file(s) to {res['dest']} "
+                      f"(DBs: {', '.join(res['databases']) or 'none'}).")
+            return 0
+        if action == "import":
+            res = portable.import_home(args.src, home_root=home_root, force=bool(args.force))
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(f"Imported {res['restored_count']} file(s) into {res['home']}.")
+                for item in res.get("missing_credentials") or []:
+                    print(f"  Missing {item['item']}: {item['action']}")
+            return 0
+        res = portable.doctor_home(home_root=home_root)
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            status = "OK" if res.get("ok") else "ISSUES"
+            print(f"Home doctor [{status}]: {res['home']} (exists={res['exists']}, "
+                  f"git={res['git'].get('commits', 0)} commits, dbs={len(res['databases'])})")
+            for issue in res.get("issues") or []:
+                print(f"  - {issue}")
+        return 0 if res.get("ok") else 1
+    except portable.PortableError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+        return 1
+
+
+def cmd_teach(args: argparse.Namespace) -> int:
+    """Export or import provenance-tracked skills and topics bundles."""
+    from freehand.assistant import portable
+
+    action = getattr(args, "action", None) or ""
+    as_json = bool(getattr(args, "json", False))
+    home_root = Path(args.home).expanduser() if getattr(args, "home", None) else None
+    try:
+        if action == "export":
+            skills = [s.strip() for s in str(args.skills or "").split(",") if s.strip()]
+            topics = [t.strip() for t in str(args.topics or "").split(",") if t.strip()]
+            res = portable.teach_export(
+                args.dest,
+                skills=skills,
+                topics=topics,
+                home_root=home_root,
+                source=str(args.source or ""),
+            )
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(f"Exported teach bundle to {res['dest']} "
+                      f"(skills={res['skills']}, topics={res['topics']}).")
+            return 0
+        if action == "import":
+            res = portable.teach_import(args.src, apply=bool(args.apply), home_root=home_root)
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                mode = "Applied" if res["applied"] else "Preview"
+                print(f"{mode}: ready_skills={res['ready_skills']}, ready_topics={res['ready_topics']}, "
+                      f"conflicts={res['conflicts']}")
+            return 0
+    except portable.PortableError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+        return 1
+    print(f"Unknown teach action {action!r}", file=sys.stderr)
+    return 2
+
+
+def cmd_learning(args: argparse.Namespace) -> int:
+    """Display read-only growth scorecard aggregated over existing DBs and Git history."""
+    from freehand.assistant import learning as learning_mod
+
+    home_root = Path(args.home).expanduser() if getattr(args, "home", None) else None
+    report = learning_mod.compute_learning_scorecard(days=int(args.days), home_root=home_root)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(learning_mod.format_learning_scorecard(report))
+    return 0
+
+
+def cmd_proactive(args: argparse.Namespace) -> int:
+    """Manage pending single-surface mentions ('顺口提') and quiet cooldown in assistant.json."""
+    from freehand.assistant import home as assistant_home
+
+    action = getattr(args, "action", None) or "list"
+    as_json = bool(getattr(args, "json", False))
+    home_root = Path(args.home).expanduser() if getattr(args, "home", None) else None
+    if action == "mention":
+        try:
+            entry = assistant_home.queue_pending_mention(
+                args.note,
+                source=str(getattr(args, "source", "") or "manual"),
+                home_root=home_root,
+            )
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps({"ok": True, "mention": entry}, indent=2, ensure_ascii=False))
+        else:
+            print(f"Queued mention {entry['id']}: {entry['text']}")
+        return 0
+    if action == "quiet":
+        res = assistant_home.set_quiet_mode(hours=float(args.hours), home_root=home_root)
+        if as_json:
+            print(json.dumps({"ok": True, **res}, indent=2, ensure_ascii=False))
+        elif res["active"]:
+            print(f"Quiet until {res['quiet_until_iso']} (cooldown={res['nudge_cooldown_factor']:g}x).")
+        else:
+            print(f"Quiet mode cleared (cooldown={res['nudge_cooldown_factor']:g}x).")
+        return 0
+    prefs = assistant_home.get_proactive_prefs(home_root)
+    if as_json:
+        print(json.dumps(prefs, indent=2, ensure_ascii=False))
+    else:
+        pending = [m for m in prefs["pending_mentions"] if not m.get("delivered")]
+        print(f"Cooldown factor: {prefs['nudge_cooldown_factor']:g}x | "
+              f"Quiet until: {prefs['quiet_until'] or 'off'} | Pending mentions: {len(pending)}")
+        for m in pending:
+            print(f"  - [{m.get('id')}] {m.get('text')}")
+    return 0
 
 
 def cmd_cron(args: argparse.Namespace) -> int:
@@ -2875,8 +3034,61 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--platform", default="")
     p.add_argument("--chat", default="")
     p.add_argument("--subject", default="", help="optional email subject")
+    p.add_argument("--mention", action="store_true",
+                   help="queue as a single-surface '顺口提' note in assistant.json instead of pushing")
+    p.add_argument("--source", default="notify", help="source label when using --mention")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_notify)
+    p = sub.add_parser("home", help="export, import, or health-check the portable assistant home")
+    p.set_defaults(func=cmd_home)
+    hm = p.add_subparsers(dest="action")
+    hmp = hm.add_parser("export", help="export knowledge, skills, bin, and hot SQLite backups (no secrets)")
+    hmp.add_argument("dest")
+    hmp.add_argument("--home", default=None)
+    hmp.add_argument("--json", action="store_true")
+    hmp = hm.add_parser("import", help="verify SHA-256 manifest and restore an exported home bundle")
+    hmp.add_argument("src")
+    hmp.add_argument("--home", default=None)
+    hmp.add_argument("--force", action="store_true")
+    hmp.add_argument("--json", action="store_true")
+    hmp = hm.add_parser("doctor", help="read-only integrity and permission check on assistant home")
+    hmp.add_argument("--home", default=None)
+    hmp.add_argument("--json", action="store_true")
+    p = sub.add_parser("teach", help="export or import provenance-tracked skills and topics bundles")
+    p.set_defaults(func=cmd_teach)
+    tc = p.add_subparsers(dest="action")
+    tcp = tc.add_parser("export", help="export selected skills and/or topics with provenance checksums")
+    tcp.add_argument("dest")
+    tcp.add_argument("--skills", default="")
+    tcp.add_argument("--topics", default="")
+    tcp.add_argument("--source", default="")
+    tcp.add_argument("--home", default=None)
+    tcp.add_argument("--json", action="store_true")
+    tcp = tc.add_parser("import", help="validate and optionally import a teach bundle")
+    tcp.add_argument("src")
+    tcp.add_argument("--apply", action="store_true")
+    tcp.add_argument("--home", default=None)
+    tcp.add_argument("--json", action="store_true")
+    p = sub.add_parser("learning", help="read-only growth scorecard over existing DBs and Git history")
+    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--home", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_learning)
+    p = sub.add_parser("proactive", help="manage pending mentions ('顺口提') and quiet cooldown")
+    p.set_defaults(func=cmd_proactive)
+    pr = p.add_subparsers(dest="action")
+    prp = pr.add_parser("mention", help="queue a 1-line note surfaced once on the next substantive turn")
+    prp.add_argument("note")
+    prp.add_argument("--source", default="manual")
+    prp.add_argument("--home", default=None)
+    prp.add_argument("--json", action="store_true")
+    prp = pr.add_parser("list", help="list proactive preferences and pending mentions")
+    prp.add_argument("--home", default=None)
+    prp.add_argument("--json", action="store_true")
+    prp = pr.add_parser("quiet", help="enable quiet mode for N hours (0 clears quiet mode)")
+    prp.add_argument("hours", nargs="?", type=float, default=24.0)
+    prp.add_argument("--home", default=None)
+    prp.add_argument("--json", action="store_true")
     p = sub.add_parser("provider", help="discover, configure, test, and hot-switch model/subscription profiles")
     p.set_defaults(func=cmd_provider)
     pv = p.add_subparsers(dest="action")
