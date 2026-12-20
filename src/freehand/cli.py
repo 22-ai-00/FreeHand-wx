@@ -59,13 +59,15 @@ def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, s
     """Two direct calls: one that needs some reasoning, then one that sends its encrypted reasoning back."""
     import urllib.request
 
+    from freehand import net
+
     def call(items: list[dict[str, Any]]) -> dict[str, Any]:
         body = {"model": model, "instructions": "You are a careful assistant.", "store": False, "stream": True,
                 "reasoning": {"effort": "high"}, "include": ["reasoning.encrypted_content"], "input": items}
         req = urllib.request.Request(f"{api_base.rstrip('/')}/responses", data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
                                               "User-Agent": runtime.Agent.user_agent})
-        with urllib.request.urlopen(req, timeout=300) as resp:
+        with net.urlopen(req, timeout=300) as resp:
             return runtime.read_stream(resp)
 
     def user(text: str) -> dict[str, Any]:
@@ -1253,13 +1255,40 @@ def cmd_gateway(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if action == "service-config":
+        as_json = bool(getattr(args, "json", False))
+        no_start = bool(getattr(args, "no_start", False))
         if args.uninstall:
-            print(json.dumps(gw_service.uninstall_service(args.platform, label=args.label or ""), indent=2))
+            res = gw_service.uninstall_service(args.platform, label=args.label or "", stop=not no_start)
+            print(json.dumps(res, indent=2))
             return 0
         if args.install:
-            res = gw_service.install_service(args.platform, label=args.label or "", port=args.port)
-            print(f"Wrote {res['path']}\nEnable with:\n  {res['hint']}")
-            return 0
+            res = gw_service.install_service(
+                args.platform,
+                label=args.label or "",
+                port=args.port,
+                start=not no_start,
+            )
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+                return 0
+            print(f"Wrote {res['path']}")
+            if res.get("running"):
+                st = res.get("status") or {}
+                print(f"Service running (pid={st.get('pid')}, url={st.get('url', '')}).")
+            elif res.get("started"):
+                print("Service loaded and starting (check `freehand doctor`).")
+            elif res.get("start_error"):
+                print(
+                    f"Start failed: {res['start_error']}\nEnable manually with:\n  {res['hint']}",
+                    file=sys.stderr,
+                )
+            elif res.get("skipped_start"):
+                print(f"Skipped start ({res['skipped_start']}).\nEnable with:\n  {res['hint']}")
+            else:
+                print(f"Enable with:\n  {res['hint']}")
+            if res.get("linger_tip"):
+                print(f"Linux boot persistence tip: {res['linger_tip']}")
+            return 1 if res.get("start_error") else 0
         target = gw_service.resolve_platform(args.platform)
         if target == "macos":
             print(gw_service.render_launchd_plist(
@@ -1903,10 +1932,14 @@ def cmd_model(args: argparse.Namespace) -> int:
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
-    """Interactive setup wizard chaining model, channels, and daemon sections."""
+    """Interactive setup wizard chaining home/backup, model, channels, living presets, and daemon."""
     from freehand.assistant import auth_wizard
 
-    res = auth_wizard.run_setup_wizard(getattr(args, "section", None))
+    res = auth_wizard.run_setup_wizard(
+        getattr(args, "section", None),
+        from_backup=getattr(args, "from_backup", None),
+        force_backup=bool(getattr(args, "force", False)),
+    )
     if not res.get("ok"):
         print(str(res.get("error") or "Setup failed."), file=sys.stderr)
         return 1
@@ -1914,13 +1947,22 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_home(args: argparse.Namespace) -> int:
-    """Export, import, or health-check the portable assistant home (zero secrets exported)."""
+    """Init, export, import, or health-check the portable assistant home (zero secrets exported)."""
+    from freehand.assistant import home as assistant_home
     from freehand.assistant import portable
 
     action = getattr(args, "action", None) or "doctor"
     as_json = bool(getattr(args, "json", False))
     home_root = Path(args.home).expanduser() if getattr(args, "home", None) else None
     try:
+        if action == "init":
+            res = assistant_home.AssistantHome(home_root).ensure()
+            payload = {"ok": True, **res}
+            if as_json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                print(f"Initialized assistant home at {res['root']} (created {len(res['created'])} item(s)).")
+            return 0
         if action == "export":
             res = portable.export_home(args.dest, home_root=home_root)
             if as_json:
@@ -2690,22 +2732,34 @@ def _proxy_display(value: str) -> str:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """Offline environment and security self-check: zero API calls, zero cost."""
+    """Combined offline health report: environment, assistant home, auth, daemon, and gateway."""
     import os as _os
     import stat
 
-    from freehand import session
-    ok = True
+    from freehand import daemon, session
+    from freehand.assistant import auth_wizard, portable
+    from freehand.gateway.security import ChannelStore
 
-    def row(passed: bool | None, label: str, detail: str) -> None:
-        nonlocal ok
-        if passed is False:
-            ok = False
-        mark = "✓" if passed is True else "!" if passed is None else "✗"
-        print(f"  {mark} {label:<16} {detail}")
+    as_json = bool(getattr(args, "json", False))
+    home_root = Path(args.home).expanduser() if getattr(args, "home", None) else None
+    issues: list[str] = []
+    hints: list[str] = []
+    env_rows: list[dict[str, Any]] = []
+    env_ok = True
 
-    print(f"Freehand {__version__} doctor ({sys.platform}, Python {sys.version.split()[0]})")
-    # 1. Git (needed for /undo snapshots and @file indexing)
+    def row(passed: bool | None, label: str, detail: str, *, affects_env: bool = True) -> None:
+        nonlocal env_ok
+        if affects_env and passed is False:
+            env_ok = False
+        env_rows.append({"ok": passed, "label": label, "detail": detail})
+        if not as_json:
+            mark = "✓" if passed is True else "!" if passed is None else "✗"
+            print(f"  {mark} {label:<16} {detail}")
+
+    if not as_json:
+        print(f"Freehand {__version__} doctor ({sys.platform}, Python {sys.version.split()[0]})")
+
+    # 1. Git (needed for /undo snapshots and assistant-home versioning)
     git_bin = shutil.which("git")
     if git_bin:
         ver = subprocess.run([git_bin, "--version"], capture_output=True, text=True, timeout=5).stdout.strip()
@@ -2715,18 +2769,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # 2. Shell
     shell_bin = shutil.which("bash") or shutil.which("sh")
     row(bool(shell_bin), "shell", shell_bin or "neither bash nor sh found on PATH")
-    # 3. Credentials & private file permissions
+    # 3. Core credentials & private file permissions
     cfg = session.new_config(Path.cwd(), interactive=True)
-    prob = session.credentials_problem(cfg)
-    row(prob is None, "credentials",
-        "configured" if prob is None else "not configured — run `freehand login` or set an API key")
+    core_creds_ok = session.credentials_problem(cfg) is None
     home = auth.home()
+    file_perms: dict[str, dict[str, Any]] = {}
     for fname in ("auth.json", "web.json"):
         fp = home / fname
         if fp.exists():
             mode = stat.S_IMODE(fp.stat().st_mode)
             safe = (mode & 0o077) == 0
+            file_perms[fname] = {"mode": oct(mode), "secure_0600": safe}
             row(safe, fname, f"mode {oct(mode)}" + ("" if safe else f" (too open; run `chmod 600 {fp}`)"))
+            if not safe:
+                issues.append(f"{fname} has loose permissions {oct(mode)}.")
+                hints.append(f"chmod 600 {fp}")
     # 4. Proxy & tools
     proxies = [f"{k}={_proxy_display(_os.environ[k])}" for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
                if _os.environ.get(k)]
@@ -2740,7 +2797,148 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     parts = ", ".join(f"{k} {_fmt_bytes(v)}" for k, v in sizes.items() if v)
     detail = f"{_fmt_bytes(total)} ({parts})" if parts else "0 B (empty)"
     row(None if total > 1_000_000_000 else True, "disk", detail + (" — run `freehand gc`" if total > 1e9 else ""))
-    return 0 if ok else 1
+    if total > 1_000_000_000:
+        hints.append("freehand gc")
+
+    # 6. Auth status (strictly redacted; zero emails or secrets)
+    raw_auth = auth_wizard.get_auth_status(home_root=home_root, timeout=3.0)
+    active_profile = str(raw_auth.get("active_profile") or "")
+    creds_ok = core_creds_ok or bool(active_profile)
+    row(creds_ok, "credentials",
+        f"configured (profile={active_profile})" if active_profile
+        else ("configured" if core_creds_ok else "not configured — run `freehand setup` or `freehand model`"),
+        affects_env=False)
+    if not creds_ok:
+        issues.append("No active model provider or credentials configured.")
+        hints.append("freehand model")
+
+    ready_auth = [p["id"] for p in (raw_auth.get("providers") or []) if p.get("status") == "ready"]
+    auth_summary = f"active={active_profile or 'none'}, ready={','.join(ready_auth) or 'none'}"
+    row(True if (active_profile or ready_auth) else None, "auth", auth_summary, affects_env=False)
+
+    # 7. Assistant home doctor
+    home_doc = portable.doctor_home(home_root=home_root)
+    if home_doc.get("ok"):
+        home_detail = (
+            f"ok ({home_doc['home']}, git={home_doc['git'].get('commits', 0)} commits, "
+            f"dbs={len(home_doc['databases'])})"
+        )
+        row(True, "home", home_detail, affects_env=False)
+    else:
+        reason = "; ".join(home_doc.get("issues") or []) or "not initialized"
+        row(False, "home", f"{home_doc['home']} ({reason})", affects_env=False)
+        issues.append(f"Assistant home: {reason}")
+        hints.append("freehand home init")
+
+    # 8. Daemon status (strip any ?token= query string before printing or emitting JSON)
+    raw_daemon = daemon.status()
+    safe_daemon = dict(raw_daemon)
+    if isinstance(safe_daemon.get("url"), str) and "/?" in safe_daemon["url"]:
+        safe_daemon["url"] = safe_daemon["url"].split("/?", 1)[0]
+    raw_gw = safe_daemon.pop("gateway", None)
+    daemon_running = bool(safe_daemon.get("running"))
+    if daemon_running:
+        row(True, "daemon", f"running (pid={safe_daemon.get('pid')}, url={safe_daemon.get('url', '')})",
+            affects_env=False)
+    else:
+        row(False, "daemon", "stopped — run `freehand daemon start` or `freehand gateway service-config --install`",
+            affects_env=False)
+        issues.append("Persistent daemon is not running.")
+        hints.append("freehand gateway service-config --install")
+
+    # 9. Gateway status (redact any owner IDs such as email addresses)
+    ch_path = (home_root / "channels.json") if home_root is not None else None
+    gw_source = raw_gw if isinstance(raw_gw, dict) else {"enabled": False, **ChannelStore(ch_path).redacted_status()}
+    raw_owners = gw_source.get("owners") if isinstance(gw_source.get("owners"), dict) else {}
+    safe_owners = {str(p): len(ids) for p, ids in raw_owners.items() if isinstance(ids, list)}
+    adapters_list = [
+        {
+            "platform": str(a.get("platform") or ""),
+            "state": str(a.get("state") or ""),
+            "error": auth_wizard.redact_detail(str(a.get("error") or "")) if a.get("error") else "",
+        }
+        for a in (gw_source.get("adapters") or [])
+        if isinstance(a, dict)
+    ]
+    adapters_cfg = gw_source.get("adapters_config") if isinstance(gw_source.get("adapters_config"), dict) else {}
+    configured_channels = sorted(
+        str(k) for k, v in adapters_cfg.items()
+        if k != "local" and isinstance(v, dict) and v.get("enabled", True) is not False
+    )
+    gw_enabled = bool(gw_source.get("enabled"))
+    connected_n = sum(1 for a in adapters_list if a["state"] == "connected")
+    gw_summary = {
+        "enabled": gw_enabled,
+        "connected": connected_n,
+        "total": len(adapters_list),
+        "adapters": adapters_list,
+        "configured_channels": configured_channels,
+        "owner_counts": safe_owners,
+        "pending_pairings": len(gw_source.get("pairings") or []),
+    }
+    if gw_enabled:
+        row(True, "gateway", f"active ({connected_n}/{len(adapters_list)} adapters connected)", affects_env=False)
+    elif configured_channels:
+        row(None, "gateway", f"inactive (configured: {', '.join(configured_channels)})", affects_env=False)
+    else:
+        row(True, "gateway", "inactive (no external channels configured)", affects_env=False)
+    unpaired = [p for p in configured_channels if not safe_owners.get(p)]
+    if unpaired:
+        hints.append(f"freehand gateway allow {unpaired[0]} <user-id>")
+
+    dedup_hints: list[str] = []
+    for h in hints:
+        if h not in dedup_hints:
+            dedup_hints.append(h)
+
+    overall_ok = bool(env_ok and creds_ok and home_doc.get("ok") and daemon_running)
+    safe_providers = [
+        {
+            "id": str(p.get("id") or ""),
+            "status": str(p.get("status") or ""),
+            "installed": bool(p.get("installed")),
+            "authenticated": bool(p.get("authenticated")),
+            "active": bool(p.get("active")),
+            "model": str(p.get("model") or ""),
+            "effort": str(p.get("effort") or ""),
+            "engine": str(p.get("engine") or ""),
+            "detail": auth_wizard.redact_detail(str(p.get("detail") or "")),
+        }
+        for p in (raw_auth.get("providers") or [])
+    ]
+    report: dict[str, Any] = {
+        "ok": overall_ok,
+        "version": __version__,
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "environment": {
+            "ok": env_ok,
+            "git": bool(git_bin),
+            "shell": shell_bin or "",
+            "proxy": proxies,
+            "file_perms": file_perms,
+            "disk_bytes": total,
+            "rows": env_rows,
+        },
+        "home": home_doc,
+        "auth": {
+            "ok": bool(raw_auth.get("ok")),
+            "active_profile": active_profile,
+            "credentials_configured": creds_ok,
+            "providers": safe_providers,
+        },
+        "daemon": safe_daemon,
+        "gateway": gw_summary,
+        "issues": issues,
+        "hints": dedup_hints,
+    }
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    elif dedup_hints:
+        print("Next steps:")
+        for h in dedup_hints:
+            print(f"  - {h}")
+    return 0 if overall_ok else 1
 
 
 def cmd_gc(args: argparse.Namespace) -> int:
@@ -3067,8 +3265,14 @@ def main(argv: list[str] | None = None) -> int:
     gp.add_argument("--platform", default="auto", choices=["auto", "macos", "linux"])
     gp.add_argument("--install", action="store_true")
     gp.add_argument("--uninstall", action="store_true")
+    gp.add_argument(
+        "--no-start",
+        action="store_true",
+        help="write/remove unit file without invoking launchctl/systemctl",
+    )
     gp.add_argument("--port", type=int, default=None)
     gp.add_argument("--label", default="")
+    gp.add_argument("--json", action="store_true")
     p = sub.add_parser("memory", help="search episodic memory, inspect Git snapshots, veto, and roll epochs")
     p.add_argument(
         "--home",
@@ -3147,9 +3351,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--source", default="notify", help="source label when using --mention")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_notify)
-    p = sub.add_parser("home", help="export, import, or health-check the portable assistant home")
+    p = sub.add_parser("home", help="init, export, import, or health-check the portable assistant home")
     p.set_defaults(func=cmd_home)
     hm = p.add_subparsers(dest="action")
+    hmp = hm.add_parser("init", help="initialize ~/.ray-fh files, directories, and local Git repo")
+    hmp.add_argument("--home", default=None)
+    hmp.add_argument("--json", action="store_true")
     hmp = hm.add_parser("export", help="export knowledge, skills, bin, and hot SQLite backups (no secrets)")
     hmp.add_argument("dest")
     hmp.add_argument("--home", default=None)
@@ -3263,8 +3470,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--list", action="store_true", help="list providers and auth status non-interactively")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_model)
-    p = sub.add_parser("setup", help="interactive setup wizard for model, channels, and daemon")
+    p = sub.add_parser("setup", help="interactive setup wizard for home, model, channels, living loop, and daemon")
     p.add_argument("section", nargs="?", default=None, choices=["model", "channels", "daemon"])
+    p.add_argument("--from-backup", default=None, help="restore an exported assistant-home .tar.gz before setup")
+    p.add_argument("--force", action="store_true", help="allow --from-backup to overwrite a non-empty home")
     p.set_defaults(func=cmd_setup)
     p = sub.add_parser("cron", help="manage persistent schedules, triggers, pre-filters, and autonomous budget")
     p.set_defaults(func=cmd_cron)
@@ -3413,8 +3622,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")
     p.set_defaults(func=cmd_stats)
-    sub.add_parser("doctor", help="offline environment and security self-check (no API calls)").set_defaults(
-        func=cmd_doctor)
+    p = sub.add_parser("doctor", help="combined health check: environment, home, auth, daemon, and gateway")
+    p.add_argument("--home", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_doctor)
     p = sub.add_parser("gc", help="reclaim disk space under ~/.freehand (old trash, orphan traces, snapshots)")
     p.add_argument("--days", type=float, default=30,
                    help="clean trash and outputs older than this many days (default 30)")

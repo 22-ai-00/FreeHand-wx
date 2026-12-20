@@ -22,6 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from freehand import net
 from freehand.assistant import home as assistant_home
 from freehand.runtime import auth
 
@@ -141,7 +142,7 @@ def _hub_request(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(base + path, data=data, headers=headers, method="GET" if data is None else "POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with net.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             payload = json.loads(raw.decode("utf-8") or "{}")
             return resp.status, payload if isinstance(payload, dict) else {}

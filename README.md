@@ -89,10 +89,10 @@
 
 ### 方式 1：一键安装脚本（推荐）
 
-脚本自动使用 `uv tool install --force` 安装 `freehand-wx` 与 `freehand` 命令，默认包含全部通道依赖 `[all]`（`lark-oapi` + `websockets`），并在完成后输出本机桌面/浏览器能力探测与 4 步上手指引。
+一行命令自动完成全流程：检测并按需自动安装 `uv`（可加 `--no-auto-uv` 禁用）、指定 `--python ">=3.11"` 避免旧系统 Python、缺失 `git` 时自动回退 GitHub tarball、默认安装全部通道依赖 `[all]`（`lark-oapi` + `websockets`）及纯 Python SOCKS 支持（`socksio`），自动更新 shell `PATH`，并在交互终端（含 `curl ... | bash`）下直接引导进入 `freehand setup`。
 
 ```bash
-# 从 GitHub 一键安装
+# 从 GitHub 一键安装（推荐，支持无 uv / 无 git / 仅 Python 3.9 的裸机）
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
 
 # 或在本地仓库中运行
@@ -100,10 +100,24 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.s
 ./install.sh --feishu         # 仅飞书 WS ([feishu])
 ./install.sh --no-channels    # 仅核心 + Telegram/Email（纯标准库）
 ./install.sh --editable       # 本地开发可编辑安装
-./install.sh --dry-run        # 仅预览安装命令
+./install.sh --setup          # 安装后直接进入 freehand setup
+./install.sh --no-setup       # 跳过交互式向导（CI / 自动化）
+./install.sh --no-auto-uv     # 不自动安装 uv（缺失时直接报错）
+./install.sh --from-backup ~/ray-backup.tar.gz  # 安装后自动恢复备份并引导绑定凭证
+./install.sh --dry-run        # 仅预览安装步骤
 ```
 
-> 若系统尚未安装 `uv`，脚本会明确提示官方一行安装命令（`curl -LsSf https://astral.sh/uv/install.sh | sh`），不会在后台隐式执行远程脚本。
+### 换新机器一键迁移（2 步）
+
+1. **旧机器导出记忆与技能**（自动执行 SQLite 在线备份与 SHA-256 校验，绝不导出密钥）：
+   ```bash
+   freehand home export ~/ray-backup.tar.gz
+   ```
+2. **新机器一键安装并恢复**（或已安装时直接运行 `freehand setup --from-backup ~/ray-backup.tar.gz`）：
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash -s -- --from-backup ~/ray-backup.tar.gz
+   ```
+   恢复完成后向导会列出缺失的凭证清单，依次引导绑定模型、消息通道、主动心跳与 7×24 开机自启。
 
 ### 方式 2：`uv tool install` 直接安装
 
@@ -187,14 +201,19 @@ freehand gateway add-channel email --set imap_host=imap.example.com --set smtp_h
 freehand gateway reload
 ```
 
-### 3. 启动 7×24 常驻服务
+### 3. 启动 7×24 常驻服务与自检
 
 ```bash
+# 一键预初始化 ~/.ray-fh、生成干净 PATH 的开机自启配置并实际加载启动（--no-start 仅写文件）
+freehand gateway service-config --install
+
+# 综合体检：一次性检查环境、~/.ray-fh、auth（脱敏）、daemon 与 gateway 状态
+freehand doctor
+freehand doctor --json
+
+# 也可以手动启停后台进程
 freehand daemon start
 freehand daemon status
-
-# 可选：安装系统开机自启（macOS launchd / Linux systemd --user）
-freehand gateway service-config --install
 ```
 
 ### 4. 配对 Owner 与启用主动生命心跳
@@ -226,11 +245,11 @@ freehand web                             # 打开浏览器工作台（点击顶�
 
 | 分类 | CLI 命令 | 网关斜杠指令 |
 |---|---|---|
-| 常驻服务 | `freehand daemon start\|stop\|restart\|status` | `/status`, `/help` |
+| 常驻与体检 | `freehand setup [--from-backup <tar.gz>]` · `freehand doctor [--json]` · `freehand daemon start\|stop\|restart\|status` | `/status`, `/help` |
 | 模型与订阅 | `freehand provider detect\|list\|add\|test\|use\|remove` | `/providers`, `/model [profile]` |
-| 网关与热重载 | `freehand gateway allow\|approve\|bind\|add-channel\|remove-channel\|reload` | `/bind`, `/unbind`, `/new`, `/stop` |
+| 网关与热重载 | `freehand gateway allow\|approve\|bind\|add-channel\|remove-channel\|reload\|service-config` | `/bind`, `/unbind`, `/new`, `/stop` |
 | 记忆与回滚 | `freehand memory search\|recent\|history\|veto\|rollover` | `/veto`, `/rollover` |
-| 便携迁移与分享 | `freehand home export\|import\|doctor` · `freehand teach export\|import` | — |
+| 便携迁移与分享 | `freehand home init\|export\|import\|doctor` · `freehand teach export\|import` | — |
 | 成长评分与降噪 | `freehand learning [--days 30]` · `freehand proactive mention\|quiet\|list` | `/learning`, `/quiet` |
 | 后台 Worker | `freehand worker spawn\|list\|status\|result\|send\|cancel` | `/workers` |
 | 调度与心跳 | `freehand cron add\|list\|run\|budget\|install-living` | `/cron`, `/cron budget` |

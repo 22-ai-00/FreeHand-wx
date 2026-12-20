@@ -815,6 +815,10 @@ class AssistantHome:
             return []
         return sorted(p for p in proc.stdout.split("\0") if p)
 
+    def ensure(self) -> dict[str, Any]:
+        """Alias for idempotent bootstrap() so callers can initialize assistant home explicitly."""
+        return self.bootstrap()
+
     def bootstrap(self) -> dict[str, Any]:
         """Idempotently create home files, directories, .gitignore, local Git repo, and initial commit."""
         with _LOCK:

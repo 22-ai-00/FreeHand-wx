@@ -8,6 +8,7 @@ import threading
 import urllib.request
 from typing import Any, Callable
 
+from freehand import net
 from freehand.gateway.base import ReconnectLoop
 from freehand.gateway.chunking import chunk_markdown
 from freehand.gateway.security import resolve_secret
@@ -137,7 +138,7 @@ class SlackAdapter(PlatformAdapter):
     def _open(self, req: urllib.request.Request, timeout: float) -> Any:
         if self._opener is not None:
             return self._opener(req, timeout=timeout)
-        return urllib.request.urlopen(req, timeout=timeout)
+        return net.urlopen(req, timeout=timeout)
 
     def _api_call(
         self,

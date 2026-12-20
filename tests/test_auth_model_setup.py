@@ -202,16 +202,18 @@ sys.exit(0)
 
 
 def test_setup_wizard_and_gateway_auth_model_providers_commands(tmp_path):
-    # Setup wizard: skip model, configure telegram channel via env ref, skip daemon.
-    inputs = iter(["n", "y", "2", "", "n"])
+    # Setup wizard: skip model, configure telegram channel via env ref, skip living presets, skip daemon.
+    inputs = iter(["n", "y", "2", "", "n", "n"])
     res = auth_wizard.run_setup_wizard(
         home_root=tmp_path / "ray",
         input_fn=lambda _p: next(inputs),
         output_fn=lambda _s: None,
     )
     assert res["ok"] is True
+    assert res["sections"]["home"]["ok"] is True
     assert res["sections"]["model"]["skipped"] is True
     assert res["sections"]["channels"]["platform"] == "telegram"
+    assert res["sections"]["living"]["skipped"] is True
     assert res["sections"]["daemon"]["skipped"] is True
     ch_path = tmp_path / "ray" / "channels.json"
     assert ch_path.is_file() and stat.S_IMODE(ch_path.stat().st_mode) == 0o600

@@ -141,7 +141,7 @@ class _FallbackToReplay(Exception):
 
 
 def _ensure_loopback_no_proxy(env: dict[str, str]) -> dict[str, str]:
-    """Ensure NO_PROXY/no_proxy bypass proxies for 127.0.0.1 and localhost while preserving host proxy vars."""
+    """Ensure NO_PROXY/no_proxy bypass proxies for loopback hosts while preserving host proxy vars."""
     merged: list[str] = []
     seen_lower: set[str] = set()
     for key in ("NO_PROXY", "no_proxy"):
@@ -151,7 +151,7 @@ def _ensure_loopback_no_proxy(env: dict[str, str]) -> dict[str, str]:
             if tok and tok.lower() not in seen_lower:
                 seen_lower.add(tok.lower())
                 merged.append(tok)
-    for host in ("127.0.0.1", "localhost"):
+    for host in ("127.0.0.1", "localhost", "::1"):
         if host not in seen_lower:
             seen_lower.add(host)
             merged.append(host)

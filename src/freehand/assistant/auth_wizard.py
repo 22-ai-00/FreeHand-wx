@@ -947,16 +947,52 @@ def run_model_picker(
     return {"ok": True, "profile": prof, "hub": hot}
 
 
+def _format_pairing_hint(home_root: Path | None, status: dict[str, Any] | None = None) -> str:
+    """Return a 1-line pairing hint when a non-local channel is configured with zero paired owners."""
+    from freehand.gateway.security import ChannelStore
+
+    ch_path = (Path(home_root).expanduser() / "channels.json") if home_root else None
+    redacted = ChannelStore(ch_path).redacted_status()
+    owners = redacted.get("owners") if isinstance(redacted.get("owners"), dict) else {}
+    configured = set()
+    adapters_cfg = redacted.get("adapters_config") if isinstance(redacted.get("adapters_config"), dict) else {}
+    for plat, cfg in adapters_cfg.items():
+        if plat != "local" and isinstance(cfg, dict) and cfg.get("enabled", True) is not False:
+            configured.add(str(plat))
+    gw = (status or {}).get("gateway") if isinstance((status or {}).get("gateway"), dict) else {}
+    for item in gw.get("adapters") or []:
+        plat = str(item.get("platform") or "")
+        if plat and plat != "local":
+            configured.add(plat)
+    unpaired = sorted(p for p in configured if not owners.get(p))
+    if not unpaired:
+        return ""
+    joined = "/".join(unpaired)
+    return (
+        f"Pairing hint: send a DM to your {joined} bot, then run "
+        f"`freehand gateway approve <CODE>` (or `freehand gateway allow {unpaired[0]} <user-id>`)."
+    )
+
+
 def run_setup_wizard(
     section: str | None = None,
     *,
+    from_backup: str | Path | None = None,
+    force_backup: bool = False,
     home_root: Path | None = None,
     input_fn: Callable[[str], str] | None = None,
     secret_fn: Callable[[str], str] | None = None,
     output_fn: Callable[[str], None] | None = None,
     runner_fn: Callable[[list[str], dict[str, str]], int] | None = None,
+    provider_tester: Callable[..., dict[str, Any]] | None = None,
+    service_installer: Callable[..., dict[str, Any]] | None = None,
+    daemon_starter: Callable[[], dict[str, Any]] | None = None,
+    daemon_status_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Lightweight first-principles setup wizard chaining `model`, `channels`, and `daemon`."""
+    """End-to-end setup wizard: home/backup, model (+test), channels, living presets, and 24x7 service."""
+    from freehand.assistant import home as assistant_home
+    from freehand.assistant import portable
+
     in_fn = input_fn or _default_input
     sec_fn = secret_fn or _default_secret
     out_fn = output_fn or _default_output
@@ -966,19 +1002,58 @@ def run_setup_wizard(
     sections = [target] if target else ["model", "channels", "daemon"]
     results: dict[str, Any] = {}
 
+    # Step 1: Bootstrap assistant home or restore from portable backup tarball.
+    if from_backup:
+        try:
+            imp = portable.import_home(from_backup, home_root=home_root, force=bool(force_backup))
+        except portable.PortableError as exc:
+            return {"ok": False, "error": f"Backup import failed: {exc}"}
+        results["home"] = {"ok": True, "action": "import", **imp}
+        out_fn(f"Restored {imp['restored_count']} file(s) into {imp['home']}.")
+        missing = imp.get("missing_credentials") or []
+        if missing:
+            out_fn("Missing credentials checklist:")
+            for item in missing:
+                out_fn(f"  - {item['item']}: {item['action']}")
+    else:
+        boot = assistant_home.AssistantHome(home_root).ensure()
+        results["home"] = {"ok": True, "action": "ensure", "root": boot["root"], "created": boot["created"]}
+        out_fn(f"Assistant home ready at {boot['root']}.")
+
+    # Step 2: Model / subscription binding + optional live connectivity test.
     if "model" in sections:
         ans = "y" if target == "model" else in_fn("Configure model / subscription now? [Y/n]: ").strip().lower()
         if ans in ("", "y", "yes"):
-            results["model"] = run_model_picker(
+            model_res = run_model_picker(
                 home_root=home_root,
                 input_fn=in_fn,
                 secret_fn=sec_fn,
                 output_fn=out_fn,
                 runner_fn=runner_fn,
             )
+            if model_res.get("ok") and isinstance(model_res.get("profile"), dict):
+                pname = str(model_res["profile"].get("name") or "")
+                if pname:
+                    t_ans = in_fn(f"Run live connectivity check for `{pname}`? [Y/n]: ").strip().lower()
+                    if t_ans in ("", "y", "yes"):
+                        tester = provider_tester or asst_providers.test_profile
+                        try:
+                            t_res = tester(pname, home_root=home_root)
+                        except Exception as exc:  # noqa: BLE001
+                            t_res = {"ok": False, "error": redact_detail(str(exc))}
+                        model_res["test"] = t_res
+                        if t_res.get("ok"):
+                            lat = t_res.get("latency_ms")
+                            lat_str = f" ({lat} ms)" if lat is not None else ""
+                            out_fn(f"Connectivity check passed for `{pname}`{lat_str}.")
+                        else:
+                            err_msg = redact_detail(str(t_res.get("error") or "check failed"))
+                            out_fn(f"Connectivity check failed for `{pname}`: {err_msg}")
+            results["model"] = model_res
         else:
             results["model"] = {"skipped": True}
 
+    # Step 3: Optional messaging channel setup (writes 0600 channels.json).
     if "channels" in sections:
         ans = "y" if target == "channels" else in_fn("Configure a messaging channel now? [y/N]: ").strip().lower()
         if ans in ("y", "yes"):
@@ -1006,12 +1081,13 @@ def run_setup_wizard(
                 ch_path = (Path(home_root).expanduser() / "channels.json") if home_root else None
                 ChannelStore(ch_path).set_adapter_config(plat, cfg)
                 reloaded = None
-                try:
-                    from freehand.attach import discover_hub
+                if home_root is None:
+                    try:
+                        from freehand.attach import discover_hub
 
-                    reloaded = discover_hub().request("/api/gateway/reload", {})
-                except Exception:  # noqa: BLE001
-                    pass
+                        reloaded = discover_hub().request("/api/gateway/reload", {})
+                    except Exception:  # noqa: BLE001
+                        pass
                 out_fn(f"Saved channel `{plat}` to 0600 channels.json.")
                 results["channels"] = {"ok": True, "platform": plat, "reload": reloaded}
             else:
@@ -1019,32 +1095,110 @@ def run_setup_wizard(
         else:
             results["channels"] = {"skipped": True}
 
+    # Step 4: Proactive living presets (default Y on full setup).
+    if not target:
+        ans = in_fn("Enable proactive living presets (idle-explore + daily-reflection)? [Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            living_res: dict[str, Any]
+            installed_via_hub = False
+            if home_root is None:
+                try:
+                    from freehand.attach import discover_hub
+
+                    living_res = discover_hub().request("/api/assistant/schedules/install-living", {"enable": True})
+                    installed_via_hub = True
+                except Exception:  # noqa: BLE001
+                    living_res = {}
+            else:
+                living_res = {}
+            if not installed_via_hub:
+                from freehand.assistant import scheduler as sched_mod
+
+                db_path = (Path(home_root).expanduser() / "schedules.sqlite") if home_root else None
+                living_res = sched_mod.SchedulerManager(None, db_path=db_path).install_living_presets(enable=True)
+            created_n = len(living_res.get("created") or [])
+            existing_n = len(living_res.get("existing") or [])
+            out_fn(f"Living presets enabled ({created_n} created, {existing_n} already present).")
+            results["living"] = {"ok": True, "created": created_n, "existing": existing_n}
+        else:
+            results["living"] = {"skipped": True}
+
+    # Step 5: 7x24 service install & start (+ health check, Web IDE URL, pairing hint).
     if "daemon" in sections:
-        ans = "y" if target == "daemon" else in_fn("Start or install background daemon now? [y/N]: ").strip().lower()
-        if ans in ("y", "yes"):
+        if target == "daemon":
             choice = _prompt_choice(
                 "Daemon action:",
-                [("start", "start persistent daemon now"), ("install", "install launchd/systemd auto-start"),
+                [("install", "install launchd/systemd auto-start & start now"),
+                 ("once", "start persistent daemon for this session only"),
                  ("skip", "skip for now")],
                 default_idx=0,
                 input_fn=in_fn,
                 output_fn=out_fn,
-            )
-            if choice == "start":
+            ).strip().lower()
+        else:
+            raw = in_fn(
+                "Install and start 7x24 background service now? [Y/n] (or 'once' without auto-start): "
+            ).strip().lower()
+            if raw in ("", "y", "yes", "install"):
+                choice = "install"
+            elif raw in ("once", "start"):
+                choice = "once"
+            else:
+                choice = "skip"
+
+        if choice == "install":
+            from freehand.gateway import service as gw_service
+
+            installer = service_installer or gw_service.install_service
+            svc_res = installer("auto", start=True)
+            st = svc_res.get("status") if isinstance(svc_res.get("status"), dict) else {}
+            if not st and svc_res.get("started"):
+                if daemon_status_fn is not None:
+                    st = daemon_status_fn()
+                else:
+                    from freehand import daemon
+
+                    st = daemon.status()
+            out_fn(f"Installed service config: {svc_res.get('path')}")
+            if svc_res.get("running"):
+                out_fn(f"Service running (pid={st.get('pid')}).")
+            elif svc_res.get("started"):
+                out_fn("Service loaded; still warming up (check `freehand doctor`).")
+            elif svc_res.get("start_error"):
+                out_fn(f"Service wrote config, start failed: {redact_detail(str(svc_res['start_error']))}")
+                out_fn(f"Manual enable: {svc_res.get('hint', '')}")
+            if svc_res.get("linger_tip"):
+                out_fn(f"Tip (Linux boot persistence): {svc_res['linger_tip']}")
+            results["daemon"] = {"ok": True, "action": "install", **svc_res}
+        elif choice == "once":
+            if daemon_starter is not None:
+                st = daemon_starter()
+            else:
                 from freehand import daemon
 
-                state = daemon.start(persistent=True, start_gateway=True)
-                out_fn(f"Daemon running at {state.get('url', '(started)')}.")
-                results["daemon"] = {"ok": True, "action": "start"}
-            elif choice == "install":
-                from freehand.gateway import service as gw_service
-
-                res = gw_service.install_service("auto")
-                out_fn(f"Installed {res['path']}. Enable with: {res['hint']}")
-                results["daemon"] = {"ok": True, "action": "install", "path": res["path"]}
-            else:
-                results["daemon"] = {"skipped": True}
+                st = daemon.ensure(Path.cwd(), persistent=True, start_gateway=True)
+            safe_url = str(st.get("url") or "").split("/?", 1)[0]
+            out_fn(f"Persistent daemon running at {safe_url or '(started)'}.")
+            if daemon_status_fn is not None:
+                st = daemon_status_fn() or st
+            results["daemon"] = {"ok": True, "action": "once", "running": True, "url": safe_url}
         else:
+            st = {}
             results["daemon"] = {"skipped": True}
+
+        if choice in ("install", "once"):
+            if isinstance(st, dict):
+                gw = st.get("gateway") if isinstance(st.get("gateway"), dict) else {}
+                summary = gw.get("summary") if isinstance(gw.get("summary"), dict) else {}
+                if summary:
+                    out_fn(
+                        f"Adapters connected: {summary.get('connected', 0)}/{summary.get('total', 0)}"
+                    )
+                web_url = str(st.get("url") or "").split("/?", 1)[0]
+                if web_url:
+                    out_fn(f"Web IDE: {web_url}")
+            hint = _format_pairing_hint(home_root, st if isinstance(st, dict) else None)
+            if hint:
+                out_fn(hint)
 
     return {"ok": True, "sections": results}

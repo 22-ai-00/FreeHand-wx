@@ -21,6 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from freehand import net
 from freehand.gateway.base import ReconnectLoop
 from freehand.gateway.chunking import chunk_markdown
 from freehand.gateway.security import resolve_secret
@@ -320,7 +321,7 @@ class FeishuAdapter(PlatformAdapter):
         self.bot_open_id = str(self.config.get("bot_open_id") or "")
         self._client = client
         self._lark = lark_module
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or net.urlopen
         self._tenant_token: str = ""
         self._tenant_token_expires_at: float = 0.0
         self._bot_info: dict[str, Any] = {}

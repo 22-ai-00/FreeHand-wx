@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from freehand import net
 from freehand.runtime import auth, pylaunch
 
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
@@ -61,7 +62,7 @@ def _call(state: dict[str, Any], path: str, body: dict[str, Any] | None = None, 
     req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(),
                                  method="GET" if body is None else "POST",
                                  headers={"Authorization": f"Bearer {state['token']}", "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with net.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read() or b"{}")
 
 

@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import __version__
+from freehand import net
 from freehand.runtime import auth, pylaunch
 
 PROTOCOL = "2025-06-18"
@@ -53,6 +54,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 class McpError(Exception):
@@ -176,8 +178,9 @@ class Http:
         if self.version:
             headers["MCP-Protocol-Version"] = self.version
         req = urllib.request.Request(self.url, data=json.dumps(message).encode("utf-8"), headers=headers, method="POST")
+        opener = _LOOPBACK_OPENER if net.is_loopback_url(self.url) else _OPENER
         try:
-            with _OPENER.open(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=self.timeout) as resp:
                 self.session = resp.headers.get("Mcp-Session-Id") or self.session
                 kind = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
                 if kind == "text/event-stream":

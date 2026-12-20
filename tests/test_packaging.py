@@ -169,19 +169,21 @@ def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path
     run = lambda *args, **extra: subprocess.run(["/bin/sh", str(script), *args], capture_output=True, text=True,
                                                 check=True, env={**env, "PATH": f"{fake}:/usr/bin:/bin", **extra})
     run("--github")
-    assert "tool install --force freehand-ai[all] @ git+https://github.com/22-ai-00/FreeHand-wx.git" in (
-        log.read_text()
+    assert (
+        "tool install --force --python >=3.11 freehand-ai[all] @ git+https://github.com/22-ai-00/FreeHand-wx.git"
+        in log.read_text()
     )
     log.unlink()
     run("--github", "--feishu")
-    assert "tool install --force freehand-ai[feishu] @ git+https://github.com/22-ai-00/FreeHand-wx.git" in (
-        log.read_text()
+    assert (
+        "tool install --force --python >=3.11 freehand-ai[feishu] @ git+https://github.com/22-ai-00/FreeHand-wx.git"
+        in log.read_text()
     )
     log.unlink()
     run("--github", "--no-channels")
-    assert "tool install --force git+https://github.com/22-ai-00/FreeHand-wx.git" in log.read_text()
+    assert "tool install --force --python >=3.11 git+https://github.com/22-ai-00/FreeHand-wx.git" in log.read_text()
     log.unlink()
     run(FREEHAND_INSTALL_SPEC=str(tmp_path / "checkout"))
-    assert f"tool install --force {tmp_path / 'checkout'}[all]" in log.read_text()
+    assert f"tool install --force --python >=3.11 {tmp_path / 'checkout'}[all]" in log.read_text()
     dry = run("--dry-run", "--editable", "--no-feishu")
     assert "--editable" in dry.stdout and "[all]" not in dry.stdout and "[feishu]" not in dry.stdout

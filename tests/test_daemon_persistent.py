@@ -110,12 +110,12 @@ def test_service_config_render_and_install_uninstall(tmp_path, monkeypatch):
     assert "super-secret-value-never-embed" not in unit_text
     assert "tg-secret-never-embed" not in unit_text
 
-    mac = gw_service.install_service("macos", label="com.test.gw", port=18801, cwd=tmp_path)
+    mac = gw_service.install_service("macos", label="com.test.gw", port=18801, cwd=tmp_path, start=False)
     assert (tmp_path / "Library" / "LaunchAgents" / "com.test.gw.plist").is_file()
-    assert gw_service.uninstall_service("macos", label="com.test.gw")["removed"] is True
+    assert gw_service.uninstall_service("macos", label="com.test.gw", stop=False)["removed"] is True
     assert mac["platform"] == "macos"
 
-    lin = gw_service.install_service("linux", label="test-gw", port=18801, cwd=tmp_path)
+    lin = gw_service.install_service("linux", label="test-gw", port=18801, cwd=tmp_path, start=False)
     assert (tmp_path / ".config" / "systemd" / "user" / "test-gw.service").is_file()
-    assert gw_service.uninstall_service("linux", label="test-gw")["removed"] is True
+    assert gw_service.uninstall_service("linux", label="test-gw", stop=False)["removed"] is True
     assert lin["platform"] == "linux"

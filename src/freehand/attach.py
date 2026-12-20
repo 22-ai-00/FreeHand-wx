@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, TextIO
 
-from freehand import daemon, session
+from freehand import daemon, net, session
 
 
 class AttachError(RuntimeError):
@@ -35,7 +35,7 @@ class HubClient:
             method="GET" if data is None else "POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with net.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
                 return json.loads(raw.decode("utf-8") or "{}")
         except urllib.error.HTTPError as exc:
@@ -61,7 +61,7 @@ class HubClient:
                 headers["Last-Event-ID"] = last_id
             req = urllib.request.Request(f"{self.base}/api/sessions/{sid}/events", headers=headers, method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=60.0) as resp:
+                with net.urlopen(req, timeout=60.0) as resp:
                     cur_id: str | None = None
                     data_lines: list[str] = []
                     for raw_line in resp:

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from freehand import net
 from freehand.assistant import home as assistant_home
 from freehand.runtime import auth as runtime_auth
 from freehand.runtime import providers as runtime_providers
@@ -790,7 +791,7 @@ def active_profile_overrides(
 def _probe_loopback(url: str, *, timeout: float = 0.5) -> dict[str, Any]:
     req = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with net.urlopen(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200))
             return {"reachable": 200 <= status < 500, "status": status}
     except urllib.error.HTTPError as exc:
@@ -946,7 +947,7 @@ def test_profile(
         if opener is not None:
             with opener(req, timeout=timeout) as resp:
                 return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with net.urlopen(req, timeout=timeout) as resp:
             return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
 
     if proto == runtime_providers.ANTHROPIC:

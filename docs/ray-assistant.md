@@ -3,8 +3,21 @@
 FreeHand-wx adds a minimalist, local-first persistent assistant layer anchored at `~/.ray-fh`
 (overridable via `FREEHAND_ASSISTANT_HOME`), keeping upstream `~/.freehand` and the core runtime untouched.
 
-Install with `./install.sh` (or `uv tool install --force "freehand-ai[all] @ git+https://github.com/22-ai-00/FreeHand-wx.git"`),
-which provides both `freehand-wx` and `freehand` commands with all channel extras (`lark-oapi` + `websockets`) enabled by default.
+Install with the one-command installer (auto-installs `uv` unless `--no-auto-uv`, uses Python `>=3.11`,
+falls back to the GitHub tarball when `git` is absent, installs `[all]` + `socksio`, updates `PATH`, and hands off
+to `freehand setup` when a TTY is available):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
+# Or migrate from a backup tarball:
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash -s -- \
+  --from-backup ~/ray-backup.tar.gz
+```
+
+Local checkouts also work via `./install.sh` (with `--setup`, `--no-setup`, `--no-auto-uv`, `--from-backup <path>`,
+`--feishu`, `--no-channels`, `--editable`, and `--dry-run`), providing both `freehand-wx` and `freehand`.
+Loopback HTTP calls (`127.0.0.1`, `localhost`, `::1`) always bypass proxy environment variables while remote calls
+continue respecting host proxy settings (including SOCKS proxies via `socksio`).
 
 ## Quick Overview
 
@@ -58,16 +71,25 @@ freehand daemon restart
 freehand daemon stop
 ```
 
-Optional OS auto-start configs:
+Optional OS auto-start configs (`--install` pre-bootstraps `~/.ray-fh`, writes a clean deterministic `PATH`
+free of temp/session/proxy/secret env vars, and immediately loads & starts the service; pass `--no-start` to only
+write or remove the unit file):
 
 ```sh
-# macOS launchd plist (stdout or --install)
+# macOS launchd plist (stdout, --install, or --install --no-start)
 freehand gateway service-config --platform macos
 freehand gateway service-config --platform macos --install
 
 # Linux systemd --user unit
 freehand gateway service-config --platform linux
 freehand gateway service-config --platform linux --install
+```
+
+Combined health check (environment, assistant home, redacted auth, daemon, and gateway):
+
+```sh
+freehand doctor
+freehand doctor --json
 ```
 
 ---
@@ -161,8 +183,12 @@ freehand auth login agy [--no-browser] [--model gemini-4-neon --effort low --eng
 freehand auth logout agy
 freehand model [--refresh|--list]
 freehand model --provider agy --model gemini-4-neon --effort low --engine parked-mcp
-freehand setup [model|channels|daemon]
+freehand setup [--from-backup ~/ray-backup.tar.gz] [model|channels|daemon]
 ```
+
+Full `freehand setup` bootstraps `~/.ray-fh` (or restores `--from-backup` and shows the missing credentials
+checklist), binds a model with optional live connectivity test, configures an optional `0600` channel, enables
+proactive living presets (default Y), and installs/starts the 7×24 service with a pairing hint when needed.
 
 Friendly aliases map directly to presets: `agy`/`antigravity`/`antigravity-acp` -> `agy-sub`,
 `codex`/`openai-codex` -> `codex-sub`, `claude`/`claude-code` -> `claude-sub`, `grok` -> `grok-sub`,
@@ -419,10 +445,19 @@ or `/veto-code`.
 Zero new SQLite databases — every command below reuses the existing stores and `assistant.json`:
 
 ```sh
-# Export/import assistant home (hot SQLite VACUUM INTO backups + SHA-256 manifest, zero secrets)
+# Initialize, export, import, or health-check assistant home (hot SQLite VACUUM INTO backups, zero secrets)
+freehand home init --json
 freehand home export ~/ray-backup.tar.gz --json
 freehand home import ~/ray-backup.tar.gz --home ~/.ray-fh-restored --json
 freehand home doctor --json
+
+# 2-step fresh-machine migration:
+#   1. Old machine: freehand home export ~/ray-backup.tar.gz
+#   2. New machine: curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash -s -- --from-backup ~/ray-backup.tar.gz
+#      (or: freehand setup --from-backup ~/ray-backup.tar.gz)
+
+# Combined environment + home + auth + daemon + gateway health report (redacted)
+freehand doctor --json
 
 # Export/import skills and topics with provenance checksums & conflict guards (/veto reverts cleanly)
 freehand teach export ~/my-skills.tar.gz --skills self-config --topics my-topic --json
