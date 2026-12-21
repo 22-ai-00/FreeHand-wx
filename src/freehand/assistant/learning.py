@@ -11,6 +11,7 @@ from typing import Any
 
 from freehand.assistant import budget as budget_mod
 from freehand.assistant import home as assistant_home
+from freehand.assistant import i18n
 
 
 def _open_ro(db_path: Path) -> sqlite3.Connection:
@@ -270,8 +271,10 @@ def compute_learning_scorecard(
     }
 
 
-def format_learning_scorecard(report: dict[str, Any]) -> str:
-    """Format a growth scorecard dict as compact readable Markdown."""
+def format_learning_scorecard(report: dict[str, Any], *, lang: str | None = None) -> str:
+    """Format a growth scorecard dict as compact readable Markdown in Chinese or English."""
+    home = Path(report["home"]) if lang is None and report.get("home") else None
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(home)
     ep = report.get("episodes") or {}
     vt = report.get("veto") or {}
     wk = report.get("workers") or {}
@@ -279,8 +282,29 @@ def format_learning_scorecard(report: dict[str, Any]) -> str:
     id_info = report.get("ideas") or {}
     rs = report.get("rsi") or {}
     gt = report.get("git") or {}
+    days = report.get("window_days", 30)
+    auto_cost = float(bd.get("autonomous_cost_usd") or 0.0)
+    if eff_lang == "zh":
+        lines = [
+            f"成长分报告（近 {days} 天）：",
+            f"- 完成对话轮次：{ep.get('turns_completed', 0)}（约 {ep.get('estimated_tokens', 0)} tokens）",
+            f"- 撤回记录：`/veto`={vt.get('veto_count', 0)}，`/veto-code`={vt.get('veto_code_count', 0)}",
+            f"- 后台 Worker：{wk.get('completed', 0)}/{wk.get('total', 0)} 已完成"
+            f"（完成率 {wk.get('completion_rate', 0.0)}%，失败率 {wk.get('failure_rate', 0.0)}%）",
+            f"- 自造工具使用：skills={ep.get('skills_invocations_total', 0)}，"
+            f"bin={ep.get('bin_invocations_total', 0)}",
+            f"- 自主预算：{bd.get('autonomous_runs', 0)} 次，"
+            f"${auto_cost:.4f}，{bd.get('autonomous_turns', 0)} 轮"
+            f"（今日占用 {bd.get('today_utilization_pct', 0.0)}%）",
+            f"- 灵感池：{id_info.get('open', 0)} 待探索，{id_info.get('exploring', 0)} 探索中，"
+            f"{id_info.get('done', 0)} 已完成（窗口内更新 {id_info.get('updated_in_window', 0)}）",
+            f"- 代码级自进化 (RSI)：{rs.get('promoted', 0)} 已发布，{rs.get('rejected', 0)} 已拒绝，"
+            f"{rs.get('rolled_back', 0)} 已回滚，{rs.get('awaiting_confirm', 0)} 待确认",
+            f"- Git 快照：窗口内 {gt.get('commits_in_window', 0)} 次（累计 {gt.get('total_commits', 0)} 次）",
+        ]
+        return "\n".join(lines)
     lines = [
-        f"Growth Scorecard (last {report.get('window_days', 30)}d):",
+        f"Growth Scorecard (last {days}d):",
         f"- Turns completed: {ep.get('turns_completed', 0)} (~{ep.get('estimated_tokens', 0)} tokens)",
         f"- Vetoes: `/veto`={vt.get('veto_count', 0)}, `/veto-code`={vt.get('veto_code_count', 0)}",
         f"- Workers: {wk.get('completed', 0)}/{wk.get('total', 0)} done "
@@ -288,7 +312,7 @@ def format_learning_scorecard(report: dict[str, Any]) -> str:
         f"- Self-authored tools used: skills={ep.get('skills_invocations_total', 0)}, "
         f"bin={ep.get('bin_invocations_total', 0)}",
         f"- Autonomous budget: {bd.get('autonomous_runs', 0)} runs, "
-        f"${float(bd.get('autonomous_cost_usd') or 0.0):.4f}, "
+        f"${auto_cost:.4f}, "
         f"{bd.get('autonomous_turns', 0)} turns (today {bd.get('today_utilization_pct', 0.0)}%)",
         f"- Ideas: {id_info.get('open', 0)} open, {id_info.get('exploring', 0)} exploring, "
         f"{id_info.get('done', 0)} done ({id_info.get('updated_in_window', 0)} updated)",

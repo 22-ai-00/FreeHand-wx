@@ -162,8 +162,8 @@ def test_gateway_end_to_end_pairing_tool_call_steer_attachments_and_commands(tmp
         # 4. Built-in slash commands run in Python before any LLM call.
         for cmd, expected in (
             ("/help", "/status"),
-            ("/status", "Daemon: persistent"),
-            ("/stop", "Nothing is running"),
+            ("/status", ("Daemon: persistent", "守护进程：常驻")),
+            ("/stop", ("Nothing is running", "当前会话没有正在运行的任务")),
             ("/model", "mock-chat"),
         ):
             st, res = _hub_request(base, hub.token, "/api/gateway/local/inbound", {
@@ -173,7 +173,11 @@ def test_gateway_end_to_end_pairing_tool_call_steer_attachments_and_commands(tmp
                 "wait": True,
             })
             assert st == 200 and res["result"]["status"] == "command"
-            assert expected in res["outbox"][-1]["text"]
+            last_text = res["outbox"][-1]["text"]
+            if isinstance(expected, tuple):
+                assert any(tok in last_text for tok in expected), last_text
+            else:
+                assert expected in last_text
         assert len(srv.requests) == 0
 
         # 5. Owner DM runs real bash tool call and delivers reply back through LocalAdapter.
@@ -221,7 +225,7 @@ def test_gateway_end_to_end_pairing_tool_call_steer_attachments_and_commands(tmp
             "is_dm": False,
             "wait": True,
         })
-        assert st == 200 and "Bound" in bnd["outbox"][-1]["text"]
+        assert st == 200 and any(tok in bnd["outbox"][-1]["text"] for tok in ("Bound", "已将"))
 
         st, g_run = _hub_request(base, hub.token, "/api/gateway/local/inbound", {
             "text": "Say second reply",
@@ -252,12 +256,12 @@ def test_gateway_end_to_end_pairing_tool_call_steer_attachments_and_commands(tmp
         st_s, s_res = _hub_request(base, hub.token, "/api/gateway/local/inbound", {
             "text": "/status", "chat_id": "dm-1", "sender_id": "owner-1", "is_dm": True, "wait": True, "timeout": 10,
         })
-        assert st_s == 200 and "RSI (auto):" in s_res["outbox"][-1]["text"]
+        assert st_s == 200 and any(tok in s_res["outbox"][-1]["text"] for tok in ("RSI (auto):", "RSI（auto）："))
         st_r, r_res = _hub_request(base, hub.token, "/api/gateway/local/inbound", {
             "text": "/rsi status", "chat_id": "dm-1", "sender_id": "owner-1",
             "is_dm": True, "wait": True, "timeout": 10,
         })
-        assert st_r == 200 and "RSI mode:" in r_res["outbox"][-1]["text"]
+        assert st_r == 200 and any(tok in r_res["outbox"][-1]["text"] for tok in ("RSI mode:", "RSI 模式："))
         st_v, v_res = _hub_request(base, hub.token, "/api/gateway/local/inbound", {
             "text": "/veto-code --dry-run", "chat_id": "dm-1", "sender_id": "owner-1",
             "is_dm": True, "wait": True, "timeout": 10,

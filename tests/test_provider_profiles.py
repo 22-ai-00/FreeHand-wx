@@ -190,7 +190,7 @@ def test_hot_switch_provider_profile_and_gateway_commands(tmp_path):
 
         # /model two hot-switches live canonical session WITHOUT restart!
         sw_cmd = local.submit({"text": "/model two", "chat_id": "dm-1", "sender_id": "owner-1"}, wait=True, timeout=10)
-        assert "Switched to profile `two`" in sw_cmd["outbox"][-1]["text"]
+        assert any(t in sw_cmd["outbox"][-1]["text"] for t in ("Switched to profile `two`", "已切换至配置 `two`"))
 
         # Turn 2 runs on srv2.
         r2 = local.submit({"text": "second", "chat_id": "dm-1", "sender_id": "owner-1"}, wait=True, timeout=20)

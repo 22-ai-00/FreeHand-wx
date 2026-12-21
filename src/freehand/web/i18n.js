@@ -19,6 +19,15 @@
     "Background Workers": "后台 Worker 池", "Pool": "并发池", "Open session": "打开会话",
     "No background workers yet.": "暂无后台 Worker 任务。", "running": "运行中", "queued": "排队",
     "Autonomous Budget": "自主预算守卫", "Tripped": "已熔断", "Status": "状态", "Cost": "费用",
+    "Unlimited": "无限制", "unlimited": "无限制", "Wind-down": "即将达限",
+    "Fallback chain": "备用降级链", "Degraded": "降级中", "Healthy": "正常", "Cooldown": "冷却",
+    "Secret card": "密文录入卡", "Send secret card": "发送密文录入卡",
+    "Mode": "模式", "Persistent": "常驻守护", "Ephemeral": "普通模式",
+    "Active": "运行中", "Inactive": "未启用", "Assistant home": "助手目录",
+    "Canonical session": "主会话", "Not created yet": "尚未创建",
+    "No active adapters.": "暂无运行中的适配器。", "No paired owners yet.": "尚未配对主人。",
+    "No group bindings.": "暂无群聊绑定。", "Canonical": "主生命流",
+    "None (defaults/env)": "无（默认/环境变量）", "None": "无",
     "Turns": "轮次", "Runs": "运行次数", "Schedules": "定时与触发器", "Summary": "概况",
     "enabled": "启用", "paused": "暂停", "No schedules configured yet.": "暂无定时或事件任务。",
     "Run": "立即运行", "Pause": "暂停", "Resume": "恢复",
@@ -589,5 +598,6 @@
     language = value;
     document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
     update();
+    window.freehandGateway?.draw?.();
   };
 })();

@@ -57,6 +57,13 @@ from freehand.assistant.home import (
     workspace_dir,
 )
 from freehand.assistant import sub_bridge
+from freehand.assistant.i18n import (
+    get_language_preference,
+    is_zh,
+    resolve_language,
+    set_language_preference,
+    tr,
+)
 from freehand.assistant.ideas import IdeaStore
 from freehand.assistant.learning import compute_learning_scorecard, format_learning_scorecard
 from freehand.assistant.portable import doctor_home, export_home, import_home, teach_export, teach_import
@@ -104,12 +111,14 @@ __all__ = [
     "format_learning_scorecard",
     "gateway_cli_command",
     "get_canonical_session_id",
+    "get_language_preference",
     "ideas_cli_command",
     "ideas_db_path",
     "import_home",
     "is_canonical_session",
     "is_gateway_session",
     "is_valid_env_name",
+    "is_zh",
     "journal_dir",
     "load_daemon_config",
     "load_secrets_env",
@@ -121,6 +130,7 @@ __all__ = [
     "provider_cli_command",
     "providers_config_path",
     "reflect_cli_command",
+    "resolve_language",
     "rotate_canonical_session",
     "rsi_cli_command",
     "rsi_db_path",
@@ -128,6 +138,7 @@ __all__ = [
     "rsi_worktrees_dir",
     "schedules_db_path",
     "secrets_env_path",
+    "set_language_preference",
     "skills_dir",
     "state_path",
     "strip_recalled_memory",
@@ -135,6 +146,7 @@ __all__ = [
     "teach_export",
     "teach_import",
     "topics_dir",
+    "tr",
     "upsert_secret_env",
     "worker_cli_command",
     "workers_db_path",

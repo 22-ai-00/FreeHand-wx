@@ -98,8 +98,8 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 # 或使用 wget（无需预装 curl，兼容最小化 Linux 与严格 POSIX sh / dash）
 wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 
-# 安装指定发布版本（例如 v0.2.1）或原地升级（保留 ~/.ray-fh 全部记忆与配置）
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.1
+# 安装指定发布版本（例如 v0.2.2）或原地升级（保留 ~/.ray-fh 全部记忆与配置）
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.2
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
 ```
 
@@ -113,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -
 ./install.sh                  # 默认安装全部通道依赖 ([all]: lark-oapi + websockets)
 ./install.sh --feishu         # 仅安装飞书 WS ([feishu])
 ./install.sh --no-channels    # 仅核心 + Telegram / Email（纯标准库）
-./install.sh --version v0.2.1 # 安装指定 Release 标签（或 RAY_VERSION=v0.2.1）
+./install.sh --version v0.2.2 # 安装指定 Release 标签（或 RAY_VERSION=v0.2.2）
 ./install.sh --upgrade        # 原地升级现有 uv tool 安装（不碰 ~/.ray-fh，跳过 setup 提示）
 ./install.sh --editable       # 本地源码可编辑安装
 ./install.sh --setup          # 安装后直接进入 ray setup
@@ -216,7 +216,7 @@ ray web
 
 | 分类 | CLI 命令 | 网关斜杠指令 |
 | :--- | :--- | :--- |
-| 安装与体检 | `ray setup` · `ray doctor [--json]` · `ray daemon start\|stop\|restart\|status` | `/status`, `/help [config]` |
+| 安装与体检 | `ray setup` · `ray doctor [--json]` · `ray daemon start\|stop\|restart\|status` | `/status`, `/lang [auto\|zh\|en]`, `/help [config]` |
 | 认证与模型 | `ray auth status\|login\|logout` · `ray model` · `ray provider detect\|add\|test\|use\|fallback` | `/auth`, `/providers`, `/model [profile\|fallback]` |
 | 网关与通道 | `ray gateway approve\|allow\|bind\|add-channel\|remove-channel\|reload\|secret-card\|service-config` | `/secret`, `/bind`, `/unbind`, `/new`, `/stop` |
 | 记忆与回滚 | `ray memory search\|recent\|history\|veto\|rollover` | `/veto`, `/rollover` |

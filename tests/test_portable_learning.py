@@ -237,7 +237,7 @@ def test_learning_scorecard_readonly_and_gateway_command(tmp_path, capsys, monke
         assert api_rep["episodes"]["turns_completed"] == 1
 
         res = local.submit({"text": "/learning 30", "chat_id": "dm-1", "sender_id": "owner-1"}, wait=True)
-        assert "Growth Scorecard" in res["outbox"][-1]["text"]
+        assert any(t in res["outbox"][-1]["text"] for t in ("Growth Scorecard", "成长分报告"))
     finally:
         gw.stop()
         httpd.shutdown()

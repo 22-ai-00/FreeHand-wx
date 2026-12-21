@@ -3220,33 +3220,104 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
-                                     "Run without a command for an interactive session in the current directory.")
+    from freehand.assistant import i18n
+    lang = i18n.resolve_language()
+    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
+    raw_prog = Path(sys.argv[0]).name if sys.argv else ""
+    prog = raw_prog if raw_prog in ("ray", "freehand", "freehand-wx") else "ray"
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=t(
+            "Ray（文鳐）：由第一性原理构建的常驻、自进化本地个人 AI 助手。不带子命令运行将在当前目录启动交互会话。",
+            "Ray: an always-on, self-evolving local personal AI assistant built from first principles. "
+            "Run without a command for an interactive session in the current directory.",
+        ),
+    )
     parser.add_argument("--version", action="version", version=f"ray {RAY_VERSION} (freehand {__version__})")
-    parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK without the interactive UI; "
-                        "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
-    parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line on stdout "
-                        "(text, tool_start, tool_end, context_edit, ..., then result)")
-    parser.add_argument("-c", "--continue", dest="cont", action="store_true",
-                        help="continue the most recent session in this directory (with -p: TASK is its next message)")
-    parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
-                        help="resume a session by ID (prefix), or pick one from this directory")
-    parser.add_argument("--attach", nargs="?", const="", metavar="SESSION",
-                        help="attach to the running Hub's canonical assistant session (or SESSION) via HTTP/SSE")
-    parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
-                        help="with --resume or -c: go on in a copy of the session, leaving it as it was")
-    parser.add_argument("--model", dest="session_model", help="model for this session")
-    parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
-                        help="reasoning effort for this session, among those the model takes (none: thinking off)")
-    parser.add_argument("--provider", choices=list(providers.PROVIDERS),
-                        help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
-                             "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
-                             "(--api-base)")
-    parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
-    parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    parser.add_argument(
+        "-p", "--print", dest="task", metavar="TASK",
+        help=t(
+            "非交互运行 TASK：过程输出到 stderr，最终结果输出到 stdout。`-p -` 从标准输入读取 TASK",
+            "run TASK without the interactive UI; activity goes to stderr, the final summary to stdout. "
+            "`-p -` reads TASK from standard input",
+        ),
+    )
+    parser.add_argument(
+        "--json", action="store_true",
+        help=t(
+            "配合 -p 使用：每行向 stdout 输出一个 JSON 事件（text、tool_start、tool_end 等，最后为 result）",
+            "with -p: print one JSON event per line on stdout "
+            "(text, tool_start, tool_end, context_edit, ..., then result)",
+        ),
+    )
+    parser.add_argument(
+        "-c", "--continue", dest="cont", action="store_true",
+        help=t(
+            "继续当前目录最近一次会话（配合 -p 时 TASK 作为下一条消息）",
+            "continue the most recent session in this directory (with -p: TASK is its next message)",
+        ),
+    )
+    parser.add_argument(
+        "--resume", nargs="?", const="", metavar="SESSION",
+        help=t(
+            "按 ID 前缀恢复指定会话，或从当前目录选择会话",
+            "resume a session by ID (prefix), or pick one from this directory",
+        ),
+    )
+    parser.add_argument(
+        "--attach", nargs="?", const="", metavar="SESSION",
+        help=t(
+            "通过 HTTP/SSE 接管运行中的 Hub 主生命流会话（或指定 SESSION）",
+            "attach to the running Hub's canonical assistant session (or SESSION) via HTTP/SSE",
+        ),
+    )
+    parser.add_argument(
+        "--fork", "--fork-session", dest="fork", action="store_true",
+        help=t(
+            "配合 --resume 或 -c：复制会话分支继续，保留原会话不变",
+            "with --resume or -c: go on in a copy of the session, leaving it as it was",
+        ),
+    )
+    parser.add_argument(
+        "--model", dest="session_model",
+        help=t("指定本会话使用的模型", "model for this session"),
+    )
+    parser.add_argument(
+        "--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
+        help=t(
+            "指定本会话推理强度（none 表示关闭思考）",
+            "reasoning effort for this session, among those the model takes (none: thinking off)",
+        ),
+    )
+    parser.add_argument(
+        "--provider", choices=list(providers.PROVIDERS),
+        help=t(
+            "模型 API 协议：OpenAI Responses、Anthropic、Copilot 或兼容 Chat Completions（--api-base）",
+            "the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
+            "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions (--api-base)",
+        ),
+    )
+    parser.add_argument(
+        "--api-base",
+        help=t("API 基础 URL（例如 https://openrouter.ai/api/v1）",
+               "API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat"),
+    )
+    parser.add_argument(
+        "--api-key-env",
+        help=t("保存 API Key 的环境变量名", "environment variable that holds the API key"),
+    )
     sub = parser.add_subparsers(dest="command")
-    p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
-                                     "`login openai`, `login anthropic`, or sign in with `login copilot`")
+
+    def _add_sub(name: str, zh_h: str, en_h: str) -> argparse.ArgumentParser:
+        text = t(zh_h, en_h)
+        return sub.add_parser(name, help=text, description=text)
+
+    p = _add_sub(
+        "login",
+        "登录 ChatGPT 订阅或保存 API Key：`login openai`、`login anthropic` 或 `login copilot`",
+        "Continue with ChatGPT (your ChatGPT plan), or save an API key: "
+        "`login openai`, `login anthropic`, or sign in with `login copilot`",
+    )
     p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
                                                                      *GOOGLE_SERVICES],
                    help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
@@ -3264,19 +3335,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-plaintext", action="store_true", help="copilot: agree, without being asked, that the "
                    "GitHub sign-in is kept in a file under Freehand's home instead of the system keychain")
     p.set_defaults(func=cmd_login)
-    p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
+    p = sub.add_parser("logout", help=t("撤销并移除 ChatGPT 登录态或已保存的 API Key",
+                                        "revoke and remove the ChatGPT sign-in, or remove a saved API key"))
     p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES])
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
-    sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
-    p = sub.add_parser("models", help="list the models you can use, or sync pricing/context windows")
+    sub.add_parser("status", help=t("显示当前登录态与已保存的 API Key",
+                                    "show the sign-in and which API keys are there")).set_defaults(func=cmd_status)
+    p = sub.add_parser("models", help=t("列出可用模型，或同步价格与上下文窗口信息",
+                                        "list the models you can use, or sync pricing/context windows"))
     p.add_argument("--provider", choices=list(providers.PROVIDERS),
                    help="default: the provider of new sessions")
     p.add_argument("--sync", action="store_true",
                    help="refresh models.json context windows and pricing from the model catalog (models.dev)")
     p.add_argument("--catalog-url", help="override the catalog JSON URL for --sync")
     p.set_defaults(func=cmd_models)
-    p = sub.add_parser("sessions", help="list, export or delete sessions")
+    p = sub.add_parser("sessions", help=t("列出、导出或删除会话", "list, export or delete sessions"))
     p.add_argument("action", nargs="?", choices=["list", "export", "rm"], default="list")
     p.add_argument("id", nargs="?", help="session ID (a unique prefix is enough)")
     p.add_argument("--all", action="store_true", help="list sessions from every directory")
@@ -3285,18 +3359,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--html", action="store_true", help="export: a self-contained web page instead of Markdown")
     p.add_argument("-y", "--yes", action="store_true", help="rm: do not ask")
     p.set_defaults(func=cmd_sessions)
-    p = sub.add_parser("trace", help="what each model call of a session was sent and got back")
+    p = sub.add_parser("trace", help=t("查看会话中每次模型调用的请求与响应",
+                                       "what each model call of a session was sent and got back"))
     p.add_argument("id", nargs="?", help="session ID (a unique prefix; default: the latest session here)")
     p.add_argument("--request", type=int, help="print request N exactly as it was sent (JSON)")
     p.add_argument("--verify", action="store_true", help="rebuild every request and check it against its hash")
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")
     p.set_defaults(func=cmd_trace)
-    sub.add_parser("skills", help="list the skills a session here is told about").set_defaults(func=cmd_skills)
-    p = sub.add_parser("mcp", help="MCP servers: list, add, remove; `tools` and `call` reach one from a command")
+    sub.add_parser("skills", help=t("列出当前会话可见的技能",
+                                    "list the skills a session here is told about")).set_defaults(func=cmd_skills)
+    p = sub.add_parser("mcp", help=t("管理 MCP 服务器（list/add/remove/tools/call）",
+                                     "MCP servers: list, add, remove; `tools` and `call` reach one from a command"))
     p.set_defaults(func=cmd_mcp)
     m = p.add_subparsers(dest="action")
-    m.add_parser("list", help="the servers in config.json")
-    a = m.add_parser("add", help="add a server: `add NAME -- COMMAND [ARGS...]` or `add NAME --url URL`")
+    m.add_parser("list", help=t("列出 config.json 中的 MCP 服务", "the servers in config.json"))
+    a = m.add_parser("add", help=t("添加服务：`add NAME -- COMMAND [ARGS...]` 或 `add NAME --url URL`",
+                                   "add a server: `add NAME -- COMMAND [ARGS...]` or `add NAME --url URL`"))
     a.add_argument("server", metavar="NAME")
     a.add_argument("--url", help="a server reached over HTTP")
     a.add_argument("--header", action="append", default=[], metavar="NAME=VALUE",
@@ -3306,22 +3384,26 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--persistent", action="store_true",
                    help="keep a stdio server running in the background across calls (idle timeout 5 min)")
     a.add_argument("argv", nargs="*", metavar="COMMAND", help="after `--`: the command that starts the server")
-    m.add_parser("remove", help="remove a server").add_argument("server", metavar="NAME")
+    m.add_parser("remove", help=t("移除 MCP 服务", "remove a server")).add_argument("server", metavar="NAME")
     d_mcp = m.add_parser("_daemon", help=argparse.SUPPRESS)
     d_mcp.add_argument("server", metavar="NAME")
-    t = m.add_parser("tools", help="a server's tools; with a tool's name, its description and input schema")
-    t.add_argument("server", metavar="NAME")
-    t.add_argument("tool", nargs="?")
-    t.add_argument("--json", action="store_true", help="every tool with its schema, as JSON")
+    t_mcp = m.add_parser("tools", help=t("查看服务工具列表或单个工具的 schema",
+                                         "a server's tools; with a tool's name, its description and input schema"))
+    t_mcp.add_argument("server", metavar="NAME")
+    t_mcp.add_argument("tool", nargs="?")
+    t_mcp.add_argument("--json", action="store_true", help="every tool with its schema, as JSON")
     c = m.add_parser("call",
-                     help="call a tool: `call NAME TOOL '{\"key\": \"value\"}'` (`-` reads the JSON from stdin)")
+                     help=t("调用工具：`call NAME TOOL '{\"key\": \"value\"}'`（`-` 从 stdin 读取 JSON）",
+                            "call a tool: `call NAME TOOL '{\"key\": \"value\"}'` (`-` reads the JSON from stdin)"))
     c.add_argument("server", metavar="NAME")
     c.add_argument("tool")
     c.add_argument("arguments", nargs="?", default="{}")
-    for x in (t, c):
+    for x in (t_mcp, c):
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
-    sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
-    p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
+    sub.add_parser("acp", help=t("通过 stdio 启动 ACP v1 代理供编辑器接入",
+                                 "ACP v1 agent over stdio for editors and other clients")).set_defaults(func=cmd_acp)
+    p = sub.add_parser("web", help=t("启动仅限本机访问的浏览器 Web 工作台",
+                                     "the interface in a browser window, served to this machine only"))
     p.add_argument("--port", type=int, default=None, help="port on 127.0.0.1 (default: any free one, or saved in "
                    "persistent mode)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
@@ -3335,131 +3417,167 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", help="print the address as one JSON line and open nothing "
                    "(what the desktop app uses)")
     p.set_defaults(func=cmd_web)
-    p = sub.add_parser("daemon", help="manage the persistent Hub + messaging gateway daemon")
+    p = _add_sub("daemon", "管理常驻 Hub + 消息网关守护进程",
+                 "manage the persistent Hub + messaging gateway daemon")
     p.add_argument("action", nargs="?", choices=["run", "start", "stop", "status", "restart"], default="status")
-    p.add_argument("--port", type=int, default=None, help="fixed loopback port (default: persisted or 18790)")
-    p.add_argument("--no-gateway", action="store_true", help="run the persistent Hub without starting adapters")
-    p.add_argument("--json", action="store_true", help="print JSON output")
+    p.add_argument("--port", type=int, default=None,
+                   help=t("固定回环端口（默认读取配置或 18790）", "fixed loopback port (default: persisted or 18790)"))
+    p.add_argument("--no-gateway", action="store_true",
+                   help=t("仅运行常驻 Hub，不启动通道适配器", "run the persistent Hub without starting adapters"))
+    p.add_argument("--json", action="store_true", help=t("输出 JSON 格式", "print JSON output"))
     p.set_defaults(func=cmd_daemon)
-    p = sub.add_parser("gateway", help="manage messaging gateway channels, owner pairing, and service configs")
+    p = _add_sub("gateway", "管理消息网关通道、主人配对、密文录入卡与系统服务",
+                 "manage messaging gateway channels, owner pairing, and service configs")
     p.set_defaults(func=cmd_gateway)
     g = p.add_subparsers(dest="action")
-    for name, htext in (("run", "run the persistent daemon + gateway in the foreground"),
-                        ("start", "start the persistent daemon + gateway in the background"),
-                        ("stop", "stop the persistent daemon + gateway"),
-                        ("status", "show gateway and daemon status")):
-        gp = g.add_parser(name, help=htext)
+    for name, zh_h, en_h in (
+        ("run", "在前台运行常驻守护进程与网关", "run the persistent daemon + gateway in the foreground"),
+        ("start", "在后台启动常驻守护进程与网关", "start the persistent daemon + gateway in the background"),
+        ("stop", "停止常驻守护进程与网关", "stop the persistent daemon + gateway"),
+        ("status", "查看网关与守护进程状态", "show gateway and daemon status"),
+    ):
+        gp = g.add_parser(name, help=t(zh_h, en_h))
         gp.add_argument("--port", type=int, default=None)
         gp.add_argument("--json", action="store_true")
-    gp = g.add_parser("pair", help="issue a one-time pairing code")
+    gp = g.add_parser("pair", help=t("签发一次性配对码", "issue a one-time pairing code"))
     gp.add_argument("--platform", default="any")
     gp.add_argument("--user", dest="user_id", default="")
-    gp = g.add_parser("approve", help="approve a pending pairing code")
+    gp = g.add_parser("approve", help=t("审批待处理的配对码", "approve a pending pairing code"))
     gp.add_argument("code")
     gp.add_argument("--platform", default="")
     gp.add_argument("--user", dest="user_id", default="")
-    gp = g.add_parser("allow", help="add an owner user_id to a platform allowlist")
+    gp = g.add_parser("allow", help=t("将主人 user_id 加入指定平台白名单",
+                                      "add an owner user_id to a platform allowlist"))
     gp.add_argument("platform")
     gp.add_argument("user_id")
-    gp = g.add_parser("revoke", help="remove an owner user_id from a platform allowlist")
+    gp = g.add_parser("revoke", help=t("从平台白名单移除 user_id",
+                                       "remove an owner user_id from a platform allowlist"))
     gp.add_argument("platform")
     gp.add_argument("user_id")
-    gp = g.add_parser("bind", help="bind a group chat to 'canonical' or a directory path")
+    gp = g.add_parser("bind", help=t("将群聊绑定到 canonical 主生命流或指定目录",
+                                     "bind a group chat to 'canonical' or a directory path"))
     gp.add_argument("platform")
     gp.add_argument("chat_id")
     gp.add_argument("target")
-    gp = g.add_parser("unbind", help="remove a group chat binding")
+    gp = g.add_parser("unbind", help=t("移除群聊绑定", "remove a group chat binding"))
     gp.add_argument("platform")
     gp.add_argument("chat_id")
-    g.add_parser("channels", help="show redacted channels.json configuration")
-    gp = g.add_parser("add-channel", help="configure a gateway channel non-interactively (0600)")
+    g.add_parser("channels", help=t("查看脱敏后的 channels.json 配置",
+                                    "show redacted channels.json configuration"))
+    gp = g.add_parser("add-channel", help=t("非交互配置网关通道（0600）",
+                                            "configure a gateway channel non-interactively (0600)"))
     gp.add_argument("platform")
     gp.add_argument("--set", dest="set_kv", action="append", default=[], metavar="KEY=VAL")
     gp.add_argument("--env-ref", dest="env_ref", action="append", default=[], metavar="KEY=ENV")
-    gp.add_argument("--secret-stdin", default="", metavar="KEY", help="read a secret field value from stdin")
+    gp.add_argument("--secret-stdin", default="", metavar="KEY",
+                    help=t("从标准输入读取密钥字段值", "read a secret field value from stdin"))
     gp.add_argument("--disable", action="store_true")
-    gp.add_argument("--reload", action="store_true", help="hot-reload running Hub gateway")
+    gp.add_argument("--reload", action="store_true",
+                    help=t("热重载运行中的 Hub 网关", "hot-reload running Hub gateway"))
     gp.add_argument("--json", action="store_true")
-    gp = g.add_parser("remove-channel", help="remove a configured gateway channel")
+    gp = g.add_parser("remove-channel", help=t("移除已配置的网关通道", "remove a configured gateway channel"))
     gp.add_argument("platform")
-    gp.add_argument("--reload", action="store_true", help="hot-reload running Hub gateway")
+    gp.add_argument("--reload", action="store_true",
+                    help=t("热重载运行中的 Hub 网关", "hot-reload running Hub gateway"))
     gp.add_argument("--json", action="store_true")
-    gp = g.add_parser("reload", help="hot-reload gateway adapters on the running Hub without restart")
+    gp = g.add_parser("reload", help=t("无需重启热重载运行中的网关适配器",
+                                       "hot-reload gateway adapters on the running Hub without restart"))
     gp.add_argument("--json", action="store_true")
-    gp = g.add_parser("secret-card", help="send a Feishu password-masked secret-input Card 2.0 form")
+    gp = g.add_parser("secret-card", help=t("发送飞书 Card 2.0 密文凭据录入表单",
+                                            "send a Feishu password-masked secret-input Card 2.0 form"))
     gp.add_argument(
         "--kind",
         default="provider",
         choices=["provider", "provider-key", "provider_key", "channel", "env", "secret"],
-        help="secret card scope",
+        help=t("密文卡片作用域", "secret card scope"),
     )
-    gp.add_argument("--target", default="", help="provider profile name, channel platform, or env var name")
-    gp.add_argument("--chat", default="", help="override Feishu chat_id (defaults to paired owner DM)")
-    gp.add_argument("--note", default="", help="optional context note shown inside the card")
-    gp.add_argument("--no-wakeup", action="store_true", help="do not wake the canonical session after save")
+    gp.add_argument("--target", default="",
+                    help=t("模型配置名、通道平台名或环境变量名",
+                           "provider profile name, channel platform, or env var name"))
+    gp.add_argument("--chat", default="",
+                    help=t("覆盖飞书 chat_id（默认使用已配对主人私聊）",
+                           "override Feishu chat_id (defaults to paired owner DM)"))
+    gp.add_argument("--note", default="",
+                    help=t("卡片内展示的可选用途说明", "optional context note shown inside the card"))
+    gp.add_argument("--no-wakeup", action="store_true",
+                    help=t("保存后不唤醒主生命流会话", "do not wake the canonical session after save"))
     gp.add_argument("--json", action="store_true")
-    gp = g.add_parser("send", help="send a message through the local loopback adapter")
+    gp = g.add_parser("send", help=t("通过本地回环适配器发送测试消息",
+                                     "send a message through the local loopback adapter"))
     gp.add_argument("text")
     gp.add_argument("--chat-id", default="local-dm")
     gp.add_argument("--sender-id", default="local-owner")
     gp.add_argument("--group", action="store_true")
     gp.add_argument("--timeout", type=float, default=120.0)
-    gp = g.add_parser("service-config", help="render or install launchd (macOS) or systemd (Linux) config")
+    gp = g.add_parser("service-config", help=t("生成或安装 launchd (macOS) / systemd (Linux) 自启服务",
+                                               "render or install launchd (macOS) or systemd (Linux) config"))
     gp.add_argument("--platform", default="auto", choices=["auto", "macos", "linux"])
     gp.add_argument(
         "--scope",
         default="auto",
         choices=["auto", "user", "system"],
-        help="Linux systemd scope: auto (root->system, else user), user, or system",
+        help=t("Linux systemd 作用域：auto（root 用 system，否则 user）、user 或 system",
+               "Linux systemd scope: auto (root->system, else user), user, or system"),
     )
     gp.add_argument("--install", action="store_true")
     gp.add_argument("--uninstall", action="store_true")
     gp.add_argument(
         "--no-start",
         action="store_true",
-        help="write/remove unit file without invoking launchctl/systemctl",
+        help=t("仅写入或删除服务文件，不调用 launchctl/systemctl",
+               "write/remove unit file without invoking launchctl/systemctl"),
     )
     gp.add_argument("--port", type=int, default=None)
     gp.add_argument("--label", default="")
     gp.add_argument("--json", action="store_true")
-    p = sub.add_parser("memory", help="search episodic memory, inspect Git snapshots, veto, and roll epochs")
+    p = _add_sub("memory", "检索情景记忆、查看 Git 快照、/veto 回滚与纪元滚动",
+                 "search episodic memory, inspect Git snapshots, veto, and roll epochs")
     p.add_argument(
         "--home",
         default=None,
-        help="override assistant home path (default: $FREEHAND_ASSISTANT_HOME or ~/.ray-fh)",
+        help=t("覆盖助手家目录路径（默认 $FREEHAND_ASSISTANT_HOME 或 ~/.ray-fh）",
+               "override assistant home path (default: $FREEHAND_ASSISTANT_HOME or ~/.ray-fh)"),
     )
     p.set_defaults(func=cmd_memory)
     mem = p.add_subparsers(dest="action")
-    mp = mem.add_parser("search", help="full-text search over archived conversation episodes")
+    mp = mem.add_parser("search", help=t("全文检索归档对话情景", "full-text search over archived conversation episodes"))
     mp.add_argument("query")
     mp.add_argument("--limit", type=int, default=10)
-    mp.add_argument("--since", default=None, help="filter to episodes since YYYY-MM-DD or ISO timestamp")
-    mp.add_argument("--session", default=None, help="filter by session ID or prefix")
+    mp.add_argument("--since", default=None,
+                    help=t("仅检索 YYYY-MM-DD 或 ISO 时间戳之后的记录",
+                           "filter to episodes since YYYY-MM-DD or ISO timestamp"))
+    mp.add_argument("--session", default=None, help=t("按会话 ID 或前缀筛选", "filter by session ID or prefix"))
     mp.add_argument("--json", action="store_true")
-    mp = mem.add_parser("recent", help="list most recent archived episodes")
+    mp = mem.add_parser("recent", help=t("列出最近的归档情景", "list most recent archived episodes"))
     mp.add_argument("--limit", type=int, default=10)
-    mp.add_argument("--session", default=None, help="filter by session ID or prefix")
+    mp.add_argument("--session", default=None, help=t("按会话 ID 或前缀筛选", "filter by session ID or prefix"))
     mp.add_argument("--json", action="store_true")
-    mp = mem.add_parser("show", help="show full lossless record for one episode")
+    mp = mem.add_parser("show", help=t("查看单条情景的完整记录", "show full lossless record for one episode"))
     mp.add_argument("episode_id", type=int)
     mp.add_argument("--json", action="store_true")
-    mp = mem.add_parser("stats", help="show episodic memory, epoch, and Git snapshot counts")
+    mp = mem.add_parser("stats", help=t("查看情景记忆、纪元与 Git 快照统计",
+                                        "show episodic memory, epoch, and Git snapshot counts"))
     mp.add_argument("--json", action="store_true")
-    mp = mem.add_parser("history", help="list assistant-home Git snapshot commits")
+    mp = mem.add_parser("history", help=t("列出助手家目录 Git 快照提交", "list assistant-home Git snapshot commits"))
     mp.add_argument("--limit", type=int, default=20)
     mp.add_argument("--json", action="store_true")
-    mp = mem.add_parser("veto", help="revert the most recent assistant-home Git snapshot")
+    mp = mem.add_parser("veto", help=t("回滚最近一次助手家目录 Git 快照",
+                                       "revert the most recent assistant-home Git snapshot"))
     mp.add_argument("--dry-run", action="store_true")
     mp.add_argument("--json", action="store_true")
-    mp = mem.add_parser("rollover", help="archive current epoch and roll transcript safely")
+    mp = mem.add_parser("rollover", help=t("归档当前纪元并安全滚动对话记录",
+                                           "archive current epoch and roll transcript safely"))
     mp.add_argument("--force", action="store_true")
-    mp.add_argument("--keep", type=int, default=None, help="number of recent clean turns to keep verbatim")
-    mp.add_argument("--session", default=None, help="target session ID or prefix (default: canonical)")
+    mp.add_argument("--keep", type=int, default=None,
+                    help=t("原样保留的最近完整轮数", "number of recent clean turns to keep verbatim"))
+    mp.add_argument("--session", default=None,
+                    help=t("目标会话 ID 或前缀（默认主生命流）", "target session ID or prefix (default: canonical)"))
     mp.add_argument("--json", action="store_true")
-    p = sub.add_parser("worker", help="spawn, list, inspect, steer, or cancel persistent background workers")
+    p = _add_sub("worker", "创建、查看、引导或取消持久后台 Worker",
+                 "spawn, list, inspect, steer, or cancel persistent background workers")
     p.set_defaults(func=cmd_worker)
     wk = p.add_subparsers(dest="action")
-    wp = wk.add_parser("spawn", help="spawn a persistent background worker task")
+    wp = wk.add_parser("spawn", help=t("启动持久后台 Worker 任务", "spawn a persistent background worker task"))
     wp.add_argument("task")
     wp.add_argument("--title", default="")
     wp.add_argument("--cwd", default=None)
@@ -3471,142 +3589,174 @@ def main(argv: list[str] | None = None) -> int:
     wp.add_argument("--origin-chat-id", default="")
     wp.add_argument("--origin-reply-to", default="")
     wp.add_argument("--json", action="store_true")
-    wp = wk.add_parser("list", help="list background workers")
+    wp = wk.add_parser("list", help=t("列出后台 Worker", "list background workers"))
     wp.add_argument("--status", default="all", choices=["all", "active", "done"])
     wp.add_argument("--limit", type=int, default=20)
     wp.add_argument("--json", action="store_true")
-    wp = wk.add_parser("status", help="show status for one background worker")
+    wp = wk.add_parser("status", help=t("查看单个 Worker 状态", "show status for one background worker"))
     wp.add_argument("id")
     wp.add_argument("--json", action="store_true")
-    wp = wk.add_parser("result", help="show result (and optional transcript tail) for one worker")
+    wp = wk.add_parser("result", help=t("查看 Worker 结果与可选对话尾部",
+                                        "show result (and optional transcript tail) for one worker"))
     wp.add_argument("id")
     wp.add_argument("--full", action="store_true")
     wp.add_argument("--json", action="store_true")
-    wp = wk.add_parser("send", help="steer a running worker or resume a finished worker")
+    wp = wk.add_parser("send", help=t("向运行中 Worker 引导指令或唤醒已完成 Worker",
+                                      "steer a running worker or resume a finished worker"))
     wp.add_argument("id")
     wp.add_argument("message")
     wp.add_argument("--json", action="store_true")
-    wp = wk.add_parser("cancel", help="cancel a queued or running background worker")
+    wp = wk.add_parser("cancel", help=t("取消排队或运行中的后台 Worker",
+                                        "cancel a queued or running background worker"))
     wp.add_argument("id")
     wp.add_argument("--json", action="store_true")
-    p = sub.add_parser("notify", help="send a proactive notification to the owner's paired DM(s)")
+    p = _add_sub("notify", "向已配对的主人私聊发送主动通知",
+                 "send a proactive notification to the owner's paired DM(s)")
     p.add_argument("message")
-    p.add_argument("--channel", default="", help="auto (default fallback), all (broadcast), or a platform name")
+    p.add_argument("--channel", default="",
+                   help=t("auto（默认故障转移）、all（广播）或指定平台名",
+                          "auto (default fallback), all (broadcast), or a platform name"))
     p.add_argument("--platform", default="")
     p.add_argument("--chat", default="")
-    p.add_argument("--subject", default="", help="optional email subject")
+    p.add_argument("--subject", default="", help=t("可选邮件主题", "optional email subject"))
     p.add_argument("--mention", action="store_true",
-                   help="queue as a single-surface '顺口提' note in assistant.json instead of pushing")
-    p.add_argument("--source", default="notify", help="source label when using --mention")
+                   help=t("作为单面“顺口提”记入 assistant.json，而非立即推送",
+                          "queue as a single-surface '顺口提' note in assistant.json instead of pushing"))
+    p.add_argument("--source", default="notify", help=t("使用 --mention 时的来源标签", "source label when using --mention"))
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_notify)
-    p = sub.add_parser("home", help="init, export, import, or health-check the portable assistant home")
+    p = _add_sub("home", "初始化、导出、导入或体检便携助手家目录",
+                 "init, export, import, or health-check the portable assistant home")
     p.set_defaults(func=cmd_home)
     hm = p.add_subparsers(dest="action")
-    hmp = hm.add_parser("init", help="initialize ~/.ray-fh files, directories, and local Git repo")
+    hmp = hm.add_parser("init", help=t("初始化 ~/.ray-fh 文件、目录与本地 Git 仓库",
+                                       "initialize ~/.ray-fh files, directories, and local Git repo"))
     hmp.add_argument("--home", default=None)
     hmp.add_argument("--json", action="store_true")
-    hmp = hm.add_parser("export", help="export knowledge, skills, bin, and hot SQLite backups (no secrets)")
+    hmp = hm.add_parser("export", help=t("导出知识、技能、bin 与热备 SQLite（不含密钥）",
+                                         "export knowledge, skills, bin, and hot SQLite backups (no secrets)"))
     hmp.add_argument("dest")
     hmp.add_argument("--home", default=None)
     hmp.add_argument("--json", action="store_true")
-    hmp = hm.add_parser("import", help="verify SHA-256 manifest and restore an exported home bundle")
+    hmp = hm.add_parser("import", help=t("校验 SHA-256 清单并恢复导出的家目录备份包",
+                                         "verify SHA-256 manifest and restore an exported home bundle"))
     hmp.add_argument("src")
     hmp.add_argument("--home", default=None)
     hmp.add_argument("--force", action="store_true")
     hmp.add_argument("--json", action="store_true")
-    hmp = hm.add_parser("doctor", help="read-only integrity and permission check on assistant home")
+    hmp = hm.add_parser("doctor", help=t("只读检查助手家目录完整性与文件权限",
+                                         "read-only integrity and permission check on assistant home"))
     hmp.add_argument("--home", default=None)
     hmp.add_argument("--json", action="store_true")
-    p = sub.add_parser("teach", help="export or import provenance-tracked skills and topics bundles")
+    p = _add_sub("teach", "导出或导入带来源校验和的技能与主题包",
+                 "export or import provenance-tracked skills and topics bundles")
     p.set_defaults(func=cmd_teach)
     tc = p.add_subparsers(dest="action")
-    tcp = tc.add_parser("export", help="export selected skills and/or topics with provenance checksums")
+    tcp = tc.add_parser("export", help=t("导出所选技能或主题（含来源校验和）",
+                                         "export selected skills and/or topics with provenance checksums"))
     tcp.add_argument("dest")
     tcp.add_argument("--skills", default="")
     tcp.add_argument("--topics", default="")
     tcp.add_argument("--source", default="")
     tcp.add_argument("--home", default=None)
     tcp.add_argument("--json", action="store_true")
-    tcp = tc.add_parser("import", help="validate and optionally import a teach bundle")
+    tcp = tc.add_parser("import", help=t("校验并可选应用 teach 分享包",
+                                         "validate and optionally import a teach bundle"))
     tcp.add_argument("src")
     tcp.add_argument("--apply", action="store_true")
     tcp.add_argument("--home", default=None)
     tcp.add_argument("--json", action="store_true")
-    p = sub.add_parser("learning", help="read-only growth scorecard over existing DBs and Git history")
+    p = _add_sub("learning", "只读成长分报告（基于现有数据库与 Git 历史）",
+                 "read-only growth scorecard over existing DBs and Git history")
     p.add_argument("--days", type=int, default=30)
     p.add_argument("--home", default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_learning)
-    p = sub.add_parser("proactive", help="manage pending mentions ('顺口提') and quiet cooldown")
+    p = _add_sub("proactive", "管理待提及事项（顺口提）与静默冷却",
+                 "manage pending mentions ('顺口提') and quiet cooldown")
     p.set_defaults(func=cmd_proactive)
     pr = p.add_subparsers(dest="action")
-    prp = pr.add_parser("mention", help="queue a 1-line note surfaced once on the next substantive turn")
+    prp = pr.add_parser("mention", help=t("将一行便签加入队列，在下一轮有效对话中提及一次",
+                                          "queue a 1-line note surfaced once on the next substantive turn"))
     prp.add_argument("note")
     prp.add_argument("--source", default="manual")
     prp.add_argument("--home", default=None)
     prp.add_argument("--json", action="store_true")
-    prp = pr.add_parser("list", help="list proactive preferences and pending mentions")
+    prp = pr.add_parser("list", help=t("列出主动偏好与待提及事项",
+                                       "list proactive preferences and pending mentions"))
     prp.add_argument("--home", default=None)
     prp.add_argument("--json", action="store_true")
-    prp = pr.add_parser("quiet", help="enable quiet mode for N hours (0 clears quiet mode)")
+    prp = pr.add_parser("quiet", help=t("开启 N 小时静默模式（0 表示关闭）",
+                                        "enable quiet mode for N hours (0 clears quiet mode)"))
     prp.add_argument("hours", nargs="?", type=float, default=24.0)
     prp.add_argument("--home", default=None)
     prp.add_argument("--json", action="store_true")
-    p = sub.add_parser("provider", help="discover, configure, test, and hot-switch model/subscription profiles")
+    p = _add_sub("provider", "探测、配置、测试与热切换模型/订阅配置",
+                 "discover, configure, test, and hot-switch model/subscription profiles")
     p.set_defaults(func=cmd_provider)
     pv = p.add_subparsers(dest="action")
-    pvp = pv.add_parser("detect", help="read-only discovery of local auth, coding-tool CLIs, env vars, and proxies")
+    pvp = pv.add_parser("detect", help=t("只读探测本机认证、编程 CLI、环境变量与代理",
+                                         "read-only discovery of local auth, coding-tool CLIs, env vars, and proxies"))
     pvp.add_argument("--no-probe", action="store_true")
     pvp.add_argument("--json", action="store_true")
-    pvp = pv.add_parser("list", help="list configured provider profiles (redacted)")
+    pvp = pv.add_parser("list", help=t("列出已配置的模型配置（脱敏）", "list configured provider profiles (redacted)"))
     pvp.add_argument("--json", action="store_true")
-    pvp = pv.add_parser("add", help="add or update a named provider profile (0600)")
+    pvp = pv.add_parser("add", help=t("添加或更新命名模型配置（0600）",
+                                      "add or update a named provider profile (0600)"))
     pvp.add_argument("name")
     pvp.add_argument("--preset", default="")
     pvp.add_argument("--protocol", default="", choices=["", *providers.PROVIDERS])
     pvp.add_argument("--base-url", default="")
     pvp.add_argument("--model", default="")
-    pvp.add_argument("--models", default="", help="comma-separated model list")
+    pvp.add_argument("--models", default="", help=t("逗号分隔的模型列表", "comma-separated model list"))
     pvp.add_argument("--api-key-env", default="")
-    pvp.add_argument("--api-key-stdin", action="store_true", help="read API key from stdin (never argv)")
+    pvp.add_argument("--api-key-stdin", action="store_true",
+                     help=t("从标准输入读取 API Key（禁止 argv）", "read API key from stdin (never argv)"))
     pvp.add_argument("--auth", default="")
     pvp.add_argument("--effort", default="")
     pvp.add_argument("--engine", default="", choices=["", "parked-mcp", "replay"])
-    pvp.add_argument("--use", action="store_true", help="activate and hot-switch live session")
+    pvp.add_argument("--use", action="store_true",
+                     help=t("保存后立即启用并热切换当前会话", "activate and hot-switch live session"))
     pvp.add_argument("--json", action="store_true")
-    pvp = pv.add_parser("test", help="test connectivity for a provider profile")
+    pvp = pv.add_parser("test", help=t("测试指定模型配置连通性", "test connectivity for a provider profile"))
     pvp.add_argument("name")
     pvp.add_argument("--model", default=None)
     pvp.add_argument("--timeout", type=float, default=15.0)
     pvp.add_argument("--json", action="store_true")
-    pvp = pv.add_parser("use", help="activate a provider profile and hot-switch live canonical session")
+    pvp = pv.add_parser("use", help=t("启用模型配置并热切换当前主生命流会话",
+                                      "activate a provider profile and hot-switch live canonical session"))
     pvp.add_argument("name")
     pvp.add_argument("--model", default=None)
     pvp.add_argument("--effort", default=None)
     pvp.add_argument("--engine", default=None, choices=["", "parked-mcp", "replay"])
     pvp.add_argument("--json", action="store_true")
-    pvp = pv.add_parser("remove", help="remove a configured provider profile")
+    pvp = pv.add_parser("remove", help=t("移除指定模型配置", "remove a configured provider profile"))
     pvp.add_argument("name")
     pvp.add_argument("--json", action="store_true")
-    pvp = pv.add_parser("fallback", help="inspect or configure ordered automatic fallback profiles")
+    pvp = pv.add_parser("fallback", help=t("查看或配置有序自动降级备用模型链",
+                                           "inspect or configure ordered automatic fallback profiles"))
     pvp.add_argument("--json", action="store_true")
     fb_sub = pvp.add_subparsers(dest="fb_action")
-    fb_ls = fb_sub.add_parser("list", help="list configured fallback chain and active degraded state")
+    fb_ls = fb_sub.add_parser("list", help=t("列出备用降级链与当前降级状态",
+                                             "list configured fallback chain and active degraded state"))
     fb_ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    fb_set = fb_sub.add_parser("set", help="set ordered fallback profile chain")
+    fb_set = fb_sub.add_parser("set", help=t("设置有序备用降级模型链", "set ordered fallback profile chain"))
     fb_set.add_argument("profiles", nargs="+")
-    fb_set.add_argument("--cooldown", type=float, default=None, help="degraded primary cooldown in seconds")
+    fb_set.add_argument("--cooldown", type=float, default=None,
+                        help=t("主模型降级冷却时间（秒）", "degraded primary cooldown in seconds"))
     fb_set.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    fb_clr = fb_sub.add_parser("clear", help="clear fallback model chain")
+    fb_clr = fb_sub.add_parser("clear", help=t("清空备用降级模型链", "clear fallback model chain"))
     fb_clr.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p = sub.add_parser("auth", help="manage interactive subscription CLI and API-key authentication")
+    p = _add_sub("auth", "管理订阅 CLI 与 API Key 交互式认证",
+                 "manage interactive subscription CLI and API-key authentication")
     p.set_defaults(func=cmd_auth)
     au = p.add_subparsers(dest="action")
-    aup = au.add_parser("status", help="show redacted login status across subscription CLIs and API providers")
+    aup = au.add_parser("status", help=t("查看各订阅 CLI 与 API 服务登录状态（脱敏）",
+                                         "show redacted login status across subscription CLIs and API providers"))
     aup.add_argument("provider", nargs="?", default=None)
     aup.add_argument("--json", action="store_true")
-    aup = au.add_parser("login", help="run official interactive login and bind the provider profile")
+    aup = au.add_parser("login", help=t("执行官方交互登录并绑定模型配置",
+                                        "run official interactive login and bind the provider profile"))
     aup.add_argument("provider")
     aup.add_argument("--no-browser", action="store_true")
     aup.add_argument("--force", action="store_true")
@@ -3616,40 +3766,58 @@ def main(argv: list[str] | None = None) -> int:
     aup.add_argument("--profile", default="")
     aup.add_argument("--no-activate", action="store_true")
     aup.add_argument("--json", action="store_true")
-    aup = au.add_parser("logout", help="sign out from a subscription CLI or remove a stored API-key profile")
+    aup = au.add_parser("logout", help=t("登出订阅 CLI 或移除已保存的 API Key 配置",
+                                         "sign out from a subscription CLI or remove a stored API-key profile"))
     aup.add_argument("provider")
     aup.add_argument("-y", "--yes", action="store_true")
     aup.add_argument("--json", action="store_true")
-    p = sub.add_parser("model", help="interactive model and subscription engine picker (Hermes-style)")
+    p = _add_sub("model", "交互式模型与订阅引擎选择器（Hermes 风格）",
+                 "interactive model and subscription engine picker (Hermes-style)")
     p.add_argument("--provider", default="")
     p.add_argument("--model", default="")
     p.add_argument("--effort", default="")
     p.add_argument("--engine", default="", choices=["", "parked-mcp", "replay"])
     p.add_argument("--profile", default="")
-    p.add_argument("--refresh", action="store_true", help="bypass model catalog TTL cache")
-    p.add_argument("--list", action="store_true", help="list providers and auth status non-interactively")
+    p.add_argument("--refresh", action="store_true",
+                   help=t("跳过模型目录缓存强制刷新", "bypass model catalog TTL cache"))
+    p.add_argument("--list", action="store_true",
+                   help=t("非交互列出可用服务商与登录状态", "list providers and auth status non-interactively"))
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_model)
-    p = sub.add_parser("setup", help="interactive setup wizard for home, model, channels, living loop, and daemon")
+    p = _add_sub("setup", "交互式初始化向导（家目录、模型、通道、主动心跳与常驻服务）",
+                 "interactive setup wizard for home, model, channels, living loop, and daemon")
     p.add_argument("section", nargs="?", default=None, choices=["model", "channels", "daemon"])
-    p.add_argument("--from-backup", default=None, help="restore an exported assistant-home .tar.gz before setup")
-    p.add_argument("--force", action="store_true", help="allow --from-backup to overwrite a non-empty home")
+    p.add_argument("--from-backup", default=None,
+                   help=t("向导开始前先恢复导出的助手家目录 .tar.gz 备份包",
+                          "restore an exported assistant-home .tar.gz before setup"))
+    p.add_argument("--force", action="store_true",
+                   help=t("允许 --from-backup 覆盖非空目录", "allow --from-backup to overwrite a non-empty home"))
     p.set_defaults(func=cmd_setup)
-    p = sub.add_parser("cron", help="manage persistent schedules, triggers, pre-filters, and autonomous budget")
+    p = _add_sub("cron", "管理定时任务、事件触发器、预过滤脚本与每日自主预算",
+                 "manage persistent schedules, triggers, pre-filters, and autonomous budget")
     p.set_defaults(func=cmd_cron)
     cr = p.add_subparsers(dest="action")
-    cp = cr.add_parser("add", help="create a cron, heartbeat, one-shot, webhook, or file-watch schedule")
+    cp = cr.add_parser("add", help=t("创建 cron、heartbeat、一次性、webhook 或文件监听任务",
+                                     "create a cron, heartbeat, one-shot, webhook, or file-watch schedule"))
     cp.add_argument("--name", required=True)
     trig = cp.add_mutually_exclusive_group(required=True)
-    trig.add_argument("--cron", help="5-field cron expression or @hourly/@daily/@weekly/@monthly")
-    trig.add_argument("--every", type=float, help="heartbeat interval in seconds")
-    trig.add_argument("--at", help="one-shot ISO-8601 timestamp or unix seconds")
-    trig.add_argument("--webhook", action="store_true", help="authenticated HTTP webhook trigger")
-    trig.add_argument("--watch", help="file, directory, or glob path to watch for changes")
-    cp.add_argument("--watch-interval", type=float, default=None, help="file-watch poll interval in seconds")
+    trig.add_argument("--cron", help=t("5 段 cron 表达式或 @hourly/@daily/@weekly/@monthly",
+                                       "5-field cron expression or @hourly/@daily/@weekly/@monthly"))
+    trig.add_argument("--every", type=float, help=t("心跳间隔秒数", "heartbeat interval in seconds"))
+    trig.add_argument("--at", help=t("一次性 ISO-8601 时间戳或 Unix 秒数",
+                                     "one-shot ISO-8601 timestamp or unix seconds"))
+    trig.add_argument("--webhook", action="store_true",
+                      help=t("带鉴权的 HTTP webhook 触发器", "authenticated HTTP webhook trigger"))
+    trig.add_argument("--watch", help=t("监听变更的文件、目录或 glob 路径",
+                                        "file, directory, or glob path to watch for changes"))
+    cp.add_argument("--watch-interval", type=float, default=None,
+                    help=t("文件监听轮询间隔秒数", "file-watch poll interval in seconds"))
     cp.add_argument("--prompt", default="")
-    cp.add_argument("--check-cmd", default="", help="deterministic shell pre-filter run before invoking LLM")
-    cp.add_argument("--require-output", action="store_true", help="skip if check_cmd stdout is empty")
+    cp.add_argument("--check-cmd", default="",
+                    help=t("调用 LLM 前先执行的零成本 Shell 预过滤命令",
+                           "deterministic shell pre-filter run before invoking LLM"))
+    cp.add_argument("--require-output", action="store_true",
+                    help=t("check_cmd 标准输出为空时跳过", "skip if check_cmd stdout is empty"))
     cp.add_argument("--check-timeout", type=float, default=30.0)
     cp.add_argument("--target", default="worker", choices=["worker", "foreground", "notify"])
     cp.add_argument("--cwd", default=None)
@@ -3661,42 +3829,57 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--notify-chat", default="")
     cp.add_argument("--paused", action="store_true")
     cp.add_argument("--json", action="store_true")
-    cp = cr.add_parser("list", help="list schedules")
+    cp = cr.add_parser("list", help=t("列出定时任务", "list schedules"))
     cp.add_argument("--json", action="store_true")
-    cp = cr.add_parser("show", help="show one schedule and recent run history")
+    cp = cr.add_parser("show", help=t("查看单个定时任务与最近运行记录",
+                                      "show one schedule and recent run history"))
     cp.add_argument("id")
     cp.add_argument("--runs", type=int, default=10)
     cp.add_argument("--include-secret", action="store_true")
     cp.add_argument("--json", action="store_true")
-    for act, htxt in (("enable", "enable a schedule"), ("disable", "pause a schedule"),
-                      ("delete", "delete a schedule")):
-        cp = cr.add_parser(act, help=htxt)
+    for act, zh_h, en_h in (
+        ("enable", "启用定时任务", "enable a schedule"),
+        ("disable", "暂停定时任务", "pause a schedule"),
+        ("delete", "删除定时任务", "delete a schedule"),
+    ):
+        cp = cr.add_parser(act, help=t(zh_h, en_h))
         cp.add_argument("id")
         cp.add_argument("--json", action="store_true")
-    cp = cr.add_parser("run", help="trigger a schedule immediately")
+    cp = cr.add_parser("run", help=t("立即触发一个定时任务", "trigger a schedule immediately"))
     cp.add_argument("id")
-    cp.add_argument("--force", action="store_true", help="bypass check_cmd pre-filter")
+    cp.add_argument("--force", action="store_true",
+                    help=t("跳过 check_cmd 预过滤直接执行", "bypass check_cmd pre-filter"))
     cp.add_argument("--wait", action="store_true")
     cp.add_argument("--timeout", type=float, default=120.0)
     cp.add_argument("--json", action="store_true")
-    cp = cr.add_parser("budget", help="show or update daily autonomous budget usage and limits")
-    cp.add_argument("--unlimited", action="store_true", help="disable all daily autonomous budget caps")
-    cp.add_argument("--reset-defaults", action="store_true", help="restore default daily autonomous budget caps")
-    cp.add_argument("--set-turns", default=None, metavar="N|unlimited", help="set daily max turns or unlimited")
-    cp.add_argument("--set-runs", default=None, metavar="N|unlimited", help="set daily max runs or unlimited")
-    cp.add_argument("--set-cost", default=None, metavar="X|unlimited", help="set daily max USD cost or unlimited")
+    cp = cr.add_parser("budget", help=t("查看或调整每日自主预算使用量与上限",
+                                        "show or update daily autonomous budget usage and limits"))
+    cp.add_argument("--unlimited", action="store_true",
+                    help=t("关闭全部每日自主预算上限", "disable all daily autonomous budget caps"))
+    cp.add_argument("--reset-defaults", action="store_true",
+                    help=t("恢复默认每日自主预算上限", "restore default daily autonomous budget caps"))
+    cp.add_argument("--set-turns", default=None, metavar="N|unlimited",
+                    help=t("设置每日最大轮次或无限制", "set daily max turns or unlimited"))
+    cp.add_argument("--set-runs", default=None, metavar="N|unlimited",
+                    help=t("设置每日最大运行次数或无限制", "set daily max runs or unlimited"))
+    cp.add_argument("--set-cost", default=None, metavar="X|unlimited",
+                    help=t("设置每日最大费用（USD）或无限制", "set daily max USD cost or unlimited"))
     cp.add_argument("--json", action="store_true")
-    cp = cr.add_parser("install-reflection", help="create paused-by-default daily and weekly reflection schedules")
+    cp = cr.add_parser("install-reflection", help=t("安装默认暂停的每日与每周反思任务",
+                                                    "create paused-by-default daily and weekly reflection schedules"))
     cp.add_argument("--json", action="store_true")
-    cp = cr.add_parser("install-living", help="install idle-explore heartbeat and daily-reflection presets")
-    cp.add_argument("--enable", action="store_true", help="enable both presets immediately (default: paused)")
+    cp = cr.add_parser("install-living", help=t("安装闲时探索心跳与每日反思预设",
+                                                "install idle-explore heartbeat and daily-reflection presets"))
+    cp.add_argument("--enable", action="store_true",
+                    help=t("立即启用两个预设（默认暂停）", "enable both presets immediately (default: paused)"))
     cp.add_argument("--json", action="store_true")
     cr.add_parser("_check-idle-explore", help=argparse.SUPPRESS)
-    p = sub.add_parser("ideas", help="manage lightweight idea pool (~/.ray-fh/ideas.sqlite)")
-    p.add_argument("--home", default=None, help="override assistant home path")
+    p = _add_sub("ideas", "管理轻量灵感池（~/.ray-fh/ideas.sqlite）",
+                 "manage lightweight idea pool (~/.ray-fh/ideas.sqlite)")
+    p.add_argument("--home", default=None, help=t("覆盖助手家目录路径", "override assistant home path"))
     p.set_defaults(func=cmd_ideas)
     id_sub = p.add_subparsers(dest="action")
-    ip = id_sub.add_parser("add", help="add a new idea")
+    ip = id_sub.add_parser("add", help=t("添加一条新灵感", "add a new idea"))
     ip.add_argument("title")
     ip.add_argument("--body", default="")
     ip.add_argument("--tags", default="")
@@ -3704,15 +3887,15 @@ def main(argv: list[str] | None = None) -> int:
     ip.add_argument("--status", default="open", choices=["open", "exploring", "done", "dismissed"])
     ip.add_argument("--source", default="manual")
     ip.add_argument("--json", action="store_true")
-    ip = id_sub.add_parser("list", help="list ideas")
+    ip = id_sub.add_parser("list", help=t("列出灵感", "list ideas"))
     ip.add_argument("--status", default="all", choices=["all", "active", "open", "exploring", "done", "dismissed"])
     ip.add_argument("--tag", default="")
     ip.add_argument("--limit", type=int, default=50)
     ip.add_argument("--json", action="store_true")
-    ip = id_sub.add_parser("show", help="show one idea")
+    ip = id_sub.add_parser("show", help=t("查看单条灵感", "show one idea"))
     ip.add_argument("id")
     ip.add_argument("--json", action="store_true")
-    ip = id_sub.add_parser("update", help="update an idea")
+    ip = id_sub.add_parser("update", help=t("更新灵感内容或状态", "update an idea"))
     ip.add_argument("id")
     ip.add_argument("--title", default=None)
     ip.add_argument("--body", default=None)
@@ -3720,11 +3903,15 @@ def main(argv: list[str] | None = None) -> int:
     ip.add_argument("--priority", type=int, default=None)
     ip.add_argument("--status", default=None, choices=["open", "exploring", "done", "dismissed"])
     ip.add_argument("--json", action="store_true")
-    for act, htxt in (("done", "mark an idea done"), ("dismiss", "dismiss an idea")):
-        ip = id_sub.add_parser(act, help=htxt)
+    for act, zh_h, en_h in (
+        ("done", "标记灵感为已完成", "mark an idea done"),
+        ("dismiss", "忽略一条灵感", "dismiss an idea"),
+    ):
+        ip = id_sub.add_parser(act, help=t(zh_h, en_h))
         ip.add_argument("id")
         ip.add_argument("--json", action="store_true")
-    p = sub.add_parser("reflect", help="run or preview light, daily, or weekly reflection")
+    p = _add_sub("reflect", "执行或预览 light/daily/weekly 反思",
+                 "run or preview light, daily, or weekly reflection")
     p.add_argument("--tier", required=True, choices=["light", "daily", "weekly"])
     p.add_argument("--model", default=None)
     p.add_argument("--provider", default=None, choices=list(providers.PROVIDERS))
@@ -3732,13 +3919,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-cost", type=float, default=None)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true")
-    p.add_argument("--home", default=None, help="override assistant home path")
+    p.add_argument("--home", default=None, help=t("覆盖助手家目录路径", "override assistant home path"))
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_reflect)
-    p = sub.add_parser("rsi", help="Level 3 code-level self-improvement experiments, Watchdog, and /veto-code")
+    p = _add_sub("rsi", "Level 3 代码级自进化实验、看门狗与 /veto-code",
+                 "Level 3 code-level self-improvement experiments, Watchdog, and /veto-code")
     p.set_defaults(func=cmd_rsi)
     rp = p.add_subparsers(dest="action")
-    ra = rp.add_parser("run", help="run an isolated RSI experiment in a git worktree")
+    ra = rp.add_parser("run", help=t("在隔离 git worktree 中启动 RSI 实验",
+                                     "run an isolated RSI experiment in a git worktree"))
     ra.add_argument("hypothesis")
     ra.add_argument("--repo", default=None)
     ra.add_argument("--mode", default=None, choices=["auto", "confirm"])
@@ -3753,52 +3942,62 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument("--wait", action="store_true")
     ra.add_argument("--timeout", type=float, default=300.0)
     ra.add_argument("--json", action="store_true")
-    ra = rp.add_parser("list", help="list RSI experiments")
+    ra = rp.add_parser("list", help=t("列出 RSI 实验", "list RSI experiments"))
     ra.add_argument("--status", default="all")
     ra.add_argument("--limit", type=int, default=30)
     ra.add_argument("--json", action="store_true")
-    ra = rp.add_parser("show", help="show details for one RSI experiment")
+    ra = rp.add_parser("show", help=t("查看单个 RSI 实验详情", "show details for one RSI experiment"))
     ra.add_argument("id")
     ra.add_argument("--json", action="store_true")
-    ra = rp.add_parser("verify", help="re-run invariant and objective verification checks on a worktree")
+    ra = rp.add_parser("verify", help=t("在 worktree 中重跑不变量与客观验证",
+                                        "re-run invariant and objective verification checks on a worktree"))
     ra.add_argument("id")
     ra.add_argument("--eval-cmd", default="")
     ra.add_argument("--allow-protected", action="store_true")
     ra.add_argument("--json", action="store_true")
-    ra = rp.add_parser("promote", help="promote a verified RSI experiment via external Watchdog")
+    ra = rp.add_parser("promote", help=t("通过外部 Watchdog 发布已验证的 RSI 实验",
+                                         "promote a verified RSI experiment via external Watchdog"))
     ra.add_argument("id")
     ra.add_argument("--no-restart", action="store_true")
     ra.add_argument("--health-cmd", default="")
     ra.add_argument("--timeout", type=float, default=30.0)
     ra.add_argument("--json", action="store_true")
-    ra = rp.add_parser("reject", help="reject an RSI experiment and remove its worktree")
+    ra = rp.add_parser("reject", help=t("拒绝 RSI 实验并清理 worktree",
+                                        "reject an RSI experiment and remove its worktree"))
     ra.add_argument("id")
     ra.add_argument("--reason", default="")
     ra.add_argument("--json", action="store_true")
-    ra = rp.add_parser("veto", help="revert the latest promoted RSI code commit (/veto-code)")
+    ra = rp.add_parser("veto", help=t("回滚最近一次已发布的 RSI 代码提交（/veto-code）",
+                                      "revert the latest promoted RSI code commit (/veto-code)"))
     ra.add_argument("--repo", default=None)
     ra.add_argument("--dry-run", action="store_true")
     ra.add_argument("--no-restart", action="store_true")
     ra.add_argument("--timeout", type=float, default=30.0)
     ra.add_argument("--json", action="store_true")
-    ra = rp.add_parser("status", help="show RSI mode, counts, and watchdog state")
+    ra = rp.add_parser("status", help=t("查看 RSI 模式、实验计数与看门狗状态",
+                                        "show RSI mode, counts, and watchdog state"))
     ra.add_argument("--json", action="store_true")
-    p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
+    p = sub.add_parser("stats", help=t("统计 Token 用量（含本地 Codex / Claude Code 日志）",
+                                       "token use: Freehand, and Codex and Claude Code from their local logs"))
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")
     p.set_defaults(func=cmd_stats)
-    p = sub.add_parser("doctor", help="combined health check: environment, home, auth, daemon, and gateway")
+    p = _add_sub("doctor", "综合体检：运行环境、家目录、认证、守护进程与网关",
+                 "combined health check: environment, home, auth, daemon, and gateway")
     p.add_argument("--home", default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_doctor)
-    p = sub.add_parser("gc", help="reclaim disk space under ~/.freehand (old trash, orphan traces, snapshots)")
+    p = sub.add_parser("gc", help=t("清理 ~/.freehand 下过期回收站、孤儿 trace 与快照",
+                                    "reclaim disk space under ~/.freehand (old trash, orphan traces, snapshots)"))
     p.add_argument("--days", type=float, default=30,
                    help="clean trash and outputs older than this many days (default 30)")
     p.add_argument("--dry-run", action="store_true", help="show what would be removed without deleting anything")
     p.set_defaults(func=cmd_gc)
-    sub.add_parser("update", help="upgrade Freehand with the tool that installed it (uv, pipx or pip)").set_defaults(
+    sub.add_parser("update", help=t("使用原安装工具（uv/pipx/pip）升级",
+                                    "upgrade Freehand with the tool that installed it (uv, pipx or pip)")).set_defaults(
         func=cmd_update)
-    p = sub.add_parser("check", help="live check of a provider or sign-in with a tiny agent run")
+    p = sub.add_parser("check", help=t("通过一次极简运行验证服务商或登录态连通性",
+                                       "live check of a provider or sign-in with a tiny agent run"))
     p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. gemini, deepseek)")
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))
     p.add_argument("--api-base", default=argparse.SUPPRESS, help="API base URL")

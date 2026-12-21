@@ -21,6 +21,7 @@ from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, session, ui
 from freehand.assistant import home as assistant_home
+from freehand.assistant import i18n
 from freehand.assistant import lifecycle as assistant_lifecycle
 from freehand.assistant import providers as asst_providers
 from freehand.runtime import imagefiles
@@ -785,9 +786,7 @@ class Controller:
                             if cand != primary:
                                 self._fallback_state.active_fallback_name = cand
                                 if problem:
-                                    self._pre_turn_failover_notice = (
-                                        f"⚠️ 主模型 {primary} 暂不可用，已自动降级到备用模型 {cand} 完成本次回复"
-                                    )
+                                    self._pre_turn_failover_notice = i18n.format_failover_notice(primary, cand)
                             problem = None
                             break
                         self._fallback_state.mark_failed(
@@ -997,6 +996,7 @@ class Controller:
         plan = self._failover_plan()
         failover_notice = self._pre_turn_failover_notice
         self._pre_turn_failover_notice = ""
+        failover_info: dict[str, str] | None = None
         pre_items_len = len(self.agent.items)
 
         def _exec_attempt(img_parts: list[dict[str, Any]]) -> tuple[str, str]:
@@ -1048,7 +1048,8 @@ class Controller:
                     if status in ("replied", "done"):
                         if cand == primary and probing_primary:
                             self._fallback_state.mark_recovered(primary)
-                            failover_notice = f"✅ 主模型 {primary} 已恢复"
+                            failover_notice = i18n.format_recovery_notice(primary)
+                            failover_info = {"kind": "recovered", "primary": primary, "fallback": ""}
                             self.emit({
                                 "type": "model_recovered",
                                 "primary": primary,
@@ -1056,9 +1057,8 @@ class Controller:
                             })
                         elif cand != primary and (idx > 0 or (prev_active_fb and cand != prev_active_fb)
                                                   or failover_notice):
-                            failover_notice = (
-                                f"⚠️ 主模型 {primary} 暂不可用，已自动降级到备用模型 {cand} 完成本次回复"
-                            )
+                            failover_notice = i18n.format_failover_notice(primary, cand)
+                            failover_info = {"kind": "failover", "primary": primary, "fallback": cand}
                             self.emit({
                                 "type": "model_failover",
                                 "primary": primary,
@@ -1131,6 +1131,7 @@ class Controller:
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
                    "elapsed_s": elapsed_s,
                    **({"failover_notice": failover_notice} if failover_notice else {}),
+                   **({"failover_info": failover_info} if failover_info else {}),
                    **({"source": turn_source} if turn_source else {})})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)

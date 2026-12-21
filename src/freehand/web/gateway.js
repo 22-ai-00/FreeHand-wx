@@ -172,6 +172,7 @@
       const turnText = `${bud.turns || 0} / ${turnMax}`;
       const runText = `${bud.runs || 0} / ${runMax}`;
       const statusText = bud.tripped ? tr("Tripped", "已熔断")
+        : bud.wind_down ? tr("Wind-down", "即将达限")
         : bud.unlimited ? tr("Unlimited", "无限制") : tr("OK", "正常");
       budSec.append(
         el("h3", "", tr("Autonomous Budget", "自主预算守卫")),
@@ -347,6 +348,24 @@
         el("h3", "", tr("Model Providers", "模型与订阅配置")),
         kvRow(tr("Active profile", "当前配置"), prov.active || tr("None (defaults/env)", "无（默认/环境变量）")),
       );
+      const fbs = Array.isArray(prov.fallbacks) ? prov.fallbacks : [];
+      if (fbs.length) {
+        const cd = Number(prov.fallback_cooldown_seconds || 0);
+        provSec.append(kvRow(
+          tr("Fallback chain", "备用降级链"),
+          `${fbs.join(" → ")} (${tr("Cooldown", "冷却")} ${cd}s)`,
+        ));
+      }
+      const fbState = prov.fallback_state || null;
+      if (fbState && fbState.degraded) {
+        provSec.append(kvRow(
+          tr("Degraded", "降级中"),
+          tr(
+            `active fallback ${fbState.active_fallback || "none"} (retry in ${fbState.cooldown_remaining_s || 0}s)`,
+            `当前备用 ${fbState.active_fallback || "无"}（${fbState.cooldown_remaining_s || 0}s 后重试主模型）`,
+          ),
+        ));
+      }
       const profList = Array.isArray(prov.profiles) ? prov.profiles : [];
       if (!profList.length) {
         provSec.append(el("p", "empty", tr("No saved provider profiles yet.", "暂无已保存的模型配置。")));
@@ -361,7 +380,8 @@
           );
           card.append(head);
           const keyLabel = p.api_key_masked || (p.api_key_env ? `env:${p.api_key_env}` : (p.auth || "auto"));
-          card.append(el("div", "gw-meta", `${p.model || "(unset)"} · ${keyLabel}`));
+          const fbTag = p.fallback_order ? ` · fb#${p.fallback_order}` : "";
+          card.append(el("div", "gw-meta", `${p.model || "(unset)"} · ${keyLabel}${fbTag}`));
           if (!p.active) {
             const actions = el("div", "gw-actions");
             const useBtn = el("button", "btn", tr("Use", "切换"));
@@ -405,6 +425,17 @@
         card.append(head);
         if (st.reconnects) card.append(el("div", "gw-meta", tr(`Reconnects: ${st.reconnects}`, `重连次数：${st.reconnects}`)));
         if (st.error) card.append(el("div", "gw-err", st.error));
+        if (st.platform === "feishu" && data.enabled && (data.owners?.feishu || []).length) {
+          const actions = el("div", "gw-actions");
+          const cardBtn = el("button", "btn", tr("Send secret card", "发送密文录入卡"));
+          cardBtn.type = "button";
+          cardBtn.addEventListener("click", guard(async () => {
+            await api("/api/gateway/secret-card", { kind: "provider" });
+            toast(tr("Secret card sent to Feishu", "已向飞书发送密文录入卡"));
+          }));
+          actions.append(cardBtn);
+          card.append(actions);
+        }
         adaptersSec.append(card);
       }
     }

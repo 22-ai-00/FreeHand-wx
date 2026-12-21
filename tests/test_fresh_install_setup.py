@@ -142,6 +142,8 @@ def test_loopback_proxy_bypass_and_socksio(monkeypatch):
     monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
     monkeypatch.setenv("NO_PROXY", "")
     monkeypatch.setenv("no_proxy", "")
+    # Reset stdlib's cached global opener so earlier tests do not leak stale NO_PROXY rules.
+    monkeypatch.setattr(urllib.request, "_opener", None)
 
     # httpx must initialize cleanly under socks5h:// with socksio installed.
     client = httpx.Client()
@@ -641,7 +643,8 @@ def test_install_sh_posix_wget_xdg_and_linux_capabilities(tmp_path):
         shim.chmod(0o755)
     both_res = _run_install("--setup", path_env=f"{pref_bin}:/usr/bin:/bin", home_dir=pref_home)
     assert both_res.returncode == 0, both_res.stderr
-    for expected in ("Ray（文鳐）installed into", "ray setup", "ray model", "ray auth status", "ray doctor"):
+    assert "Ray（文鳐）installed into" in both_res.stdout or "Ray（文鳐）已安装到" in both_res.stdout
+    for expected in ("ray setup", "ray model", "ray auth status", "ray doctor"):
         assert expected in both_res.stdout
     assert inv_log.read_text(encoding="utf-8").splitlines() == ["ray --version", "ray setup"]
     inv_log.unlink()

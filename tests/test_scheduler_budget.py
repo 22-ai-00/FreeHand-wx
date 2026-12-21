@@ -480,7 +480,9 @@ def test_cli_notify_cron_and_gateway_cron_commands(tmp_path, capsys):
         # Gateway /status and /cron commands
         st_res = local.submit({"text": "/status", "chat_id": "dm-cli", "sender_id": "owner-1"}, wait=True, timeout=10)
         st_text = st_res["outbox"][-1]["text"]
-        assert "Schedules:" in st_text and "Autonomous budget" in st_text and "Ideas:" in st_text
+        assert any(t in st_text for t in ("Schedules:", "定时任务："))
+        assert any(t in st_text for t in ("Autonomous budget", "自主预算"))
+        assert any(t in st_text for t in ("Ideas:", "灵感池："))
 
         c_res = local.submit({"text": "/cron", "chat_id": "dm-cli", "sender_id": "owner-1"}, wait=True, timeout=10)
         assert sid in c_res["outbox"][-1]["text"]
@@ -490,28 +492,28 @@ def test_cli_notify_cron_and_gateway_cron_commands(tmp_path, capsys):
             wait=True,
             timeout=10,
         )
-        assert "Paused" in p_res["outbox"][-1]["text"]
+        assert any(t in p_res["outbox"][-1]["text"] for t in ("Paused", "已暂停"))
 
         r_res = local.submit(
             {"text": f"/cron resume {sid}", "chat_id": "dm-cli", "sender_id": "owner-1"},
             wait=True,
             timeout=10,
         )
-        assert "Resumed" in r_res["outbox"][-1]["text"]
+        assert any(t in r_res["outbox"][-1]["text"] for t in ("Resumed", "已恢复"))
 
         b_res = local.submit(
             {"text": "/cron budget", "chat_id": "dm-cli", "sender_id": "owner-1"},
             wait=True,
             timeout=10,
         )
-        assert "Autonomous budget" in b_res["outbox"][-1]["text"]
+        assert any(t in b_res["outbox"][-1]["text"] for t in ("Autonomous budget", "每日自主预算"))
 
         d_res = local.submit(
             {"text": f"/cron del {sid}", "chat_id": "dm-cli", "sender_id": "owner-1"},
             wait=True,
             timeout=10,
         )
-        assert "Deleted" in d_res["outbox"][-1]["text"]
+        assert any(t in d_res["outbox"][-1]["text"] for t in ("Deleted", "已删除"))
         assert hub.scheduler.list_schedules() == []
     finally:
         httpd.shutdown()

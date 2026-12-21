@@ -261,7 +261,7 @@ def test_self_evolution_live_skill_bin_and_veto_and_gitignore(tmp_path):
 
         # Single /veto reverts ALL self-authored files cleanly while keeping ignored runtime state.
         v_res = local.submit({"text": "/veto", "chat_id": "dm-evo", "sender_id": "owner-1"}, wait=True, timeout=10.0)
-        assert "Reverted commit" in v_res["outbox"][-1]["text"]
+        assert any(t in v_res["outbox"][-1]["text"] for t in ("Reverted commit", "已回滚提交"))
         assert not skill_md.exists()
         assert not bin_tool.exists()
         assert not (home.journal_dir / "2026-12-19.md").exists()

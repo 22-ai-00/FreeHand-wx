@@ -14,6 +14,7 @@ from typing import Any
 
 from freehand import session
 from freehand.assistant import home as assistant_home
+from freehand.assistant import i18n
 from freehand.control import IMAGES_MAX, ControlError, Controller
 from freehand.gateway import commands
 from freehand.gateway.adapters.dingtalk import DingTalkAdapter
@@ -39,6 +40,19 @@ _QUIET_PHRASE_RE = re.compile(
 PROGRESS_INTERVAL_S = 3.0
 _PROACTIVE_SOURCES = ("worker-handback:", "schedule:", "reflection:", "secret-card:")
 FEISHU_INBOUND_TAG = "[channel: feishu | secret-card: ray gateway secret-card]"
+
+
+def _resolve_failover_notice(ev: dict[str, Any]) -> str:
+    info = ev.get("failover_info")
+    if isinstance(info, dict):
+        kind = str(info.get("kind") or "")
+        primary = str(info.get("primary") or "")
+        fallback = str(info.get("fallback") or "")
+        if kind == "recovered" and primary:
+            return i18n.format_recovery_notice(primary)
+        if kind == "failover" and primary and fallback:
+            return i18n.format_failover_notice(primary, fallback)
+    return str(ev.get("failover_notice") or "").strip()
 
 
 def _sanitize_filename(name: str) -> str:
@@ -173,7 +187,11 @@ class _DeliveryStream:
                     if now - last_progress_at >= self.progress_interval_s:
                         last_progress_at = now
                         name = str(ev.get("name") or "tool")
-                        label = "Running" if kind == "tool_start" else "Finished"
+                        label = (
+                            i18n.tr("正在运行", "Running")
+                            if kind == "tool_start"
+                            else i18n.tr("已完成", "Finished")
+                        )
                         progress_text = f"{label} `{name}`…"
                         if kind == "tool_start" and isinstance(ev.get("args"), dict):
                             desc = str(ev["args"].get("description") or ev["args"].get("command") or "").strip()
@@ -210,12 +228,17 @@ class _DeliveryStream:
                     status = str(ev.get("status") or "")
                     summary = str(ev.get("summary") or "").strip()
                     if status == "interrupted":
-                        body = (final + "\n\n[Stopped]").strip() if final else "[Stopped]"
+                        stopped_tag = i18n.tr("[已停止]", "[Stopped]")
+                        body = (final + f"\n\n{stopped_tag}").strip() if final else stopped_tag
                     elif status == "error":
-                        body = f"Error: {summary}" if summary else (final or "Turn failed.")
+                        body = (
+                            i18n.tr(f"错误：{summary}", f"Error: {summary}")
+                            if summary
+                            else (final or i18n.tr("本轮执行失败。", "Turn failed."))
+                        )
                     else:
-                        body = final or summary or "(done)"
-                    notice = str(ev.get("failover_notice") or "").strip()
+                        body = final or summary or i18n.tr("（已完成）", "(done)")
+                    notice = _resolve_failover_notice(ev)
                     if notice and status in ("replied", "done"):
                         body = f"{notice}\n\n{body}" if body else notice
                     attachments = self._extract_images(body)
@@ -477,7 +500,7 @@ class GatewayManager:
                 elif kind == "turn_end" and (ev.get("source") == source or active):
                     turn_status = str(ev.get("status") or "")
                     turn_summary = str(ev.get("summary") or "")
-                    failover_notice = str(ev.get("failover_notice") or "").strip()
+                    failover_notice = _resolve_failover_notice(ev)
                     if step_text.strip():
                         last_text = step_text
                         step_text = ""
@@ -814,14 +837,17 @@ class GatewayManager:
         try:
             controller = self.resolve_controller(msg, create=True)
         except ControlError as exc:
-            self._send_reply(adapter, msg, f"Could not open session: {exc}")
+            self._send_reply(adapter, msg, i18n.tr(f"无法打开会话：{exc}", f"Could not open session: {exc}"))
             return {"status": "error", "error": str(exc), "async": False}
         except Exception as exc:  # noqa: BLE001
-            self._send_reply(adapter, msg, f"Could not open session: {exc}")
+            self._send_reply(adapter, msg, i18n.tr(f"无法打开会话：{exc}", f"Could not open session: {exc}"))
             return {"status": "error", "error": str(exc), "async": False}
 
         if controller is None:
-            hint = "This group chat is not bound yet. Bind it with `/bind canonical` or `/bind <path>`."
+            hint = i18n.tr(
+                "当前群聊尚未绑定。请先使用 `/bind canonical` 或 `/bind <path>` 绑定。",
+                "This group chat is not bound yet. Bind it with `/bind canonical` or `/bind <path>`.",
+            )
             self._send_reply(adapter, msg, hint)
             return {"status": "unbound", "async": False}
 
@@ -874,7 +900,7 @@ class GatewayManager:
             if created_stream is not None:
                 created_stream.stop()
                 self._drop_delivery((controller.dir.name, msg.platform, msg.chat_id), created_stream)
-            self._send_reply(adapter, msg, f"Refused: {exc}")
+            self._send_reply(adapter, msg, i18n.tr(f"已拒绝：{exc}", f"Refused: {exc}"))
             return {"status": "error", "error": str(exc), "async": False}
 
         return {

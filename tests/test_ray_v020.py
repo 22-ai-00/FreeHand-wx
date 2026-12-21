@@ -141,7 +141,8 @@ def test_budget_zero_still_blocks_and_unlimited_never_trips_or_winds_down(tmp_pa
     assert budget_mod.per_run_limits(None, None, requested_max_turns=12, requested_max_cost_usd=1.5) == (12, 1.5)
 
     summary = budget_mod.format_summary(snap)
-    assert "5000 / unlimited" in summary and "unlimited" in summary and "[UNLIMITED]" in summary
+    assert any(t in summary for t in ("5000 / unlimited", "5000 / 无限制"))
+    assert any(t in summary for t in ("[UNLIMITED]", "[无限制]"))
 
     # Partial unlimited: cost unlimited, turns=5 trips only turns and triggers 85% wind-down at 5.
     (home / "assistant.json").write_text(
@@ -212,14 +213,15 @@ def test_budget_cli_and_gateway_commands(tmp_path, capsys):
             wait=True,
             timeout=10,
         )
-        assert "unlimited" in r_unlim["outbox"][-1]["text"].lower()
+        assert any(t in r_unlim["outbox"][-1]["text"].lower() for t in ("unlimited", "无限制"))
 
         r_set = local.submit(
             {"text": "/cron budget set turns=90 runs=unlimited cost=2.5", "chat_id": "dm-b", "sender_id": "owner-1"},
             wait=True,
             timeout=10,
         )
-        assert "90" in r_set["outbox"][-1]["text"] and "unlimited" in r_set["outbox"][-1]["text"]
+        r_set_txt = r_set["outbox"][-1]["text"]
+        assert "90" in r_set_txt and any(t in r_set_txt for t in ("unlimited", "无限制"))
 
         r_def = local.submit(
             {"text": "/cron budget reset", "chat_id": "dm-b", "sender_id": "owner-1"},
@@ -319,7 +321,11 @@ def test_auto_fallback_cooldown_cascade_recovery_no_dup_and_manual_clear(tmp_pat
         assert r1["result"]["status"] == "started"
         finals1 = [m["text"] for m in r1["outbox"] if not m["progress"]]
         assert any("REPLY_FROM_FB2" in t for t in finals1)
-        assert any("⚠️ 主模型 primary 暂不可用，已自动降级到备用模型 fb2 完成本次回复" in t for t in finals1)
+        assert any(
+            "⚠️ 主模型 primary 暂不可用，已自动降级到备用模型 fb2 完成本次回复" in t
+            or "Primary model primary is unavailable; automatically fell back to fb2" in t
+            for t in finals1
+        )
 
         canon = hub.ensure_assistant_session()
         assert _count_user_messages(canon.dir) == 1
@@ -343,7 +349,8 @@ def test_auto_fallback_cooldown_cascade_recovery_no_dup_and_manual_clear(tmp_pat
         # /model shows primary + fallback chain + degraded state.
         m_info = local.submit({"text": "/model", "chat_id": "dm-fb", "sender_id": "owner-1"}, wait=True, timeout=10)
         m_text = m_info["outbox"][-1]["text"]
-        assert "primary" in m_text and "fb1" in m_text and "fb2" in m_text and "Degraded:" in m_text
+        assert "primary" in m_text and "fb1" in m_text and "fb2" in m_text
+        assert any(t in m_text for t in ("Degraded:", "降级中："))
 
         # Swap primary URL to healthy server (simulating recovery) and wait for cooldown expiry.
         hub.providers.add_profile(
@@ -362,7 +369,10 @@ def test_auto_fallback_cooldown_cascade_recovery_no_dup_and_manual_clear(tmp_pat
         assert r3["result"]["status"] == "started"
         finals3 = [m["text"] for m in r3["outbox"] if not m["progress"]]
         assert any("REPLY_FROM_PRIMARY_RECOVERED" in t for t in finals3)
-        assert any("✅ 主模型 primary 已恢复" in t for t in finals3)
+        assert any(
+            "✅ 主模型 primary 已恢复" in t or "Primary model primary has recovered." in t
+            for t in finals3
+        )
         assert hub.fallback_state.status()["degraded"] is False
 
         # Manual /model <name> immediately clears degraded cooldown state.
@@ -446,7 +456,7 @@ def test_stop_never_triggers_fallback_and_worker_inherits_fallback(tmp_path, cap
             wait=True,
             timeout=10,
         )
-        assert "cleared" in gw_clr["outbox"][-1]["text"].lower()
+        assert any(t in gw_clr["outbox"][-1]["text"].lower() for t in ("cleared", "已清空"))
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -609,7 +619,7 @@ def test_feishu_secret_card_schema_owner_gate_nonce_persistence_and_redaction(tm
         assert repl_card["schema"] == "2.0"
         repl_json = json.dumps(repl_card, ensure_ascii=False)
         assert "deepseek-flash" in repl_json and "sk-...505c" in repl_json
-        assert "密钥未进入聊天记录与记忆库" in repl_json
+        assert any(t in repl_json for t in ("密钥未进入聊天记录与记忆库", "Secret never entered chat history or memory"))
         assert fake_secret not in repl_json
         assert all(el["tag"] != "form" and el["tag"] != "input" for el in repl_card["body"]["elements"])
         assert stat.S_IMODE(pstore.path.stat().st_mode) == 0o600
@@ -641,7 +651,8 @@ def test_feishu_secret_card_schema_owner_gate_nonce_persistence_and_redaction(tm
             "action": {"value": {"ray_action": "secret_cancel", "nonce": c_nonce}},
         }, now=1021.0)
         assert r_cancel["toast"]["type"] == "info"
-        assert "已取消本次安全录入" in json.dumps(r_cancel["card"]["data"], ensure_ascii=False)
+        cancel_json = json.dumps(r_cancel["card"]["data"], ensure_ascii=False)
+        assert any(t in cancel_json for t in ("已取消本次安全录入", "Secret entry canceled."))
         assert c_nonce not in adapter._secret_nonces
 
         # Channel submission saves to 0600 channels.json and triggers non-blocking reload.
@@ -713,7 +724,8 @@ def test_secret_card_gateway_commands_hub_endpoint_and_cli(tmp_path, capsys):
         # Non-Feishu channel gets polite guidance.
         non_fs = local.submit({"text": "/secret provider", "chat_id": "dm-l", "sender_id": "owner-1"},
                               wait=True, timeout=10)
-        assert "Feishu" in non_fs["outbox"][-1]["text"] and "ray auth" in non_fs["outbox"][-1]["text"]
+        non_fs_txt = non_fs["outbox"][-1]["text"]
+        assert ("Feishu" in non_fs_txt or "飞书" in non_fs_txt) and "ray auth" in non_fs_txt
 
         # Feishu /secret command sends card directly (no extra text reply).
         fs_res = hub.gateway.handle_inbound(
@@ -758,13 +770,21 @@ def test_help_config_self_config_skill_and_ray_version(tmp_path):
 
         h2 = local.submit({"text": "/help config", "chat_id": "dm-h", "sender_id": "owner-1"}, wait=True, timeout=10)
         hc_text = h2["outbox"][-1]["text"]
-        for needle in ("Model & Fallback", "Autonomous Budget", "Feishu Secret Card", "Quiet Mode", "Cron", "RSI",
-                       "Recall & Savoring", "unlimited"):
-            assert needle in hc_text, needle
+        for zh_n, en_n in (
+            ("模型与自动降级", "Model & Fallback"),
+            ("自主预算", "Autonomous Budget"),
+            ("飞书密文录入卡", "Feishu Secret Card"),
+            ("静默模式", "Quiet Mode"),
+            ("定时任务", "Cron"),
+            ("RSI", "RSI"),
+            ("记忆召回与闲时回味", "Recall & Savoring"),
+            ("unlimited", "unlimited"),
+        ):
+            assert zh_n in hc_text or en_n in hc_text, f"{zh_n}/{en_n}"
 
-        # /api/health reports ray_version 0.2.1 alongside upstream compat version.
+        # /api/health reports ray_version 0.2.2 alongside upstream compat version.
         st, hl = _hub_req(base, hub.token, "/api/health")
-        assert st == 200 and hl["ray_version"] == "0.2.1" and hl["version"] == __version__
+        assert st == 200 and hl["ray_version"] == "0.2.2" and hl["version"] == __version__
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -774,11 +794,11 @@ def test_help_config_self_config_skill_and_ray_version(tmp_path):
     assert "ray cron budget --unlimited" in skill
     assert "ray gateway secret-card" in skill
 
-    assert RAY_VERSION == "0.2.1"
-    assert 'version = "0.2.1"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert RAY_VERSION == "0.2.2"
+    assert 'version = "0.2.2"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     ver_proc = subprocess.run([os.environ.get("PYTHON", "python3"), "-m", "freehand", "--version"],
                               capture_output=True, text=True, check=True)
-    assert "0.2.1" in ver_proc.stdout and "freehand" in ver_proc.stdout.lower()
+    assert "0.2.2" in ver_proc.stdout and "freehand" in ver_proc.stdout.lower()
 
 
 def test_install_sh_version_and_upgrade_dry_runs(tmp_path):

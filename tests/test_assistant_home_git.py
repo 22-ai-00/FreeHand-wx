@@ -248,7 +248,7 @@ def test_cli_history_veto_and_gateway_veto_and_context_injection(tmp_path, capsy
         before_calls = len(srv.requests)
         v_res = local.submit({"text": "/veto", "chat_id": "dm-1", "sender_id": "owner-1"}, wait=True, timeout=10)
         assert v_res["result"]["status"] == "command"
-        assert "Reverted commit" in v_res["outbox"][-1]["text"]
+        assert any(t in v_res["outbox"][-1]["text"] for t in ("Reverted commit", "已回滚提交"))
         assert len(srv.requests) == before_calls
         assert "fact-alpha" not in home.memory_path.read_text(encoding="utf-8")
     finally:

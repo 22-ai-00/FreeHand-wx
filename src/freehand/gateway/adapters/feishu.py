@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import net
+from freehand.assistant import i18n
 from freehand.gateway.base import ReconnectLoop
 from freehand.gateway.chunking import _update_fence, chunk_markdown, detect_table_end, split_table_row
 from freehand.gateway.security import resolve_secret
@@ -642,6 +643,34 @@ def _input_element(
     return elem
 
 
+def _channel_secret_fields(channel: str, *, lang: str) -> tuple[tuple[str, str, bool, str], ...]:
+    if lang != "zh":
+        en_map: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
+            "telegram": (("bot_token", "Bot Token", True, "Enter Telegram Bot Token"),),
+            "discord": (("bot_token", "Bot Token", True, "Enter Discord Bot Token"),),
+            "feishu": (
+                ("app_id", "App ID", False, "cli_..."),
+                ("app_secret", "App Secret", True, "Enter Feishu App Secret"),
+            ),
+            "slack": (
+                ("app_token", "App Token (xapp-)", True, "xapp-..."),
+                ("bot_token", "Bot Token (xoxb-)", True, "xoxb-..."),
+            ),
+            "dingtalk": (
+                ("client_id", "Client ID", False, "Enter Client ID"),
+                ("client_secret", "Client Secret", True, "Enter Client Secret"),
+            ),
+            "email": (
+                ("imap_host", "IMAP Host", False, "imap.example.com"),
+                ("smtp_host", "SMTP Host", False, "smtp.example.com"),
+                ("address", "Email Address", False, "bot@example.com"),
+                ("password", "Email Password", True, "Enter email password or app token"),
+            ),
+        }
+        return en_map[channel]
+    return CHANNEL_SECRET_FIELDS[channel]
+
+
 def build_secret_input_card(
     *,
     nonce: str,
@@ -649,40 +678,51 @@ def build_secret_input_card(
     target: str = "",
     defaults: dict[str, str] | None = None,
     note: str = "",
+    lang: str | None = None,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     """Build a Feishu Card JSON 2.0 password-masked form for secure credential entry."""
     norm_kind = normalize_secret_kind(kind)
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(home)
+    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=eff_lang)
     prefill = {str(k): str(v) for k, v in (defaults or {}).items() if v is not None}
     form_elements: list[dict[str, Any]] = []
 
     if norm_kind == "provider":
-        title = f"安全配置模型：{target}" if target else "安全配置模型 / Provider"
-        subtitle = "密文直写 ~/.ray-fh/providers.json (0600)"
+        title = (
+            t(f"安全配置模型：{target}", f"Configure Model: {target}")
+            if target
+            else t("安全配置模型 / Provider", "Configure Model / Provider")
+        )
+        subtitle = t(
+            "密文直写 ~/.ray-fh/providers.json (0600)",
+            "Writes encrypted input to ~/.ray-fh/providers.json (0600)",
+        )
         form_elements.extend([
             _input_element(
                 name="profile_name",
-                label="Profile 名称",
-                placeholder="例如 deepseek-flash",
+                label=t("Profile 名称", "Profile Name"),
+                placeholder=t("例如 deepseek-flash", "e.g. deepseek-flash"),
                 required=True,
                 default_value=target or prefill.get("profile_name", ""),
             ),
             _input_element(
                 name="base_url",
-                label="API Base URL（更新已有配置可留空）",
+                label=t("API Base URL（更新已有配置可留空）", "API Base URL (optional when updating)"),
                 placeholder="https://api.example.com/v1",
                 required=False,
                 default_value=prefill.get("base_url", ""),
             ),
             _input_element(
                 name="model",
-                label="默认模型名（可选）",
+                label=t("默认模型名（可选）", "Default Model (optional)"),
                 placeholder="deepseek-chat",
                 required=False,
                 default_value=prefill.get("model", ""),
             ),
             _input_element(
                 name="api_key",
-                label="API Key（密文）",
+                label=t("API Key（密文）", "API Key (masked)"),
                 placeholder="sk-...",
                 input_type="password",
                 required=True,
@@ -690,42 +730,67 @@ def build_secret_input_card(
             {
                 "tag": "select_static",
                 "name": "activate",
-                "placeholder": {"tag": "plain_text", "content": "保存后设为当前主模型"},
+                "placeholder": {
+                    "tag": "plain_text",
+                    "content": t("保存后设为当前主模型", "Set as active primary model"),
+                },
                 "initial_option": "true",
                 "options": [
-                    {"text": {"tag": "plain_text", "content": "保存并立即设为当前主模型"}, "value": "true"},
-                    {"text": {"tag": "plain_text", "content": "仅保存，暂不切换主模型"}, "value": "false"},
+                    {
+                        "text": {
+                            "tag": "plain_text",
+                            "content": t("保存并立即设为当前主模型", "Save and activate as primary"),
+                        },
+                        "value": "true",
+                    },
+                    {
+                        "text": {
+                            "tag": "plain_text",
+                            "content": t("仅保存，暂不切换主模型", "Save only, keep current primary"),
+                        },
+                        "value": "false",
+                    },
                 ],
                 "width": "fill",
             },
         ])
     elif norm_kind == "provider_key":
-        title = f"更新密钥：{target}"
-        subtitle = "仅轮换 API Key，直写 0600 providers.json"
+        title = t(f"更新密钥：{target}", f"Rotate API Key: {target}")
+        subtitle = t(
+            "仅轮换 API Key，直写 0600 providers.json",
+            "Rotate API key directly into 0600 providers.json",
+        )
         form_elements.append(
             _input_element(
                 name="api_key",
-                label="新 API Key（密文）",
+                label=t("新 API Key（密文）", "New API Key (masked)"),
                 placeholder="sk-...",
                 input_type="password",
                 required=True,
             )
         )
     elif norm_kind == "env":
-        title = f"安全保存环境变量：{target}" if target else "安全保存环境变量 / 凭据"
-        subtitle = "密文直写 ~/.ray-fh/secrets.env (0600) 并立即注入运行环境"
+        title = (
+            t(f"安全保存环境变量：{target}", f"Save Env Secret: {target}")
+            if target
+            else t("安全保存环境变量 / 凭据", "Save Env Secret / Credential")
+        )
+        subtitle = t(
+            "密文直写 ~/.ray-fh/secrets.env (0600) 并立即注入运行环境",
+            "Writes to ~/.ray-fh/secrets.env (0600) and injects into live env",
+        )
         form_elements.extend([
             _input_element(
                 name="key_name",
-                label="环境变量名",
+                label=t("环境变量名", "Environment Variable"),
                 placeholder="OPENAI_API_KEY / NOTION_TOKEN",
                 required=True,
                 default_value=target or prefill.get("key_name", ""),
             ),
             _input_element(
                 name="secret_value",
-                label="密钥值（密文）",
-                placeholder="输入 API Key / Token / 密码",
+                label=t("密钥值（密文）", "Secret Value (masked)"),
+                placeholder=t("输入 API Key / Token / 密码", "Enter API key / token / password"),
                 input_type="password",
                 required=True,
             ),
@@ -735,9 +800,12 @@ def build_secret_input_card(
         if chan not in CHANNEL_SECRET_FIELDS:
             choices = ", ".join(sorted(CHANNEL_SECRET_FIELDS))
             raise ValueError(f"Unsupported channel {target!r}; expected one of: {choices}.")
-        title = f"安全配置通道：{chan}"
-        subtitle = "密文直写 ~/.ray-fh/channels.json (0600) 并热重载"
-        fields = CHANNEL_SECRET_FIELDS[chan]
+        title = t(f"安全配置通道：{chan}", f"Configure Channel: {chan}")
+        subtitle = t(
+            "密文直写 ~/.ray-fh/channels.json (0600) 并热重载",
+            "Writes to ~/.ray-fh/channels.json (0600) and hot-reloads",
+        )
+        fields = _channel_secret_fields(chan, lang=eff_lang)
         single_secret = sum(1 for _n, _l, is_sec, _p in fields if is_sec) == 1
         for fname, label, is_sec, placeholder in fields:
             form_elements.append(
@@ -756,7 +824,7 @@ def build_secret_input_card(
     form_elements.append({
         "tag": "button",
         "name": "secret_submit_btn",
-        "text": {"tag": "plain_text", "content": "🔒 安全保存"},
+        "text": {"tag": "plain_text", "content": t("🔒 安全保存", "🔒 Save Securely")},
         "type": "primary",
         "action_type": "form_submit",
         "form_action_type": "submit",
@@ -767,7 +835,11 @@ def build_secret_input_card(
     intro_lines = []
     if note.strip():
         intro_lines.append(note.strip())
-    intro_lines.append("🔒 密文输入直写本机 `0600` 配置，不进入聊天记录、记忆库与模型上下文；卡片 15 分钟内单次有效。")
+    intro_lines.append(t(
+        "🔒 密文输入直写本机 `0600` 配置，不进入聊天记录、记忆库与模型上下文；卡片 15 分钟内单次有效。",
+        "🔒 Masked input writes directly to local `0600` config and never enters chat, memory, "
+        "or model context. Single-use nonce expires in 15 minutes.",
+    ))
 
     return {
         "schema": "2.0",
@@ -784,7 +856,7 @@ def build_secret_input_card(
                 {
                     "tag": "button",
                     "name": "secret_cancel_btn",
-                    "text": {"tag": "plain_text", "content": "取消"},
+                    "text": {"tag": "plain_text", "content": t("取消", "Cancel")},
                     "type": "default",
                     "value": cancel_val,
                     "behaviors": [{"type": "callback", "value": cancel_val}],
@@ -1181,6 +1253,7 @@ class FeishuAdapter(PlatformAdapter):
             target=clean_target,
             defaults=defaults,
             note=note,
+            home=self._home_root,
         )
         with self._lock:
             self._prune_secret_nonces_locked(ts)
@@ -1231,6 +1304,8 @@ class FeishuAdapter(PlatformAdapter):
 
     def handle_card_action_dict(self, event_dict: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
         """Handle Feishu card.action.trigger payload with owner-only gate and zero secret logging."""
+        lang = i18n.resolve_language(self._home_root)
+        t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
         inner = event_dict.get("event") if isinstance(event_dict.get("event"), dict) else event_dict
         operator = inner.get("operator") if isinstance(inner.get("operator"), dict) else {}
         context = inner.get("context") if isinstance(inner.get("context"), dict) else {}
@@ -1240,35 +1315,59 @@ class FeishuAdapter(PlatformAdapter):
 
         # Owner-only gate MUST run before inspecting or consuming any nonce.
         if not self._is_authorized_owner(operator_id):
-            return {"toast": {"type": "error", "content": "仅已配对的主人可操作此安全录入卡片"}}
+            return {
+                "toast": {
+                    "type": "error",
+                    "content": t("仅已配对的主人可操作此安全录入卡片",
+                                 "Only a paired owner may submit this secret card."),
+                }
+            }
 
         value = action.get("value") if isinstance(action.get("value"), dict) else {}
         ray_action = str(value.get("ray_action") or "").strip()
         nonce = str(value.get("nonce") or "").strip()
         if ray_action not in ("secret_submit", "secret_cancel") or not nonce:
-            return {"toast": {"type": "error", "content": "无效的安全卡片操作"}}
+            return {"toast": {"type": "error", "content": t("无效的安全卡片操作", "Invalid secret card action.")}}
 
         ts = time.time() if now is None else float(now)
         with self._lock:
             self._prune_secret_nonces_locked(ts)
             entry = self._secret_nonces.get(nonce)
             if entry is None:
-                return {"toast": {"type": "error", "content": "卡片已过期或已使用，请重新发送 /secret"}}
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t("卡片已过期或已使用，请重新发送 /secret",
+                                     "Card expired or already used. Send /secret again."),
+                    }
+                }
             bound_owner = str(entry.get("owner_open_id") or "").strip()
             bound_chat = str(entry.get("chat_id") or "").strip()
             if bound_owner and operator_id != bound_owner:
-                return {"toast": {"type": "error", "content": "仅卡片发起人可提交此安全录入卡片"}}
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t("仅卡片发起人可提交此安全录入卡片",
+                                     "Only the owner who requested this card may submit it."),
+                    }
+                }
             if open_chat_id and bound_chat and open_chat_id != bound_chat:
-                return {"toast": {"type": "error", "content": "卡片会话不匹配，操作已拒绝"}}
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t("卡片会话不匹配，操作已拒绝", "Chat mismatch; action rejected."),
+                    }
+                }
             if ray_action == "secret_cancel":
                 self._secret_nonces.pop(nonce, None)
+                cancel_msg = t("已取消本次安全录入", "Secret entry canceled.")
                 return {
-                    "toast": {"type": "info", "content": "已取消本次安全录入"},
+                    "toast": {"type": "info", "content": cancel_msg},
                     "card": {
                         "type": "raw",
                         "data": build_secret_result_card(
-                            "已取消安全录入",
-                            ["已取消本次安全录入"],
+                            t("已取消安全录入", "Secret Entry Canceled"),
+                            [cancel_msg],
                             template="grey",
                         ),
                     },
@@ -1282,56 +1381,81 @@ class FeishuAdapter(PlatformAdapter):
             prof_name = str(form.get("profile_name") or target).strip().lower()
             api_key = str(form.get("api_key") or "").strip()
             if not prof_name:
-                return {"toast": {"type": "warning", "content": "请填写 Profile 名称"}}
+                return {"toast": {"type": "warning", "content": t("请填写 Profile 名称", "Enter a profile name.")}}
             if not api_key:
-                return {"toast": {"type": "warning", "content": "请填写 API Key"}}
+                return {"toast": {"type": "warning", "content": t("请填写 API Key", "Enter an API key.")}}
         elif kind == "provider_key":
             api_key = str(form.get("api_key") or "").strip()
             if not api_key:
-                return {"toast": {"type": "warning", "content": "请填写新的 API Key"}}
+                return {"toast": {"type": "warning", "content": t("请填写新的 API Key", "Enter the new API key.")}}
         elif kind == "channel":
             fields = CHANNEL_SECRET_FIELDS.get(target, ())
             has_any = any(str(form.get(fname) or "").strip() for fname, _lbl, _is_sec, _ph in fields)
             has_secret = any(str(form.get(fname) or "").strip() for fname, _lbl, is_sec, _ph in fields if is_sec)
             if not has_any or not has_secret:
-                return {"toast": {"type": "warning", "content": "请至少填写一项密钥/Token"}}
+                return {
+                    "toast": {
+                        "type": "warning",
+                        "content": t("请至少填写一项密钥/Token", "Enter at least one secret or token."),
+                    }
+                }
         elif kind == "env":
             from freehand.assistant import home as assistant_home
             key_name = str(form.get("key_name") or target).strip()
             secret_value = str(form.get("secret_value") or "").strip()
             if not key_name:
-                return {"toast": {"type": "warning", "content": "请填写环境变量名"}}
+                return {
+                    "toast": {
+                        "type": "warning",
+                        "content": t("请填写环境变量名", "Enter an environment variable name."),
+                    }
+                }
             if not assistant_home.is_valid_env_name(key_name):
                 return {
                     "toast": {
                         "type": "error",
-                        "content": "环境变量名格式无效（仅支持字母/数字/下划线，且不能以数字开头）",
+                        "content": t(
+                            "环境变量名格式无效（仅支持字母/数字/下划线，且不能以数字开头）",
+                            "Invalid env var name (letters, digits, underscores; cannot start with a digit).",
+                        ),
                     }
                 }
             if not secret_value:
-                return {"toast": {"type": "warning", "content": "请填写密钥值"}}
+                return {"toast": {"type": "warning", "content": t("请填写密钥值", "Enter a secret value.")}}
         else:
-            return {"toast": {"type": "error", "content": "不支持的录入类型"}}
+            return {"toast": {"type": "error", "content": t("不支持的录入类型", "Unsupported secret card kind.")}}
 
         with self._lock:
             self._prune_secret_nonces_locked(ts)
             consumed = self._secret_nonces.pop(nonce, None)
             if consumed is None:
-                return {"toast": {"type": "error", "content": "卡片已过期或已使用，请重新发送 /secret"}}
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t("卡片已过期或已使用，请重新发送 /secret",
+                                     "Card expired or already used. Send /secret again."),
+                    }
+                }
 
         notify_on_save = bool(consumed.get("notify_on_save"))
         bound_chat = str(consumed.get("chat_id") or open_chat_id or "")
         try:
-            saved_info = self._persist_secret_submission(kind, target, form)
+            saved_info = self._persist_secret_submission(kind, target, form, lang=lang)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Feishu secret card save failed: kind=%s err=%s", kind, type(exc).__name__)
             return {
-                "toast": {"type": "error", "content": f"保存失败 ({type(exc).__name__})"},
+                "toast": {
+                    "type": "error",
+                    "content": t(f"保存失败 ({type(exc).__name__})", f"Save failed ({type(exc).__name__})"),
+                },
                 "card": {
                     "type": "raw",
                     "data": build_secret_result_card(
-                        "安全保存失败",
-                        ["未能写入本机配置，请检查输入格式后重新发送 `/secret`。"],
+                        t("安全保存失败", "Secure Save Failed"),
+                        [t(
+                            "未能写入本机配置，请检查输入格式后重新发送 `/secret`。",
+                            "Could not write local config. Check the input format and send `/secret` again.",
+                        )],
                         template="red",
                     ),
                 },
@@ -1357,19 +1481,32 @@ class FeishuAdapter(PlatformAdapter):
             self._trigger_bg(_run_after_save)
 
         card = build_secret_result_card(
-            "安全保存成功",
+            t("安全保存成功", "Saved Securely"),
             saved_info["card_lines"],
             template="green",
         )
         return {
-            "toast": {"type": "success", "content": f"已安全保存 {saved_info['target']}"},
+            "toast": {
+                "type": "success",
+                "content": t(f"已安全保存 {saved_info['target']}", f"Saved {saved_info['target']} securely"),
+            },
             "card": {"type": "raw", "data": card},
         }
 
-    def _persist_secret_submission(self, kind: str, target: str, form: dict[str, Any]) -> dict[str, Any]:
+    def _persist_secret_submission(
+        self,
+        kind: str,
+        target: str,
+        form: dict[str, Any],
+        *,
+        lang: str | None = None,
+    ) -> dict[str, Any]:
         from freehand.assistant import home as assistant_home
         from freehand.assistant import providers as asst_providers
         from freehand.gateway.security import ChannelStore
+
+        eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(self._home_root)
+        t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=eff_lang)
 
         if kind in ("provider", "provider_key"):
             pstore = self._provider_store or asst_providers.ProviderStore()
@@ -1397,8 +1534,10 @@ class FeishuAdapter(PlatformAdapter):
                     "masked": masked,
                     "storage_hint": "rotated in 0600 ~/.ray-fh/providers.json; never print raw value",
                     "card_lines": [
-                        f"✅ 已安全保存：{saved['name']} ({masked})",
-                        "密钥未进入聊天记录与记忆库",
+                        t(f"✅ 已安全保存：{saved['name']} ({masked})",
+                          f"✅ Saved securely: {saved['name']} ({masked})"),
+                        t("密钥未进入聊天记录与记忆库",
+                          "Secret never entered chat history or memory."),
                     ],
                     "post_hook": self._on_provider_activate if saved.get("active") else None,
                     "post_args": (saved["name"],) if saved.get("active") else (),
@@ -1440,8 +1579,10 @@ class FeishuAdapter(PlatformAdapter):
                 "masked": masked,
                 "storage_hint": f"saved to 0600 ~/.ray-fh/providers.json{act_hint}; never print raw value",
                 "card_lines": [
-                    f"✅ 已安全保存：{saved['name']} ({masked})",
-                    "密钥未进入聊天记录与记忆库",
+                    t(f"✅ 已安全保存：{saved['name']} ({masked})",
+                      f"✅ Saved securely: {saved['name']} ({masked})"),
+                    t("密钥未进入聊天记录与记忆库",
+                      "Secret never entered chat history or memory."),
                 ],
                 "post_hook": self._on_provider_activate if activate else None,
                 "post_args": (saved["name"],) if activate else (),
@@ -1464,8 +1605,13 @@ class FeishuAdapter(PlatformAdapter):
                     "saved to 0600 ~/.ray-fh/secrets.env and loaded into live env; never print raw value"
                 ),
                 "card_lines": [
-                    f"✅ 已安全保存环境变量：{key_name} ({masked})",
-                    "已写入 0600 ~/.ray-fh/secrets.env 并注入当前运行环境，密钥未进入聊天记录与记忆库",
+                    t(f"✅ 已安全保存环境变量：{key_name} ({masked})",
+                      f"✅ Saved env secret: {key_name} ({masked})"),
+                    t(
+                        "已写入 0600 ~/.ray-fh/secrets.env 并注入当前运行环境，密钥未进入聊天记录与记忆库",
+                        "Written to 0600 ~/.ray-fh/secrets.env and injected into live env; "
+                        "secret never entered chat history or memory.",
+                    ),
                 ],
                 "post_hook": None,
                 "post_args": (),
@@ -1490,8 +1636,10 @@ class FeishuAdapter(PlatformAdapter):
             "masked": masked,
             "storage_hint": "saved to 0600 ~/.ray-fh/channels.json and reloading gateway; never print raw value",
             "card_lines": [
-                f"✅ 已安全保存：{target} ({masked})",
-                "密钥未进入聊天记录与记忆库",
+                t(f"✅ 已安全保存：{target} ({masked})",
+                  f"✅ Saved securely: {target} ({masked})"),
+                t("密钥未进入聊天记录与记忆库",
+                  "Secret never entered chat history or memory."),
             ],
             "post_hook": self._on_channel_reload,
             "post_args": (),
@@ -1506,7 +1654,12 @@ class FeishuAdapter(PlatformAdapter):
                 payload = json.loads(lark.JSON.marshal(raw_data))
         except Exception as exc:  # noqa: BLE001
             logger.warning("Feishu card action parse failed: %s", type(exc).__name__)
-            resp_dict: dict[str, Any] = {"toast": {"type": "error", "content": "卡片回调解析失败"}}
+            resp_dict: dict[str, Any] = {
+                "toast": {
+                    "type": "error",
+                    "content": i18n.tr("卡片回调解析失败", "Failed to parse card callback.", home=self._home_root),
+                }
+            }
         else:
             resp_dict = self.handle_card_action_dict(payload)
         try:

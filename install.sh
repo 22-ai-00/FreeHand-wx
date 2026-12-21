@@ -33,7 +33,158 @@ UPGRADE=0
 REQ_VERSION="${RAY_VERSION:-}"
 FROM_BACKUP=""
 
+_lang_from_token() {
+    _raw="${1:-}"
+    case "$_raw" in
+        ""|C|c|POSIX|posix|C.UTF-8|C.utf8|c.UTF-8|c.utf8|POSIX.UTF-8|POSIX.utf8|UTF-8|utf-8|UTF8|utf8)
+            return 1
+            ;;
+    esac
+    _base="${_raw%%@*}"
+    _base="${_base%%.*}"
+    case "$_base" in
+        ""|C|c|POSIX|posix|UTF-8|utf-8|UTF8|utf8) return 1 ;;
+        zh|ZH|Zh|zh[-_]*|ZH[-_]*|Zh[-_]*) printf 'zh\n'; return 0 ;;
+        *) printf 'en\n'; return 0 ;;
+    esac
+}
+
+_override_from_token() {
+    _raw="${1:-}"
+    case "$_raw" in
+        "") return 2 ;;
+        auto|AUTO|system|SYSTEM|default|DEFAULT) return 1 ;;
+        zh|ZH|Zh|zh[-_]*|ZH[-_]*|Zh[-_]*|chinese|CHINESE|cn|CN) printf 'zh\n'; return 0 ;;
+        en|EN|En|en[-_]*|EN[-_]*|En[-_]*|english|ENGLISH) printf 'en\n'; return 0 ;;
+        *) return 2 ;;
+    esac
+}
+
+_parse_locale_file() {
+    _f="$1"
+    [ -r "$_f" ] || return 1
+    _f_all=""
+    _f_msg=""
+    _f_lang=""
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        while :; do
+            case "$_line" in
+                " "*|"	"*) _line="${_line#?}" ;;
+                *) break ;;
+            esac
+        done
+        case "$_line" in
+            ""|"#"*) continue ;;
+            "export "*)
+                _line="${_line#export }"
+                while :; do
+                    case "$_line" in
+                        " "*|"	"*) _line="${_line#?}" ;;
+                        *) break ;;
+                    esac
+                done
+                ;;
+        esac
+        case "$_line" in
+            LC_ALL=*) _f_all="${_line#LC_ALL=}" ;;
+            LC_MESSAGES=*) _f_msg="${_line#LC_MESSAGES=}" ;;
+            LANG=*) _f_lang="${_line#LANG=}" ;;
+        esac
+    done < "$_f"
+    for _val in "$_f_all" "$_f_msg" "$_f_lang"; do
+        _val="${_val#\"}"
+        _val="${_val%\"}"
+        _val="${_val#\'}"
+        _val="${_val%\'}"
+        if _lang_from_token "$_val"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_lang() {
+    if [ -n "${RAY_LANG:-}" ]; then
+        _rc=0
+        _ov="$(_override_from_token "$RAY_LANG")" || _rc=$?
+        if [ "$_rc" -eq 0 ]; then
+            printf '%s\n' "$_ov"
+            return 0
+        fi
+    elif [ -n "${FREEHAND_LANG:-}" ]; then
+        _rc=0
+        _ov="$(_override_from_token "$FREEHAND_LANG")" || _rc=$?
+        if [ "$_rc" -eq 0 ]; then
+            printf '%s\n' "$_ov"
+            return 0
+        fi
+    fi
+
+    for _val in "${LC_ALL:-}" "${LC_MESSAGES:-}" "${LANG:-}"; do
+        if _lang_from_token "$_val"; then
+            return 0
+        fi
+    done
+    if [ -n "${LANGUAGE:-}" ]; then
+        _old_ifs="${IFS:-}"
+        IFS=':'
+        for _part in $LANGUAGE; do
+            IFS="$_old_ifs"
+            if _lang_from_token "$_part"; then
+                return 0
+            fi
+        done
+        IFS="$_old_ifs"
+    fi
+
+    _os="$(uname -s 2>/dev/null || echo unknown)"
+    if [ "$_os" = "Darwin" ] && command -v defaults >/dev/null 2>&1; then
+        _apple_raw="$(defaults read -g AppleLanguages 2>/dev/null || true)"
+        for _tok in $_apple_raw; do
+            _clean="${_tok%,}"
+            _clean="${_clean#\(}"
+            _clean="${_clean%\)}"
+            _clean="${_clean#\"}"
+            _clean="${_clean%\"}"
+            if _lang_from_token "$_clean"; then
+                return 0
+            fi
+        done
+    else
+        for _lf in /etc/locale.conf /etc/default/locale; do
+            if _parse_locale_file "$_lf"; then
+                return 0
+            fi
+        done
+    fi
+
+    printf 'en\n'
+}
+
+RAY_UI_LANG="$(detect_lang)"
+
 usage() {
+    if [ "$RAY_UI_LANG" = "zh" ]; then
+        cat <<'EOF'
+用法：install.sh [选项]
+
+选项：
+  --all                 安装全部消息通道依赖（lark-oapi + websockets）[默认]
+  --feishu              仅安装飞书 WebSocket 依赖（lark-oapi）
+  --no-channels         跳过可选通道依赖（Telegram 与 Email 保持纯标准库）
+  --no-feishu           --no-channels 的别名
+  --editable            以可编辑模式安装本地源码目录
+  --github              从 GitHub 安装，而非当前本地目录
+  --version <vX.Y.Z>    安装指定发布标签（也可通过 RAY_VERSION=<vX.Y.Z> 指定）
+  --upgrade             平滑升级已有 uv tool 安装（不修改 ~/.ray-fh）
+  --setup               安装完成后自动运行 `ray setup`
+  --no-setup            跳过安装后的 `ray setup` 引导提示
+  --no-auto-uv          缺少 uv 时直接报错，不自动安装 uv
+  --dry-run             仅打印解析后的安装步骤并退出
+  -h, --help            显示此帮助信息
+EOF
+        return 0
+    fi
     cat <<'EOF'
 Usage: install.sh [options]
 
@@ -313,9 +464,17 @@ if [ -z "$bin_dir" ]; then
 fi
 echo
 if [ "$UPGRADE" -eq 1 ]; then
-    echo "Ray（文鳐）upgraded in $bin_dir (existing ~/.ray-fh preserved)."
+    if [ "$RAY_UI_LANG" = "zh" ]; then
+        echo "Ray（文鳐）已升级到 ${bin_dir}（保留已有 ~/.ray-fh）。"
+    else
+        echo "Ray（文鳐）upgraded in ${bin_dir} (existing ~/.ray-fh preserved)."
+    fi
 else
-    echo "Ray（文鳐）installed into $bin_dir."
+    if [ "$RAY_UI_LANG" = "zh" ]; then
+        echo "Ray（文鳐）已安装到 ${bin_dir}。"
+    else
+        echo "Ray（文鳐）installed into ${bin_dir}."
+    fi
 fi
 
 if [ -x "$bin_dir/ray" ]; then
@@ -403,11 +562,19 @@ fi
 echo "  - Browser: $browser_note"
 
 echo
-echo "Quickstart (Ray / 文鳐; compatible aliases: freehand, freehand-wx):"
-echo "  - Guided setup:   ray setup          # home, model, channels, living presets, 24x7 service"
-echo "  - Model picker:   ray model          # switch model/subscription profile & effort/engine"
-echo "  - Auth overview:  ray auth status    # inspect logged-in CLIs & API keys (redacted)"
-echo "  - Health check:   ray doctor         # verify environment, assistant home, daemon & gateway"
+if [ "$RAY_UI_LANG" = "zh" ]; then
+    echo "快速开始（Ray / 文鳐；兼容别名：freehand、freehand-wx）："
+    echo "  - 引导式配置：  ray setup          # 初始化家目录、模型、通道、主动心跳与常驻服务"
+    echo "  - 选择模型：    ray model          # 切换模型/订阅配置与推理档位/引擎"
+    echo "  - 登录态总览：  ray auth status    # 查看已登录 CLI 与 API Key 状态（脱敏）"
+    echo "  - 综合体检：    ray doctor         # 检查运行环境、助手目录、守护进程与网关"
+else
+    echo "Quickstart (Ray / 文鳐; compatible aliases: freehand, freehand-wx):"
+    echo "  - Guided setup:   ray setup          # home, model, channels, living presets, 24x7 service"
+    echo "  - Model picker:   ray model          # switch model/subscription profile & effort/engine"
+    echo "  - Auth overview:  ray auth status    # inspect logged-in CLIs & API keys (redacted)"
+    echo "  - Health check:   ray doctor         # verify environment, assistant home, daemon & gateway"
+fi
 
 is_ci=0
 case "${CI:-}" in
@@ -444,7 +611,11 @@ if [ "$NO_SETUP" -eq 0 ] && [ "$is_ci" -eq 0 ]; then
             fi
         elif [ "$UPGRADE" -eq 0 ] && [ "$has_tty" -eq 1 ]; then
             echo
-            printf 'Run interactive setup now? [Y/n] ' >/dev/tty
+            if [ "$RAY_UI_LANG" = "zh" ]; then
+                printf '现在启动交互式配置向导？[Y/n] ' >/dev/tty
+            else
+                printf 'Run interactive setup now? [Y/n] ' >/dev/tty
+            fi
             reply=""
             IFS= read -r reply </dev/tty || reply="n"
             case "$reply" in

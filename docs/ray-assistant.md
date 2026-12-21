@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 # Or with wget (minimal Linux / POSIX sh):
 wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 # Pin a release version or upgrade cleanly (preserves ~/.ray-fh):
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.1
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.2
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
 ```
 
@@ -208,7 +208,26 @@ ray provider fallback clear
 
 In gateway chats, use `/auth`, `/providers`, `/model [profile|profile:model|model]`, `/model fallback`,
 `/model fallback set <p1> [p2 ...]`, `/model fallback clear`,
-`/secret [provider [name]|key <name>|channel <name>|env [VAR_NAME]]`, and `/help config`.
+`/secret [provider [name]|key <name>|channel <name>|env [VAR_NAME]]`, `/lang [auto|zh|en]`, and `/help config`.
+
+### Interface Language Auto-Detection (`v0.2.2`)
+
+Ray automatically matches the operating system language (`zh` or `en`) across `/help`, `/help config`,
+gateway command responses, budget/learning summaries, Feishu secret cards, failover/recovery notices,
+`ray --help`, and `install.sh` — while keeping all JSON/API keys and CLI flags strictly English.
+
+Resolution priority:
+
+1. `RAY_LANG` (or `FREEHAND_LANG` when `RAY_LANG` is unset/empty): `zh`, `en`, or `auto`.
+2. `~/.ray-fh/assistant.json["language"]`: `"auto"` (default), `"zh"`, or `"en"`.
+3. Non-generic POSIX environment variables (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`), skipping
+   empty or generic values (`C`, `POSIX`, `C.UTF-8`, `UTF-8`).
+4. OS locale fallback: macOS `~/Library/Preferences/.GlobalPreferences.plist` (`AppleLanguages`, with
+   cached `defaults read -g AppleLanguages` fallback for `launchd` daemons and `C.UTF-8` shells), or
+   Linux `/etc/locale.conf` / `/etc/default/locale` and `locale.getlocale()`.
+5. Final fallback: `"en"`.
+
+Switch live in any gateway chat without restarting using `/lang auto`, `/lang zh`, or `/lang en`.
 
 ### Feishu Password-Masked Secret Cards (`v0.2.1`)
 

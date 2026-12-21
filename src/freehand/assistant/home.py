@@ -163,7 +163,7 @@ Turn repeated wins and observed human/project patterns into compounding capabili
 """,
     "self-config": """---
 name: self-config
-description: Configure models, fallbacks, unlimited budgets, channels, and Feishu secret cards without restarts.
+description: Configure models, fallbacks, budgets, channels, language, and Feishu secret cards without restarts.
 ---
 
 # Conversational Self-Configuration
@@ -222,6 +222,14 @@ or commit them.
      continuation wakeup so Ray resumes the owner's task (pass `--no-wakeup` to disable; manual `/secret`
      stays quiet).
    - Never leak secrets: mask keys in replies, never write tokens to `MEMORY.md`/`MAP.md`/Git.
+
+5. **Interface language (`~/.ray-fh/assistant.json`, live toggle)**:
+   - Key: `assistant.json["language"]` accepts `"auto"` (default, follows OS language), `"zh"`, or `"en"`.
+   - Switch live in gateway chats without restarting: `/lang auto`, `/lang zh`, or `/lang en`.
+   - Env overrides: `RAY_LANG` or `FREEHAND_LANG` (`auto|zh|en`) override the config file.
+   - Auto-detection ignores generic `C` / `POSIX` / `C.UTF-8` locales and reads macOS
+     `~/Library/Preferences/.GlobalPreferences.plist` (`AppleLanguages`) or Linux `/etc/locale.conf`
+     / `/etc/default/locale`.
 """,
 }
 
@@ -1528,9 +1536,14 @@ def _readonly_providers_summary(hub: Any = None) -> dict[str, Any]:
 
     store = getattr(hub, "providers", None) if hub is not None else None
     if store is not None:
-        return store.readonly_summary()
-    root = _resolve_home_path()
-    return asst_providers.readonly_summary(home_root=root)
+        summary = dict(store.readonly_summary())
+    else:
+        root = _resolve_home_path()
+        summary = dict(asst_providers.readonly_summary(home_root=root))
+    fb_state = getattr(hub, "fallback_state", None) if hub is not None else None
+    if fb_state is not None:
+        summary["fallback_state"] = fb_state.status()
+    return summary
 
 
 def get_proactive_prefs(home_root: Path | None = None) -> dict[str, Any]:

@@ -291,14 +291,15 @@ def test_gateway_rollover_compact_status_and_cli_rollover(tmp_path, capsys):
         r_res = local.submit({"text": "/rollover --keep 1", "chat_id": "dm-1", "sender_id": "owner-1"},
                              wait=True, timeout=10)
         assert r_res["result"]["status"] == "command"
-        assert "Rolled Epoch 1 → Epoch 2" in r_res["outbox"][-1]["text"]
+        assert any(t in r_res["outbox"][-1]["text"] for t in ("Rolled Epoch 1 → Epoch 2", "已滚动纪元 1 → 纪元 2"))
         ep_hits = episodes.EpisodeStore().search("secret_one")
         assert len(ep_hits) == 1 and ep_hits[0]["source"] == "gateway:local"
 
         # Gateway /status surfaces Epoch & Memory stats.
         s_res = local.submit({"text": "/status", "chat_id": "dm-1", "sender_id": "owner-1"}, wait=True, timeout=10)
-        assert "Epoch: 2 (rollovers: 1)" in s_res["outbox"][-1]["text"]
-        assert "Memory: 2 episodes" in s_res["outbox"][-1]["text"]
+        s_txt = s_res["outbox"][-1]["text"]
+        assert "Epoch: 2 (rollovers: 1)" in s_txt or "纪元：2（已滚动 1 次）" in s_txt
+        assert "Memory: 2 episodes" in s_txt or "记忆库：2 条" in s_txt
 
         # Hub API exposes memory summary.
         info = hub.assistant_summary()
@@ -306,7 +307,7 @@ def test_gateway_rollover_compact_status_and_cli_rollover(tmp_path, capsys):
 
         # Gateway /compact alias works too.
         c_res = local.submit({"text": "/compact", "chat_id": "dm-1", "sender_id": "owner-1"}, wait=True, timeout=10)
-        assert "Rolled Epoch 2 → Epoch 3" in c_res["outbox"][-1]["text"]
+        assert any(t in c_res["outbox"][-1]["text"] for t in ("Rolled Epoch 2 → Epoch 3", "已滚动纪元 2 → 纪元 3"))
 
         # CLI rollover --force --json.
         d = assistant_home.ensure_canonical_session()

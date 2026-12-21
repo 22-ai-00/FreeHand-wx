@@ -365,7 +365,7 @@ def test_foreground_isolation_stop_busy_queue_and_single_origin_handback(tmp_pat
         local.submit({"text": "HOLD_FG", "chat_id": "dm-iso", "sender_id": "owner-1"}, wait=False)
         assert fg_entered.wait(timeout=10.0)
         stop_res = local.submit({"text": "/stop", "chat_id": "dm-iso", "sender_id": "owner-1"}, wait=True)
-        assert "Stop requested" in stop_res["outbox"][-1]["text"]
+        assert any(t in stop_res["outbox"][-1]["text"] for t in ("Stop requested", "已请求停止"))
         wait_until(lambda: not canonical.busy, timeout=10.0)
         assert hub.workers.get_worker(w2["id"])["status"] == "running"
 
@@ -577,7 +577,7 @@ def test_origin_propagation_via_bash_cli_and_gateway_workers_commands(tmp_path, 
         # Gateway /workers and /status commands run in Python with zero extra LLM calls.
         before = len(srv.requests)
         st_cmd = local.submit({"text": "/status", "chat_id": "dm-origin", "sender_id": "owner-1"}, wait=True)
-        assert "Workers:" in st_cmd["outbox"][-1]["text"]
+        assert any(t in st_cmd["outbox"][-1]["text"] for t in ("Workers:", "后台 Worker"))
 
         wk_cmd = local.submit({"text": "/workers", "chat_id": "dm-origin", "sender_id": "owner-1"}, wait=True)
         assert child["id"] in wk_cmd["outbox"][-1]["text"]
@@ -592,7 +592,8 @@ def test_origin_propagation_via_bash_cli_and_gateway_workers_commands(tmp_path, 
             {"text": f"/workers cancel {child['id']}", "chat_id": "dm-origin", "sender_id": "owner-1"},
             wait=True,
         )
-        assert "already `completed`" in wk_c["outbox"][-1]["text"]
+        wk_c_txt = wk_c["outbox"][-1]["text"]
+        assert "already `completed`" in wk_c_txt or "已处于 `completed`" in wk_c_txt
         assert len(srv.requests) == before
 
         # CLI `freehand worker result <id> --json` works cleanly too.

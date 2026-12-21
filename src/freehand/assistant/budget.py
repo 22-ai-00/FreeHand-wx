@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand.assistant import home as assistant_home
+from freehand.assistant import i18n
 
 DEFAULT_DAILY_MAX_COST_USD = 2.0
 DEFAULT_DAILY_MAX_TURNS = 80
@@ -148,22 +149,24 @@ def _parse_limit_int(raw: Any, default: int | None) -> int | None:
         return default
 
 
-def format_limit_cost(limit: float | None) -> str:
-    return "unlimited" if limit is None else f"${float(limit):.2f}"
+def format_limit_cost(limit: float | None, *, lang: str | None = None) -> str:
+    return i18n.tr("无限制", "unlimited", lang=lang) if limit is None else f"${float(limit):.2f}"
 
 
-def format_limit_int(limit: int | None) -> str:
-    return "unlimited" if limit is None else str(int(limit))
+def format_limit_int(limit: int | None, *, lang: str | None = None) -> str:
+    return i18n.tr("无限制", "unlimited", lang=lang) if limit is None else str(int(limit))
 
 
-def format_summary(snap: dict[str, Any], *, compact: bool = False) -> str:
-    """Render an autonomous budget snapshot cleanly, displaying 'unlimited' for unset axes."""
+def format_summary(snap: dict[str, Any], *, compact: bool = False, lang: str | None = None) -> str:
+    """Render an autonomous budget snapshot cleanly in Chinese or English."""
+    home = Path(snap["db_path"]).parent if lang is None and snap.get("db_path") else None
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(home)
     if snap.get("tripped"):
-        flag = " [TRIPPED]"
+        flag = i18n.tr(" [已熔断]", " [TRIPPED]", lang=eff_lang)
     elif snap.get("wind_down"):
-        flag = " [WIND-DOWN]"
+        flag = i18n.tr(" [即将达限]", " [WIND-DOWN]", lang=eff_lang)
     elif snap.get("unlimited"):
-        flag = " [UNLIMITED]"
+        flag = i18n.tr(" [无限制]", " [UNLIMITED]", lang=eff_lang)
     else:
         flag = ""
     cost_used = float(snap.get("cost_usd") or 0.0)
@@ -172,17 +175,35 @@ def format_summary(snap: dict[str, Any], *, compact: bool = False) -> str:
     turns_lim = snap.get("daily_max_turns")
     runs_used = snap.get("runs", 0)
     runs_lim = snap.get("daily_max_runs")
+    cost_lim_s = format_limit_cost(cost_lim, lang=eff_lang)
+    turns_lim_s = format_limit_int(turns_lim, lang=eff_lang)
+    runs_lim_s = format_limit_int(runs_lim, lang=eff_lang)
     if compact:
+        if eff_lang == "zh":
+            return (
+                f"${cost_used:.2f}/{cost_lim_s}，"
+                f"{turns_used}/{turns_lim_s} 轮，"
+                f"{runs_used}/{runs_lim_s} 次{flag}"
+            )
         return (
-            f"${cost_used:.2f}/{format_limit_cost(cost_lim)}, "
-            f"{turns_used}/{format_limit_int(turns_lim)} turns, "
-            f"{runs_used}/{format_limit_int(runs_lim)} runs{flag}"
+            f"${cost_used:.2f}/{cost_lim_s}, "
+            f"{turns_used}/{turns_lim_s} turns, "
+            f"{runs_used}/{runs_lim_s} runs{flag}"
+        )
+    day = snap.get("day") or i18n.tr("今日", "today", lang=eff_lang)
+    blocked = snap.get("blocked_runs", 0)
+    if eff_lang == "zh":
+        return (
+            f"每日自主预算（{day}）{flag}：\n"
+            f"- 费用：${cost_used:.4f} / {cost_lim_s}\n"
+            f"- 轮次：{turns_used} / {turns_lim_s}\n"
+            f"- 运行次数：{runs_used} / {runs_lim_s}（已拦截：{blocked}）"
         )
     return (
-        f"Autonomous budget ({snap.get('day', 'today')}){flag}:\n"
-        f"- Cost: ${cost_used:.4f} / {format_limit_cost(cost_lim)}\n"
-        f"- Turns: {turns_used} / {format_limit_int(turns_lim)}\n"
-        f"- Runs: {runs_used} / {format_limit_int(runs_lim)} (blocked: {snap.get('blocked_runs', 0)})"
+        f"Autonomous budget ({day}){flag}:\n"
+        f"- Cost: ${cost_used:.4f} / {cost_lim_s}\n"
+        f"- Turns: {turns_used} / {turns_lim_s}\n"
+        f"- Runs: {runs_used} / {runs_lim_s} (blocked: {blocked})"
     )
 
 
@@ -375,21 +396,40 @@ def _open_readonly(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _trip_reason(used_cost: float, used_turns: int, used_runs: int, cfg: BudgetConfig) -> tuple[str, str]:
+def _trip_reason(
+    used_cost: float,
+    used_turns: int,
+    used_runs: int,
+    cfg: BudgetConfig,
+    *,
+    home: Path | None = None,
+) -> tuple[str, str]:
     if cfg.daily_max_cost_usd is not None and used_cost >= cfg.daily_max_cost_usd:
         return (
             "daily_max_cost_usd",
-            f"Daily autonomous cost budget reached (${used_cost:.4f} / ${cfg.daily_max_cost_usd:.2f}).",
+            i18n.tr(
+                f"已达每日自主费用上限（${used_cost:.4f} / ${cfg.daily_max_cost_usd:.2f}）。",
+                f"Daily autonomous cost budget reached (${used_cost:.4f} / ${cfg.daily_max_cost_usd:.2f}).",
+                home=home,
+            ),
         )
     if cfg.daily_max_turns is not None and used_turns >= cfg.daily_max_turns:
         return (
             "daily_max_turns",
-            f"Daily autonomous turn budget reached ({used_turns} / {cfg.daily_max_turns} turns).",
+            i18n.tr(
+                f"已达每日自主轮次上限（{used_turns} / {cfg.daily_max_turns} 轮）。",
+                f"Daily autonomous turn budget reached ({used_turns} / {cfg.daily_max_turns} turns).",
+                home=home,
+            ),
         )
     if cfg.daily_max_runs is not None and used_runs >= cfg.daily_max_runs:
         return (
             "daily_max_runs",
-            f"Daily autonomous run budget reached ({used_runs} / {cfg.daily_max_runs} runs).",
+            i18n.tr(
+                f"已达每日自主运行次数上限（{used_runs} / {cfg.daily_max_runs} 次）。",
+                f"Daily autonomous run budget reached ({used_runs} / {cfg.daily_max_runs} runs).",
+                home=home,
+            ),
         )
     return "", ""
 
@@ -447,7 +487,7 @@ def _build_snapshot(
     notified: bool,
     recent: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    tripped_by, reason = _trip_reason(used_cost, used_turns, used_runs, cfg)
+    tripped_by, reason = _trip_reason(used_cost, used_turns, used_runs, cfg, home=target.parent)
     wind_down, wind_down_by = _wind_down_state(used_cost, used_turns, used_runs, cfg)
     if tripped_by:
         wind_down, wind_down_by = True, tripped_by
@@ -631,7 +671,7 @@ class BudgetTracker:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 used_cost, used_turns, used_runs, blocked_runs, notified = self._read_day_totals(conn, day)
-                tripped_by, reason = _trip_reason(used_cost, used_turns, used_runs, cfg)
+                tripped_by, reason = _trip_reason(used_cost, used_turns, used_runs, cfg, home=self.db_path.parent)
                 if tripped_by:
                     conn.execute(
                         """
