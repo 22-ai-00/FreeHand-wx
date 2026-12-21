@@ -413,7 +413,7 @@ def test_install_sh_syntax_and_flags():
     assert "[all]" not in dry_no_ch.stdout and "[feishu]" not in dry_no_ch.stdout
 
     dry_gh = subprocess.run([str(script), "--dry-run", "--github"], capture_output=True, text=True, check=True)
-    assert "freehand-ai[all] @ git+https://github.com/22-ai-00/FreeHand-wx.git" in dry_gh.stdout
+    assert "freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git" in dry_gh.stdout
 
     bad = subprocess.run([str(script), "--github", "--editable"], capture_output=True, text=True, check=False)
     assert bad.returncode == 2 and "--editable requires a local checkout" in bad.stderr

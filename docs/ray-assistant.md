@@ -1,21 +1,25 @@
-# Ray (文鳐) Persistent Assistant Guide
+# Ray（文鳐）Persistent Assistant Guide
 
-FreeHand-wx adds a minimalist, local-first persistent assistant layer anchored at `~/.ray-fh`
-(overridable via `FREEHAND_ASSISTANT_HOME`), keeping upstream `~/.freehand` and the core runtime untouched.
+**Ray（文鳐）** (`22-ai-00/ray`) is an always-on, self-evolving local personal AI assistant anchored at
+`~/.ray-fh` (overridable via `FREEHAND_ASSISTANT_HOME`), gradually decoupling from
+[microsoft/FreeHand](https://github.com/microsoft/FreeHand) while keeping `~/.freehand` and the stdlib
+`src/freehand/runtime/` core untouched. The primary CLI command is **`ray`**; `freehand` and `freehand-wx`
+remain compatibility aliases during gradual decoupling.
 
 Install fresh on macOS or Linux with the one-command POSIX `sh` installer (checks `$XDG_BIN_HOME/uv`,
 `~/.local/bin/uv`, and `~/.cargo/bin/uv`; auto-installs `uv` via `curl` or `wget` unless `--no-auto-uv`;
 uses Python `>=3.11`; falls back to the GitHub tarball when `git` is absent; installs `[all]` + `socksio`;
-updates `PATH`; prints Linux SSH/`systemd`/browser checks; and hands off to `freehand setup` on a TTY):
+updates `PATH`; prints Linux SSH/`systemd`/browser checks; and hands off to `ray setup` on a TTY):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 # Or with wget (minimal Linux / POSIX sh):
-wget -qO- https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | sh
+wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 ```
 
 Local checkouts also work via `./install.sh` (with `--setup`, `--no-setup`, `--no-auto-uv`,
-`--feishu`, `--no-channels`, `--editable`, and `--dry-run`), providing both `freehand-wx` and `freehand`.
+`--feishu`, `--no-channels`, `--editable`, and `--dry-run`), installing `ray` as the primary command alongside
+compatibility aliases `freehand` and `freehand-wx`.
 Loopback HTTP calls (`127.0.0.1`, `localhost`, `::1`) always bypass proxy environment variables while remote calls
 continue respecting host proxy settings (including SOCKS proxies via `socksio`).
 
@@ -56,7 +60,7 @@ export FREEHAND_API_KEY=your-api-key-here
 export FREEHAND_MODEL=your-model-name
 ```
 
-You can also use standard FreeHand sign-in (`freehand login openai`, `freehand login anthropic`, etc.).
+You can also use standard sign-in (`ray login openai`, `ray login anthropic`, etc.).
 
 ---
 
@@ -64,12 +68,12 @@ You can also use standard FreeHand sign-in (`freehand login openai`, `freehand l
 
 ```sh
 # Start in background (persistent mode disables idle auto-shutdown)
-freehand daemon start
+ray daemon start
 
 # Check status / stop / restart
-freehand daemon status
-freehand daemon restart
-freehand daemon stop
+ray daemon status
+ray daemon restart
+ray daemon stop
 ```
 
 Optional OS auto-start configs (`--install` pre-bootstraps `~/.ray-fh`, writes a clean deterministic `PATH`
@@ -78,14 +82,14 @@ write or remove the unit file):
 
 ```sh
 # macOS launchd plist (stdout, --install, or --install --no-start)
-freehand gateway service-config --platform macos
-freehand gateway service-config --platform macos --install
+ray gateway service-config --platform macos
+ray gateway service-config --platform macos --install
 
 # Linux systemd unit (--scope auto|user|system; default auto)
-freehand gateway service-config --platform linux --scope auto
-freehand gateway service-config --platform linux --scope auto --install
-freehand gateway service-config --platform linux --scope system --install
-freehand gateway service-config --platform linux --scope user --uninstall
+ray gateway service-config --platform linux --scope auto
+ray gateway service-config --platform linux --scope auto --install
+ray gateway service-config --platform linux --scope system --install
+ray gateway service-config --platform linux --scope user --uninstall
 ```
 
 Linux `service-config --install` handles three environments automatically (all with a clean deduplicated `PATH`
@@ -99,19 +103,19 @@ and zero proxy/secret/ephemeral env vars):
   `WantedBy=multi-user.target` and `Environment=HOME=...` (plus `User=<user>` when rendered for a non-root user),
   and runs `systemctl daemon-reload` + `systemctl enable --now`.
 - **Container / WSL / headless Linux without active `systemd` or DBus**: does not crash; prints a clear notice
-  and falls back to `freehand daemon start` (persistent background daemon).
+  and falls back to `ray daemon start` (persistent background daemon).
 
 Headless Linux / SSH tips:
 
 - Forward the Web IDE port over SSH: `ssh -L 18790:127.0.0.1:18790 user@host`.
-- `freehand auth login`, `freehand model`, and `freehand setup` automatically default to `--no-browser` /
+- `ray auth login`, `ray model`, and `ray setup` automatically default to `--no-browser` /
   `--device-auth` when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set on Linux.
 
 Combined health check (environment, assistant home, redacted auth, daemon, and gateway):
 
 ```sh
-freehand doctor
-freehand doctor --json
+ray doctor
+ray doctor --json
 ```
 
 ---
@@ -155,18 +159,18 @@ export EMAIL_PASSWORD=...
 Configure channels non-interactively and hot-reload without restarting the daemon:
 
 ```sh
-freehand gateway add-channel discord --env-ref bot_token=DISCORD_BOT_TOKEN --reload
-freehand gateway remove-channel discord --reload
-freehand gateway reload
+ray gateway add-channel discord --env-ref bot_token=DISCORD_BOT_TOKEN --reload
+ray gateway remove-channel discord --reload
+ray gateway reload
 ```
 
 Cross-channel proactive notifications support automatic failover (`auto`, default), broadcast (`all`), or a
 specific platform:
 
 ```sh
-freehand notify "Build finished" --channel auto
-freehand notify "Important alert" --channel all
-freehand notify "Detailed report" --channel email --subject "Daily Digest"
+ray notify "Build finished" --channel auto
+ray notify "Important alert" --channel all
+ray notify "Detailed report" --channel email --subject "Daily Digest"
 ```
 
 ---
@@ -179,41 +183,41 @@ canonical session without restarting the daemon. Explicit `FREEHAND_*` env vars 
 
 ```sh
 # Read-only discovery of local OAuth, coding-tool CLIs (codex/claude/agy/dsh/ollama), env vars & proxies
-freehand provider detect --json
+ray provider detect --json
 
 # Add a preset or custom endpoint (pass literal secrets via stdin only)
-freehand provider add grok --preset grok --api-key-env XAI_API_KEY --use
-printf '%s' "$API_KEY" | freehand provider add custom-gw --protocol openai-chat \
+ray provider add grok --preset grok --api-key-env XAI_API_KEY --use
+printf '%s' "$API_KEY" | ray provider add custom-gw --protocol openai-chat \
   --base-url https://api.example.com/v1 --model your-model --api-key-stdin --use
 
 # Test connectivity, list redacted profiles, hot-switch, or remove
-freehand provider test custom-gw --json
-freehand provider list --json
-freehand provider use grok
-freehand provider remove custom-gw
+ray provider test custom-gw --json
+ray provider list --json
+ray provider use grok
+ray provider remove custom-gw
 ```
 
 In gateway chats, use `/auth`, `/providers`, and `/model [profile|profile:model|model]`.
 
-### Interactive Binding (`freehand auth`, `freehand model`, `freehand setup`)
+### Interactive Binding (`ray auth`, `ray model`, `ray setup`)
 
 Hermes-style interactive setup commands write `0600` `~/.ray-fh/providers.json` (and `channels.json`),
 redact emails and tokens from status/JSON/gateway output, and hot-switch the running Hub daemon when online:
 
 ```sh
-freehand auth status --json
-freehand auth login agy [--no-browser] [--model gemini-4-neon --effort low --engine parked-mcp]
-freehand auth logout agy
-freehand model [--refresh|--list]
-freehand model --provider agy --model gemini-4-neon --effort low --engine parked-mcp
-freehand setup [--from-backup ~/ray-backup.tar.gz] [model|channels|daemon]
+ray auth status --json
+ray auth login agy [--no-browser] [--model gemini-4-neon --effort low --engine parked-mcp]
+ray auth logout agy
+ray model [--refresh|--list]
+ray model --provider agy --model gemini-4-neon --effort low --engine parked-mcp
+ray setup [--from-backup ~/ray-backup.tar.gz] [model|channels|daemon]
 ```
 
-Full `freehand setup` bootstraps `~/.ray-fh` (or restores `--from-backup` and shows the missing credentials
+Full `ray setup` bootstraps `~/.ray-fh` (or restores `--from-backup` and shows the missing credentials
 checklist), binds a model with optional live connectivity test, configures an optional `0600` channel, enables
 proactive living presets (default Y), and installs/starts the 7×24 service with a pairing hint when needed.
-On headless Linux (no `DISPLAY` or `WAYLAND_DISPLAY`), `freehand auth login`, `freehand model`, and
-`freehand setup` automatically default to `--no-browser` (`agy login --no-browser` / `codex login --device-auth`).
+On headless Linux (no `DISPLAY` or `WAYLAND_DISPLAY`), `ray auth login`, `ray model`, and
+`ray setup` automatically default to `--no-browser` (`agy login --no-browser` / `codex login --device-auth`).
 
 Friendly aliases map directly to presets: `agy`/`antigravity`/`antigravity-acp` -> `agy-sub`,
 `codex`/`openai-codex` -> `codex-sub`, `claude`/`claude-code` -> `claude-sub`, `grok` -> `grok-sub`,
@@ -222,18 +226,18 @@ Friendly aliases map directly to presets: `agy`/`antigravity`/`antigravity-acp` 
 ### Local Coding-Tool Subscription Bridge (`/api/bridge/v1/*`)
 
 Presets `agy-sub` (default **Parked-MCP** persistent `agy acp --stdio` session + pure-stdlib loopback
-HTTP MCP server exposing FreeHand's `bash` tool; `engine="replay"` opt-in/fallback), `codex-sub`
+HTTP MCP server exposing Ray's `bash` tool; `engine="replay"` opt-in/fallback), `codex-sub`
 (ChatGPT subscription via `codex exec`), `claude-sub`, `grok-sub`, `cursor-sub`, `dsh-sub`, and
 `copilot-acp` (`copilot --acp --stdio` Replay; honors `FREEHAND_COPILOT_ACP_COMMAND`,
-`HERMES_COPILOT_ACP_COMMAND`, and `COPILOT_CLI_PATH`) let FreeHand reuse already-authenticated local CLIs
+`HERMES_COPILOT_ACP_COMMAND`, and `COPILOT_CLI_PATH`) let Ray reuse already-authenticated local CLIs
 with zero API keys. API-key env vars are stripped from child CLI processes while preserving host proxy
 settings and adding `NO_PROXY`/`no_proxy` for `127.0.0.1,localhost`.
 
 ```sh
-freehand provider add local-agy --preset agy-sub --model gemini-4-neon --effort low --engine parked-mcp --use
-freehand provider test local-agy --json
-freehand provider add local-codex --preset codex-sub --use
-freehand provider test local-codex --json
+ray provider add local-agy --preset agy-sub --model gemini-4-neon --effort low --engine parked-mcp --use
+ray provider test local-agy --json
+ray provider add local-codex --preset codex-sub --use
+ray provider test local-codex --json
 ```
 
 Inbound Feishu `audio` / `image` / `file` attachments save cleanly with local file paths attached to the
@@ -242,22 +246,22 @@ auto-transcribe inbound audio.
 
 Security is default-deny in Python before any LLM call:
 
-- Unknown DM senders receive a short-lived one-time pairing code (`freehand gateway approve <CODE>`).
+- Unknown DM senders receive a short-lived one-time pairing code (`ray gateway approve <CODE>`).
 - Non-owner messages in group chats are silently ignored.
-- Owner DMs route to the canonical assistant session and update the primary DM target for `freehand notify`.
+- Owner DMs route to the canonical assistant session and update the primary DM target for `ray notify`.
 - Group chats must be explicitly bound:
 
 ```sh
 # Allow directly or approve a pairing request
-freehand gateway allow local owner-1
-freehand gateway approve ABCD-1234
+ray gateway allow local owner-1
+ray gateway approve ABCD-1234
 
 # Bind a group chat to the canonical session or a project directory
-freehand gateway bind feishu oc_xxx canonical
-freehand gateway bind telegram -10012345 /path/to/repo
+ray gateway bind feishu oc_xxx canonical
+ray gateway bind telegram -10012345 /path/to/repo
 
 # Test via local loopback adapter without external bots
-freehand gateway send "Hello Ray" --sender-id owner-1
+ray gateway send "Hello Ray" --sender-id owner-1
 ```
 
 ---
@@ -270,10 +274,10 @@ freehand gateway send "Hello Ray" --sender-id owner-1
 
 ```sh
 # Interactive attach (detaching keeps the daemon and session running)
-freehand --attach
+ray --attach
 
 # One-shot prompt against the live canonical session
-freehand --attach -p "Summarize today's changes"
+ray --attach -p "Summarize today's changes"
 ```
 
 ---
@@ -281,14 +285,14 @@ freehand --attach -p "Summarize today's changes"
 ## 5. Memory, Versioning & `/veto`
 
 ```sh
-freehand memory stats --json
-freehand memory search "deployment note" --limit 5
-freehand memory recent --limit 10
-freehand memory show 12
-freehand memory history --limit 10
-freehand memory veto --dry-run
-freehand memory veto
-freehand memory rollover --keep 4 --force
+ray memory stats --json
+ray memory search "deployment note" --limit 5
+ray memory recent --limit 10
+ray memory show 12
+ray memory history --limit 10
+ray memory veto --dry-run
+ray memory veto
+ray memory rollover --keep 4 --force
 ```
 
 In gateway chats, send `/veto`, `/veto --dry-run`, `/rollover`, or `/status`.
@@ -298,12 +302,12 @@ In gateway chats, send `/veto`, `/veto --dry-run`, `/rollover`, or `/status`.
 ## 6. Background Workers
 
 ```sh
-freehand worker spawn "Run full lint and summarize failures" --title "Lint audit" --cwd /path/to/repo
-freehand worker list --status active
-freehand worker status <id>
-freehand worker result <id> --full
-freehand worker send <id> "Focus on src/freehand/"
-freehand worker cancel <id>
+ray worker spawn "Run full lint and summarize failures" --title "Lint audit" --cwd /path/to/repo
+ray worker list --status active
+ray worker status <id>
+ray worker result <id> --full
+ray worker send <id> "Focus on src/freehand/"
+ray worker cancel <id>
 ```
 
 Adjust concurrency with `FREEHAND_MAX_WORKERS` (default `4`). In gateway chats, use `/workers`.
@@ -316,40 +320,40 @@ All trigger kinds run inside the persistent daemon:
 
 ```sh
 # Recurring 5-field cron with zero-cost deterministic pre-filter
-freehand cron add --name "ci-watch" --cron "*/15 * * * *" \
+ray cron add --name "ci-watch" --cron "*/15 * * * *" \
   --check-cmd 'test -f /tmp/alert.flag' \
   --prompt "Inspect /tmp/alert.flag and summarize next steps" \
   --target worker
 
 # Periodic heartbeat sending a deterministic notification (zero LLM cost)
-freehand cron add --name "ping" --every 3600 \
+ray cron add --name "ping" --every 3600 \
   --check-cmd 'uptime' --require-output \
   --prompt "Hourly host status" --target notify
 
 # One-shot reminder (auto-disables after firing)
-freehand cron add --name "release-note" --at "2026-12-20T09:00:00+08:00" \
+ray cron add --name "release-note" --at "2026-12-20T09:00:00+08:00" \
   --prompt "Draft release checklist" --target foreground
 
 # Authenticated webhook (returns a per-webhook token once at creation)
-freehand cron add --name "deploy-hook" --webhook \
+ray cron add --name "deploy-hook" --webhook \
   --prompt "Summarize incoming deployment event" --target worker
 
 # File/directory/glob watcher (triggers only on content/size/mtime changes)
-freehand cron add --name "inbox-watch" --watch ~/notes/inbox \
+ray cron add --name "inbox-watch" --watch ~/notes/inbox \
   --prompt "Triage newly added notes" --target worker
 
 # Manage schedules
-freehand cron list
-freehand cron show <id>
-freehand cron run <id> [--force] [--wait]
-freehand cron disable <id>
-freehand cron enable <id>
-freehand cron delete <id>
-freehand cron budget
+ray cron list
+ray cron show <id>
+ray cron run <id> [--force] [--wait]
+ray cron disable <id>
+ray cron enable <id>
+ray cron delete <id>
+ray cron budget
 
 # Send a direct proactive notification to the owner's paired DM
-freehand notify "Build finished cleanly."
-freehand notify "Custom target" --platform local --chat dm-1
+ray notify "Build finished cleanly."
+ray notify "Custom target" --platform local --chat dm-1
 ```
 
 Trigger a webhook with its per-webhook token (or the Hub Bearer token):
@@ -369,7 +373,7 @@ and `/cron budget`.
 ## 8. Daily Autonomous Budget Circuit Breaker
 
 All autonomous background runs (`cron`, `heartbeat`, `webhook`, `file_watch`, `reflection`) are guarded by
-`~/.ray-fh/budget.sqlite`. Owner foreground chats and manual `freehand worker spawn` calls are **never** blocked.
+`~/.ray-fh/budget.sqlite`. Owner foreground chats and manual `ray worker spawn` calls are **never** blocked.
 
 Configure via env vars (or `assistant.json["autonomous_budget"]`):
 
@@ -389,25 +393,25 @@ automatic light savoring pause while leaving headroom for remaining scheduled ru
 
 ```sh
 # Manage ideas (~/.ray-fh/ideas.sqlite)
-freehand ideas add "Automate weekly release digest" --tags release,ops --priority 2
-freehand ideas list --status active
-freehand ideas show <id>
-freehand ideas update <id> --status exploring --priority 1
-freehand ideas done <id>
-freehand ideas dismiss <id>
+ray ideas add "Automate weekly release digest" --tags release,ops --priority 2
+ray ideas list --status active
+ray ideas show <id>
+ray ideas update <id> --status exploring --priority 1
+ray ideas done <id>
+ray ideas dismiss <id>
 
 # Run or preview reflection tiers (light / daily / weekly)
-freehand reflect --tier light --dry-run
-freehand reflect --tier light
-freehand reflect --tier daily
-freehand reflect --tier weekly
+ray reflect --tier light --dry-run
+ray reflect --tier light
+ray reflect --tier daily
+ray reflect --tier weekly
 
 # Install paused-by-default daily (22:00) & weekly (Sun 10:00) reflection cron presets
-freehand cron install-reflection
+ray cron install-reflection
 
 # Install turnkey living presets: idle-explore (30 min heartbeat w/ zero-cost check_cmd) + daily-reflection
-freehand cron install-living
-freehand cron install-living --enable
+ray cron install-living
+ray cron install-living --enable
 ```
 
 Reflection updates `MEMORY.md`, `USER.md`, `MAP.md`, `topics/<slug>.md`, `AUTOBIOGRAPHY.md`, and
@@ -425,14 +429,14 @@ to `~/.ray-fh` Git so `/veto` reverts any unwanted edit in one step. After subst
 - **Live skills**: create `~/.ray-fh/skills/<name>/SKILL.md` with `name:` and `description:` front-matter.
   Skills are live-discovered immediately in new sessions and `/api/commands` without restarting the daemon.
 - **Instant rollback**: every turn and reflection commits tracked edits under `~/.ray-fh` (`SELF.md`, `USER.md`,
-  `MEMORY.md`, `AUTOBIOGRAPHY.md`, `journal/`, `skills/`, `bin/`). Run `/veto` or `freehand memory veto` to
+  `MEMORY.md`, `AUTOBIOGRAPHY.md`, `journal/`, `skills/`, `bin/`). Run `/veto` or `ray memory veto` to
   undo the latest commit cleanly.
 
 ---
 
-## 11. Level 3 Code-Level RSI (`freehand rsi`, Watchdog & `/veto-code`)
+## 11. Level 3 Code-Level RSI (`ray rsi`, Watchdog & `/veto-code`)
 
-FreeHand-wx includes a minimalist, stdlib-only Level 3 code-level self-improvement loop anchored at
+Ray（文鳐）includes a minimalist, stdlib-only Level 3 code-level self-improvement loop anchored at
 `~/.ray-fh/rsi.sqlite` (ledger), `~/.ray-fh/rsi-state.json`, and `~/.ray-fh/rsi-worktrees/` (all gitignored):
 
 - **Default `auto` mode**: maximum autonomy with zero approval popups (`FREEHAND_RSI_MODE=confirm` or
@@ -448,16 +452,16 @@ FreeHand-wx includes a minimalist, stdlib-only Level 3 code-level self-improveme
   restarts on the stable commit, marks the experiment `rolled_back`, and alerts the owner.
 
 ```sh
-freehand rsi run "Add compact summary formatting helper with unit test" --wait
-freehand rsi run "Optimize parser" --mode confirm --eval-cmd "pytest -q tests/test_parser.py"
-freehand rsi list
-freehand rsi show <id>
-freehand rsi verify <id>
-freehand rsi promote <id>
-freehand rsi reject <id> --reason "Not needed"
-freehand rsi status
-freehand rsi veto --dry-run
-freehand rsi veto
+ray rsi run "Add compact summary formatting helper with unit test" --wait
+ray rsi run "Optimize parser" --mode confirm --eval-cmd "pytest -q tests/test_parser.py"
+ray rsi list
+ray rsi show <id>
+ray rsi verify <id>
+ray rsi promote <id>
+ray rsi reject <id> --reason "Not needed"
+ray rsi status
+ray rsi veto --dry-run
+ray rsi veto
 ```
 
 In gateway chats, use `/rsi`, `/rsi run <hypothesis>`, `/rsi promote <id>`, `/rsi reject <id>`, `/rsi veto`,
@@ -471,30 +475,30 @@ Zero new SQLite databases — every command below reuses the existing stores and
 
 ```sh
 # Initialize, export, import, or health-check assistant home (hot SQLite VACUUM INTO backups, zero secrets)
-freehand home init --json
-freehand home export ~/ray-backup.tar.gz --json
-freehand home import ~/ray-backup.tar.gz --home ~/.ray-fh-restored --json
-freehand home doctor --json
+ray home init --json
+ray home export ~/ray-backup.tar.gz --json
+ray home import ~/ray-backup.tar.gz --home ~/.ray-fh-restored --json
+ray home doctor --json
 
 # 2-step fresh-machine migration:
-#   1. Old machine: freehand home export ~/ray-backup.tar.gz
-#   2. New machine: curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash -s -- --from-backup ~/ray-backup.tar.gz
-#      (or: freehand setup --from-backup ~/ray-backup.tar.gz)
+#   1. Old machine: ray home export ~/ray-backup.tar.gz
+#   2. New machine: curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash -s -- --from-backup ~/ray-backup.tar.gz
+#      (or: ray setup --from-backup ~/ray-backup.tar.gz)
 
 # Combined environment + home + auth + daemon + gateway health report (redacted)
-freehand doctor --json
+ray doctor --json
 
 # Export/import skills and topics with provenance checksums & conflict guards (/veto reverts cleanly)
-freehand teach export ~/my-skills.tar.gz --skills self-config --topics my-topic --json
-freehand teach import ~/my-skills.tar.gz --json          # dry-run validation
-freehand teach import ~/my-skills.tar.gz --apply --json  # apply + Git snapshot
+ray teach export ~/my-skills.tar.gz --skills self-config --topics my-topic --json
+ray teach import ~/my-skills.tar.gz --json          # dry-run validation
+ray teach import ~/my-skills.tar.gz --apply --json  # apply + Git snapshot
 
 # Read-only growth scorecard (also `/learning [days]` and GET /api/assistant/learning)
-freehand learning --days 30 --json
+ray learning --days 30 --json
 
 # Queue a single-surface '顺口提' note or pause/widen proactive nudges (also `/quiet [hours|off]`)
-freehand proactive mention "Follow up on the weekly digest format"
-freehand notify "Low-urgency note" --mention
-freehand proactive quiet 24
+ray proactive mention "Follow up on the weekly digest format"
+ray notify "Low-urgency note" --mention
+ray proactive quiet 24
 ```
 

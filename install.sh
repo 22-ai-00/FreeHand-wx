@@ -1,9 +1,9 @@
 #!/bin/sh
-# Install FreeHand-wx (Ray / 文鳐) with uv.
+# Install Ray (文鳐) with uv.
 #
 # One-command fresh-machine install (macOS & Linux):
-#   curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
-#   wget -qO- https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
+#   wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 #
 # Local checkout:
 #   ./install.sh                  # installs with all channel extras ([all]: lark-oapi + websockets) by default
@@ -14,8 +14,8 @@
 # Override the package source with FREEHAND_INSTALL_SPEC=<path-or-git-url>.
 set -eu
 
-REPO_URL="git+https://github.com/22-ai-00/FreeHand-wx.git"
-TARBALL_URL="https://github.com/22-ai-00/FreeHand-wx/archive/refs/heads/main.tar.gz"
+REPO_URL="git+https://github.com/22-ai-00/ray.git"
+TARBALL_URL="https://github.com/22-ai-00/ray/archive/refs/heads/main.tar.gz"
 DIST_NAME="freehand-ai"
 PYTHON_SPEC=">=3.11"
 EXTRA="all"
@@ -38,8 +38,8 @@ Options:
   --no-feishu           Alias for --no-channels
   --editable            Install a local checkout in editable mode
   --github              Install from GitHub instead of the current checkout
-  --setup               Run `freehand setup` automatically after install
-  --no-setup            Skip the post-install `freehand setup` prompt/handoff
+  --setup               Run `ray setup` automatically after install
+  --no-setup            Skip the post-install `ray setup` prompt/handoff
   --no-auto-uv          Fail instead of auto-installing uv when uv is missing
   --dry-run             Print the resolved install steps and exit
   -h, --help            Show this help message
@@ -186,9 +186,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     if [ "$NO_SETUP" -eq 0 ]; then
         if [ -n "$FROM_BACKUP" ]; then
-            echo "freehand setup --from-backup \"$FROM_BACKUP\""
+            echo "ray setup --from-backup \"$FROM_BACKUP\""
         elif [ "$RUN_SETUP" -eq 1 ]; then
-            echo "freehand setup"
+            echo "ray setup"
         fi
     fi
     exit 0
@@ -196,7 +196,7 @@ fi
 
 if [ "$has_uv" -eq 0 ]; then
     if [ "$NO_AUTO_UV" -eq 1 ]; then
-        echo "error: uv is required to install FreeHand-wx." >&2
+        echo "error: uv is required to install Ray (文鳐)." >&2
         echo "Install uv first with:" >&2
         echo "  curl -LsSf https://astral.sh/uv/install.sh | sh" >&2
         echo "  # or: wget -qO- https://astral.sh/uv/install.sh | sh" >&2
@@ -243,13 +243,14 @@ if [ -z "$bin_dir" ]; then
     bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
 fi
 echo
-echo "FreeHand-wx installed into $bin_dir."
+echo "Ray（文鳐）installed into $bin_dir."
 
-if [ -x "$bin_dir/freehand-wx" ]; then
-    "$bin_dir/freehand-wx" --version || true
-fi
-if [ -x "$bin_dir/freehand" ]; then
+if [ -x "$bin_dir/ray" ]; then
+    "$bin_dir/ray" --version || true
+elif [ -x "$bin_dir/freehand" ]; then
     "$bin_dir/freehand" --version || true
+elif [ -x "$bin_dir/freehand-wx" ]; then
+    "$bin_dir/freehand-wx" --version || true
 fi
 
 case ":$caller_path:" in
@@ -298,11 +299,11 @@ elif [ "$os_name" = "Linux" ]; then
                 cur_user="$(id -un 2>/dev/null || echo "${USER:-user}")"
                 echo "  - Service: systemd --user available (tip: loginctl enable-linger $cur_user)"
             else
-                echo "  - Service: systemd detected, user bus unavailable (use --scope system or freehand daemon start)"
+                echo "  - Service: systemd detected, user bus unavailable (use --scope system or ray daemon start)"
             fi
         fi
     else
-        echo "  - Service: systemd not active (container/WSL/headless — will fall back to freehand daemon start)"
+        echo "  - Service: systemd not active (container/WSL/headless — will fall back to ray daemon start)"
     fi
 elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
     echo "  - Desktop: $os_name GUI available"
@@ -324,16 +325,16 @@ else
     browser_note="no Chrome/Chromium detected"
 fi
 if command -v npx >/dev/null 2>&1; then
-    browser_note="$browser_note; npx ready (add Playwright MCP with: freehand mcp add playwright --persistent -- npx -y @playwright/mcp@latest)"
+    browser_note="$browser_note; npx ready (add Playwright MCP with: ray mcp add playwright --persistent -- npx -y @playwright/mcp@latest)"
 fi
 echo "  - Browser: $browser_note"
 
 echo
-echo "Quickstart:"
-echo "  - Guided setup:   freehand setup          # home, model, channels, living presets, 24x7 service"
-echo "  - Model picker:   freehand model          # switch model/subscription profile & effort/engine"
-echo "  - Auth overview:  freehand auth status    # inspect logged-in CLIs & API keys (redacted)"
-echo "  - Health check:   freehand doctor         # verify environment, assistant home, daemon & gateway"
+echo "Quickstart (Ray / 文鳐; compatible aliases: freehand, freehand-wx):"
+echo "  - Guided setup:   ray setup          # home, model, channels, living presets, 24x7 service"
+echo "  - Model picker:   ray model          # switch model/subscription profile & effort/engine"
+echo "  - Auth overview:  ray auth status    # inspect logged-in CLIs & API keys (redacted)"
+echo "  - Health check:   ray doctor         # verify environment, assistant home, daemon & gateway"
 
 is_ci=0
 case "${CI:-}" in
@@ -341,28 +342,32 @@ case "${CI:-}" in
 esac
 
 if [ "$NO_SETUP" -eq 0 ] && [ "$is_ci" -eq 0 ]; then
-    freehand_bin="$bin_dir/freehand"
-    if [ ! -x "$freehand_bin" ]; then
-        freehand_bin="$(command -v freehand 2>/dev/null || true)"
+    ray_bin=""
+    if [ -x "$bin_dir/ray" ]; then
+        ray_bin="$bin_dir/ray"
+    elif [ -x "$bin_dir/freehand" ]; then
+        ray_bin="$bin_dir/freehand"
+    else
+        ray_bin="$(command -v ray 2>/dev/null || command -v freehand 2>/dev/null || true)"
     fi
     has_tty=0
     if { [ -t 0 ] || [ -t 1 ]; } && (exec </dev/tty >/dev/tty) 2>/dev/null; then
         has_tty=1
     fi
-    if [ -n "$freehand_bin" ] && [ -x "$freehand_bin" ]; then
+    if [ -n "$ray_bin" ] && [ -x "$ray_bin" ]; then
         if [ -n "$FROM_BACKUP" ]; then
             echo
             if [ "$has_tty" -eq 1 ] && [ ! -t 0 ]; then
-                "$freehand_bin" setup --from-backup "$FROM_BACKUP" </dev/tty
+                "$ray_bin" setup --from-backup "$FROM_BACKUP" </dev/tty
             else
-                "$freehand_bin" setup --from-backup "$FROM_BACKUP"
+                "$ray_bin" setup --from-backup "$FROM_BACKUP"
             fi
         elif [ "$RUN_SETUP" -eq 1 ]; then
             echo
             if [ "$has_tty" -eq 1 ] && [ ! -t 0 ]; then
-                "$freehand_bin" setup </dev/tty
+                "$ray_bin" setup </dev/tty
             else
-                "$freehand_bin" setup
+                "$ray_bin" setup
             fi
         elif [ "$has_tty" -eq 1 ]; then
             echo
@@ -371,7 +376,7 @@ if [ "$NO_SETUP" -eq 0 ] && [ "$is_ci" -eq 0 ]; then
             IFS= read -r reply </dev/tty || reply="n"
             case "$reply" in
                 ""|y|Y|yes|YES|Yes)
-                    "$freehand_bin" setup </dev/tty
+                    "$ray_bin" setup </dev/tty
                     ;;
             esac
         fi

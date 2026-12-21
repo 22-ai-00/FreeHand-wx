@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/assets/ray-hero.jpg" alt="FreeHand-wx（文鳐 · Ray）— Always-On Personal Assistant Built from First Principles" width="100%" />
+  <img src="docs/assets/ray-hero.jpg" alt="Ray · 文鳐 — 游而化飞" width="100%" />
 </p>
 
-<h1 align="center">FreeHand-wx（文鳐 · Ray）</h1>
+<h1 align="center">Ray（文鳐）</h1>
 
 <p align="center">
-  <strong>An always-on, self-evolving personal assistant and minimalist coding harness built from first principles.</strong><br />
-  7×24 常驻本地、像可靠人类伙伴一样思考与行动的开源个人助理，自带 Web / Electron 工作台与 CLI 多端同步。
+  <strong>游而化飞 · 为自身生存与持续演进而主动协助主人的开源个人 AI 生命体助手。</strong><br />
+  An always-on, self-evolving local personal AI assistant built from first principles.
 </p>
 
 <p align="center">
@@ -29,9 +29,11 @@
 
 ---
 
-## 为什么是 FreeHand-wx
+## 为什么是文鳐 Ray
 
-大多数 Agent 框架给模型套上几十个预置工具、层层审批弹窗与僵硬编排；**FreeHand-wx 反其道而行**——只给模型一颗极简 `bash` 外壳、一套 Git 版本化的长期记忆与工具箱，以及人类式的第一性原理准则：
+**文鳐 Ray**（小名小鳐，出自《山海经》「小鳐小鳐，游而化飞」）是一个**为自身生存与持续演进而主动协助主人完成诉求**的个人自成长 AI 生命体助手。
+
+大多数 Agent 框架给模型套上几十个预置工具、层层审批弹窗与僵硬编排；**文鳐 Ray 反其道而行**——极简 `bash` 外壳、Git 版本化的长期记忆与便携工具箱，**完全放开、无审批牢笼**。飞书 / Telegram / Discord / Slack / 钉钉 / Email 6 大零公网 IP 渠道与 CLI `ray --attach`、Web / Electron 桌面工作台汇入**单一连贯生命流**；遇阻碍先问“聪明的人坐在这台电脑前能不能完成”，天然操控真实浏览器与桌面，善用并在 `~/.ray-fh/bin/` 当场自造工具；记忆走**零向量双向联想**（`episodes.sqlite` + `aliases`/`supersedes` + 2 跳轻量 PPR、1 轮 `/veto` 秒回滚）；模型复用**零 API Key 编程工具订阅桥接**（`agy` Parked-MCP / `codex` / `copilot-acp`）；后台通过 **代码级 RSI + 外部看门狗** 持续进化并安全自愈。
 
 | 第一性原理 | 行为方式 |
 | :--- | :--- |
@@ -40,32 +42,34 @@
 | **总结沉淀 · 模仿创新** | 解决难题或观察到优秀思路后，主动沉淀规律进 `MEMORY.md`、`MAP.md`、`topics/` 与 `skills/`，跨主题联想记入 `ideas.sqlite`，闲时静默验证、有真价值再汇报。 |
 | **诚实与证据优先** | 一切以真实命令输出说话，绝不凭感觉宣称成功；全部自主变更透明留痕，随时 `/veto` 或 `/veto-code` 一键回滚。 |
 
+> **逐步脱离与兼容说明**：本项目早期基于 [microsoft/FreeHand](https://github.com/microsoft/FreeHand) 的极简单 `bash` 运行时理念起步，现已全面独立演进为 **Ray（[`22-ai-00/ray`](https://github.com/22-ai-00/ray)）** 并持续二开脱离：`src/freehand/runtime/` 暂保持纯标准库与 Python 3.9 兼容；命令行主入口已切换为 **`ray`**，同时保留 `freehand` / `freehand-wx` 兼容别名。
+
 ---
 
 ## 核心亮点
 
 <p align="center">
-  <img src="docs/assets/ray-ecosystem.jpg" alt="FreeHand-wx 核心能力矩阵：飞书 Card 2.0 与 6 大通道、真实浏览器与桌面操控、零 API Key 编程工具订阅、自主技能与安全 RSI" width="100%" />
+  <img src="docs/assets/ray-ecosystem.jpg" alt="Ray（文鳐）核心能力矩阵：飞书 Card 2.0 与 6 大通道、真实浏览器与桌面操控、零 API Key 编程工具订阅、自主技能与安全 RSI" width="100%" />
 </p>
 
 | 能力域 | 核心特性 |
 | :--- | :--- |
 | **飞书 Card 2.0 & 6 大人类通道** | 零公网 IP 接入 **飞书 WS**、**Telegram**（纯标准库）、**Discord WS v10**、**Slack Socket Mode**、**钉钉 Stream**、**Email（IMAP/SMTP）**。飞书出站自动渲染 Schema 2.0 交互卡片：原生 `table` 表格组件、本地图片去重上传换 `img_key` 支持点开大图、标题与分割线排版、脱敏日志与三级降级回退。全渠道 Owner 私聊汇入同一条 **主生命流 · Ray**；支持 `auto\|all` 故障转移广播、无重启热重载、默认拒绝陌生人与硬编码 Owner 配对（LLM 之前鉴权）。 |
 | **浏览器 & 桌面操控 + 自主学技能** | 启动时只读探测本机能力（OS / GUI、`cua-driver`、Chrome / Playwright MCP、`uv`/`git`/`gh`/`node`/`brew`）。开箱预置 5 个实战技能（可改、可 `/veto` 回滚）：`problem-solving`、`browser-control`（原生 Playwright MCP 桥接真实浏览器）、`desktop-control`（`cua-driver` 与系统原生工具操控桌面 App）、`skill-learning`（自写技能与 `~/.ray-fh/bin/` 工具）、`self-config`（对话内自助配置模型与通道）。 |
-| **零 API Key 编程工具订阅 & Hermes 式交互绑定** | 提供 `freehand auth` / `freehand model` / `freehand setup` 交互式登录、选模型与参数绑定，配置落盘 `~/.ray-fh/providers.json`（`0600`）。原生复用本机编程订阅：**`agy-sub`**（默认持久 **Parked-MCP** 引擎：`agy acp --stdio` + 本地回环 HTTP MCP，支持 `thought_level` 与模型原地热切、`--engine replay` 回退）、**`codex-sub`**、**`copilot-acp`**（`copilot --acp --stdio`）、**`claude-sub`**、**`grok-sub`**、**`cursor-sub`**、**`dsh-sub`**，以及任意 OpenAI / Anthropic 兼容端点与本地 Ollama。 |
-| **前台意识 + 后台 Worker + 主动生命 & Level 3 RSI** | 慢任务扔进隔离后台 **Worker 池**，前台插话不取消任务，完成后合并 `[worker-handback]` 唤醒并回推原通道。极简主动生命心跳包含对话后自动闲时回味（Savoring）、每 30 分钟零成本 `check_cmd` 预过滤 `idle-explore` 与每日硬预算熔断（达 **85% `wind_down`** 主动收尾，绝不限制主人前台对话）。代码级 **Level 3 RSI** 在隔离 git worktree 自改并通过门禁与测试验收，由外部看门狗探针重启，失败自动回滚并支持 `/veto-code` 撤回。 |
+| **零 API Key 编程工具订阅 & Hermes 式交互绑定** | 提供 `ray auth` / `ray model` / `ray setup` 交互式登录、选模型与参数绑定，配置落盘 `~/.ray-fh/providers.json`（`0600`）。原生复用本机编程订阅：**`agy-sub`**（默认持久 **Parked-MCP** 引擎：`agy acp --stdio` + 本地回环 HTTP MCP，支持 `thought_level` 与模型原地热切、`--engine replay` 回退）、**`codex-sub`**、**`copilot-acp`**（`copilot --acp --stdio`）、**`claude-sub`**、**`grok-sub`**、**`cursor-sub`**、**`dsh-sub`**，以及任意 OpenAI / Anthropic 兼容端点与本地 Ollama。 |
+| **前台意识 + 后台 Worker + 主动生命 & 代码级 RSI** | 慢任务扔进隔离后台 **Worker 池**，前台插话不取消任务，完成后合并 `[worker-handback]` 唤醒并回推原通道。极简主动生命心跳包含对话后自动闲时回味（Savoring）、每 30 分钟零成本 `check_cmd` 预过滤 `idle-explore` 与每日硬预算熔断（达 **85% `wind_down`** 主动收尾，绝不限制主人前台对话）。代码级 **Level 3 RSI** 在隔离 git worktree 自改并通过门禁与测试验收，由外部看门狗探针重启，失败自动回滚并支持 `/veto-code` 撤回。 |
 
-> **多端工作台无缝同步**：内置浏览器 **Web IDE**（`freehand web`）、**Electron 桌面端**与终端 **`freehand --attach`**，随时接管同一条 **主生命流 · Ray**，断开不影响后台 7×24 运行。
+> **多端工作台无缝同步**：内置浏览器 **Web IDE**（`ray web`）、**Electron 桌面端**与终端 **`ray --attach`**，随时接管同一条 **主生命流 · Ray**，断开不影响后台 7×24 运行。
 
 ---
 
 ## 系统架构
 
 <p align="center">
-  <img src="docs/assets/ray-architecture.jpg" alt="FreeHand-wx 三层系统架构：多通道与工作台入口 → 常驻 Hub 主生命流 → 便携家目录、并发 Worker 池与主动生命引擎" width="100%" />
+  <img src="docs/assets/ray-architecture.jpg" alt="Ray（文鳐）三层系统架构：多通道与工作台入口 → 常驻 Hub 主生命流 → 便携家目录、并发 Worker 池与主动生命引擎" width="100%" />
 </p>
 
-- **多端入口层**：飞书 WS / Telegram / Discord / Slack / 钉钉 / Email、`freehand --attach` 终端与 Web / Electron 桌面工作台，统一接入同一身份且无需公网 IP。
+- **多端入口层**：飞书 WS / Telegram / Discord / Slack / 钉钉 / Email、`ray --attach` 终端与 Web / Electron 桌面工作台，统一接入同一身份且无需公网 IP。
 - **常驻 Hub 中枢（`127.0.0.1:18790`）**：承载单一连贯的 **主生命流 · Ray**，提供网关热重载、模型与订阅桥接（Parked-MCP / ACP / 兼容端点）及跨端实时同步。
 - **状态与执行底层**：Git 版本化便携家目录 `~/.ray-fh`（`SELF`/`USER`/`MAP`/`topics/`/`episodes.sqlite`）、隔离并发 **Worker 池**（`workers.sqlite`）与 **主动生命 + RSI 引擎**（`schedules.sqlite`/`budget.sqlite`/`ideas.sqlite`/外部看门狗）。
 
@@ -74,7 +78,7 @@
 ## 零向量记忆
 
 <p align="center">
-  <img src="docs/assets/ray-memory-graph.jpg" alt="FreeHand-wx 零向量联想记忆：无损 FTS5 情景库、aliases 别名桥接与 supersedes 抑制、双向 2 跳轻量 PPR 激活扩散与 Prompt-Cache 安全召回" width="100%" />
+  <img src="docs/assets/ray-memory-graph.jpg" alt="Ray（文鳐）零向量联想记忆：无损 FTS5 情景库、aliases 别名桥接与 supersedes 抑制、双向 2 跳轻量 PPR 激活扩散与 Prompt-Cache 安全召回" width="100%" />
 </p>
 
 - **无损情景库 + 滚动归档**：全部历史对话无损写入 `episodes.sqlite`（SQLite FTS5，中文 bigram + 英文词项索引），长会话按工具调用配对安全滚动归档，入库前自动剥离 `<recalled-memory>` 防止递归污染。
@@ -89,13 +93,13 @@
 
 ```bash
 # macOS / Linux 全新一键安装（curl，推荐）
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 
 # 或使用 wget（无需预装 curl，兼容最小化 Linux 与严格 POSIX sh / dash）
-wget -qO- https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | sh
+wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 ```
 
-安装脚本严格兼容 POSIX `sh`/`dash`：自动按需安装 `uv` 并托管 **Python >= 3.11**，无 `git` 时自动回退 GitHub tarball，默认安装全部通道依赖 `[all]`（`lark-oapi` + `websockets`）、纯 Python SOCKS 支持（**`socksio`**）与本地回环代理自动绕过（loopback proxy bypass），并在交互终端中直接引导进入 `freehand setup`。
+安装脚本严格兼容 POSIX `sh`/`dash`：自动按需安装 `uv` 并托管 **Python >= 3.11**，无 `git` 时自动回退 GitHub tarball，默认安装全部通道依赖 `[all]`（`lark-oapi` + `websockets`）、纯 Python SOCKS 支持（**`socksio`**）与本地回环代理自动绕过（loopback proxy bypass），安装主命令 **`ray`**（并保留 `freehand` / `freehand-wx` 兼容别名），并在交互终端中直接引导进入 `ray setup`。
 
 <details>
 <summary>可选安装参数、<code>uv tool install</code> 与本地源码 / Electron 桌面端构建</summary>
@@ -106,19 +110,19 @@ wget -qO- https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh
 ./install.sh --feishu         # 仅安装飞书 WS ([feishu])
 ./install.sh --no-channels    # 仅核心 + Telegram / Email（纯标准库）
 ./install.sh --editable       # 本地源码可编辑安装
-./install.sh --setup          # 安装后直接进入 freehand setup
+./install.sh --setup          # 安装后直接进入 ray setup
 ./install.sh --no-setup       # 跳过交互向导（适合自动化 / CI）
 ./install.sh --no-auto-uv     # 不自动安装 uv（缺失时直接报错退出）
 ./install.sh --dry-run        # 仅预览解析后的安装命令
 
-# 或直接使用 uv tool install
-uv tool install --force "freehand-ai[all] @ git+https://github.com/22-ai-00/FreeHand-wx.git"
+# 或直接使用 uv tool install（当前包名暂保留 freehand-ai 以兼容既有升级链路）
+uv tool install --force "freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git"
 ```
 
 **本地源码开发 & Electron 桌面端**（桌面端需 **Node 22.12** 或更高版本）：
 
 ```bash
-git clone https://github.com/22-ai-00/FreeHand-wx.git && cd FreeHand-wx
+git clone https://github.com/22-ai-00/ray.git && cd ray
 uv sync --extra dev --extra feishu
 uv run pyflakes src tests .github/scripts
 
@@ -138,15 +142,15 @@ npm start          # 直接启动（不打包）
 
 ```bash
 # 交互式一站向导（家目录、模型、通道、主动心跳、常驻服务均可按需跳过）
-freehand setup
+ray setup
 
 # 或直接查看登录态、绑定本地订阅并选择模型 / 推理档位 / 引擎
-freehand auth status
-freehand auth login agy
-freehand model
+ray auth status
+ray auth login agy
+ray model
 
 # 添加任意 OpenAI / Anthropic 兼容端点（密钥仅走 stdin，不落命令行历史）
-printf '%s' "$API_KEY" | freehand provider add my-proxy --protocol openai-chat \
+printf '%s' "$API_KEY" | ray provider add my-proxy --protocol openai-chat \
   --base-url https://api.example.com/v1 --model your-model --api-key-stdin --use
 ```
 
@@ -160,27 +164,27 @@ printf '%s' "$API_KEY" | freehand provider add my-proxy --protocol openai-chat \
 #   Email:    EMAIL_IMAP_HOST / EMAIL_SMTP_HOST / EMAIL_ADDRESS / EMAIL_PASSWORD
 
 # CLI 写入配置并即时热重载（无需重启守护进程）
-freehand gateway add-channel discord --env-ref bot_token=DISCORD_BOT_TOKEN --reload
-freehand gateway reload
+ray gateway add-channel discord --env-ref bot_token=DISCORD_BOT_TOKEN --reload
+ray gateway reload
 ```
 
 ### 3. 启动 7×24 常驻服务与自检
 
 ```bash
 # 一键安装并拉起开机自启服务（macOS launchd / Linux systemd --scope auto|user|system）
-freehand gateway service-config --install
-freehand gateway service-config --install --scope auto
+ray gateway service-config --install
+ray gateway service-config --install --scope auto
 
 # 综合体检：一次性检查运行环境、~/.ray-fh、auth（脱敏）、daemon 与 gateway 状态
-freehand doctor
+ray doctor
 ```
 
 <details>
 <summary>Linux 无头服务器 / SSH / 容器部署提示</summary>
 
 - **Web IDE 端口转发**：执行 `ssh -L 18790:127.0.0.1:18790 user@host`，即可在本机浏览器打开 `http://127.0.0.1:18790`。
-- **systemd 作用域与驻留（`linger`）**：非 root 且 `systemd --user` 可用时自动写入用户级 service、补齐 `XDG_RUNTIME_DIR` 并尝试启用 `loginctl enable-linger`（若提示需提权则运行 `sudo loginctl enable-linger $USER` 以在断开 SSH 后保持常驻）；`root` 或 `--scope system` 写入系统级 service；无 systemd 的容器 / WSL 自动回退为 `freehand daemon start`。
-- **无浏览器 OAuth**：Linux 未检测到 `DISPLAY` / `WAYLAND_DISPLAY` 时，`freehand auth login`、`freehand model` 与 `freehand setup` 会自动启用 `--no-browser` / `--device-auth`。
+- **systemd 作用域与驻留（`linger`）**：非 root 且 `systemd --user` 可用时自动写入用户级 service、补齐 `XDG_RUNTIME_DIR` 并尝试启用 `loginctl enable-linger`（若提示需提权则运行 `sudo loginctl enable-linger $USER` 以在断开 SSH 后保持常驻）；`root` 或 `--scope system` 写入系统级 service；无 systemd 的容器 / WSL 自动回退为 `ray daemon start`。
+- **无浏览器 OAuth**：Linux 未检测到 `DISPLAY` / `WAYLAND_DISPLAY` 时，`ray auth login`、`ray model` 与 `ray setup` 会自动启用 `--no-browser` / `--device-auth`。
 
 </details>
 
@@ -188,30 +192,32 @@ freehand doctor
 
 ```bash
 # 私聊机器人获取一次性配对码后放行 Owner
-freehand gateway approve <CODE>
+ray gateway approve <CODE>
 
 # 安装并启用主动生命心跳（idle-explore 每 30 分钟零成本预检 + daily-reflection 每晚 22:00）
-freehand cron install-living --enable
+ray cron install-living --enable
 
 # 随时从终端或浏览器接管同一条主生命流（断开不影响后台常驻）
-freehand --attach
-freehand web
+ray --attach
+ray web
 ```
 
 ---
 
 ## 命令速查
 
+> 主命令为 **`ray`**；渐进脱离期间，`freehand` 与 `freehand-wx` 均作为等价兼容别名保留。
+
 | 分类 | CLI 命令 | 网关斜杠指令 |
 | :--- | :--- | :--- |
-| 安装与体检 | `freehand setup` · `freehand doctor [--json]` · `freehand daemon start\|stop\|restart\|status` | `/status`, `/help` |
-| 认证与模型 | `freehand auth status\|login\|logout` · `freehand model` · `freehand provider detect\|add\|test\|use` | `/auth`, `/providers`, `/model [profile]` |
-| 网关与通道 | `freehand gateway approve\|allow\|bind\|add-channel\|remove-channel\|reload\|service-config` | `/bind`, `/unbind`, `/new`, `/stop` |
-| 记忆与回滚 | `freehand memory search\|recent\|history\|veto\|rollover` | `/veto`, `/rollover` |
-| 后台与通知 | `freehand worker spawn\|list\|status\|result\|send\|cancel` · `freehand notify "<msg>" --channel auto\|all` | `/workers` |
-| 心跳与成长 | `freehand cron install-living\|add\|list\|budget` · `freehand ideas\|reflect\|learning\|proactive` | `/cron`, `/learning`, `/quiet` |
-| 代码自进化 | `freehand rsi run\|list\|promote\|reject\|veto\|status` | `/rsi`, `/veto-code` |
-| 便携备份 | `freehand home init\|export\|import\|doctor` · `freehand teach export\|import` | — |
+| 安装与体检 | `ray setup` · `ray doctor [--json]` · `ray daemon start\|stop\|restart\|status` | `/status`, `/help` |
+| 认证与模型 | `ray auth status\|login\|logout` · `ray model` · `ray provider detect\|add\|test\|use` | `/auth`, `/providers`, `/model [profile]` |
+| 网关与通道 | `ray gateway approve\|allow\|bind\|add-channel\|remove-channel\|reload\|service-config` | `/bind`, `/unbind`, `/new`, `/stop` |
+| 记忆与回滚 | `ray memory search\|recent\|history\|veto\|rollover` | `/veto`, `/rollover` |
+| 后台与通知 | `ray worker spawn\|list\|status\|result\|send\|cancel` · `ray notify "<msg>" --channel auto\|all` | `/workers` |
+| 心跳与成长 | `ray cron install-living\|add\|list\|budget` · `ray ideas\|reflect\|learning\|proactive` | `/cron`, `/learning`, `/quiet` |
+| 代码自进化 | `ray rsi run\|list\|promote\|reject\|veto\|status` | `/rsi`, `/veto-code` |
+| 便携备份 | `ray home init\|export\|import\|doctor` · `ray teach export\|import` | — |
 
 更多环境变量、Webhook 鉴权、预算上限、RSI 保护路径、MCP 接入与排障指南，请参阅 **[docs/ray-assistant.md](docs/ray-assistant.md)**。
 
@@ -219,6 +225,6 @@ freehand web
 
 ## 安全说明、致谢与协议
 
-- **安全说明**：FreeHand-wx 是本地无沙箱个人助理，所有命令均以当前系统用户权限执行；处理不可信代码请置于容器或虚拟机中隔离运行。切勿将任何 API Key、Token、渠道凭证或内网地址提交到 Git。
+- **安全说明**：Ray（文鳐）是本地无沙箱个人助理，所有命令均以当前系统用户权限执行；处理不可信代码请置于容器或虚拟机中隔离运行。切勿将任何 API Key、Token、渠道凭证或内网地址提交到 Git。
 - **开源协议**：基于 **MIT License** 开源，详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- **致谢**：本项目极简的单 `bash` 运行时理念与核心运行时最初源自 [microsoft/FreeHand](https://github.com/microsoft/FreeHand)（`src/freehand/runtime/` 保持纯标准库与 Python 3.9 兼容），在此之上独立演进为完整的 7×24 常驻个人助理与自主进化系统。
+- **致谢**：本项目极简的单 `bash` 运行时理念与核心运行时最初源自 [microsoft/FreeHand](https://github.com/microsoft/FreeHand)（`src/freehand/runtime/` 暂保持纯标准库与 Python 3.9 兼容），现已独立演进为 **Ray（文鳐 · [`22-ai-00/ray`](https://github.com/22-ai-00/ray)）**。

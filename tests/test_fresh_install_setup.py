@@ -85,12 +85,12 @@ def test_install_sh_syntax_and_dry_run_flags(tmp_path):
     fake_git.chmod(0o755)
     gh_git = _run_install("--dry-run", "--github", path_env=f"{uv_bin}:{git_bin}", home_dir=fake_home)
     assert gh_git.returncode == 0
-    assert "git+https://github.com/22-ai-00/FreeHand-wx.git" in gh_git.stdout
+    assert "git+https://github.com/22-ai-00/ray.git" in gh_git.stdout
 
     # --github without git falls back cleanly to the GitHub tarball URL.
     gh_nogit = _run_install("--dry-run", "--github", path_env=str(uv_bin), home_dir=fake_home)
     assert gh_nogit.returncode == 0
-    assert "https://github.com/22-ai-00/FreeHand-wx/archive/refs/heads/main.tar.gz" in gh_nogit.stdout
+    assert "https://github.com/22-ai-00/ray/archive/refs/heads/main.tar.gz" in gh_nogit.stdout
     assert "git+https://" not in gh_nogit.stdout
 
     # Missing uv auto-installs in dry-run unless --no-auto-uv is passed.
@@ -108,19 +108,22 @@ def test_install_sh_syntax_and_dry_run_flags(tmp_path):
 
     # --setup, --no-setup, and --from-backup handling.
     with_setup = _run_install("--dry-run", "--setup", path_env=str(uv_bin), home_dir=fake_home)
-    assert with_setup.returncode == 0 and "freehand setup" in with_setup.stdout
+    assert with_setup.returncode == 0 and "ray setup" in with_setup.stdout
+    assert "freehand setup" not in with_setup.stdout
 
     with_no_setup = _run_install("--dry-run", "--no-setup", path_env=str(uv_bin), home_dir=fake_home)
-    assert with_no_setup.returncode == 0 and "freehand setup" not in with_no_setup.stdout
+    assert with_no_setup.returncode == 0 and "ray setup" not in with_no_setup.stdout
 
     backup_arg = str(tmp_path / "backup.tar.gz")
     with_backup = _run_install("--dry-run", "--from-backup", backup_arg, path_env=str(uv_bin), home_dir=fake_home)
     assert with_backup.returncode == 0
-    assert f'freehand setup --from-backup "{backup_arg}"' in with_backup.stdout
+    assert f'ray setup --from-backup "{backup_arg}"' in with_backup.stdout
 
     missing_backup = _run_install("--from-backup", path_env=str(uv_bin), home_dir=fake_home)
     assert missing_backup.returncode == 2
     assert "--from-backup requires" in missing_backup.stderr
+
+    assert "22-ai-00/FreeHand-wx" not in INSTALL_SH.read_text(encoding="utf-8")
 
 
 def test_loopback_proxy_bypass_and_socksio(monkeypatch):
@@ -582,7 +585,7 @@ def test_install_sh_posix_wget_xdg_and_linux_capabilities(tmp_path):
     assert wget_dry.returncode == 0
     assert "wget -qO- https://astral.sh/uv/install.sh | sh" in wget_dry.stdout
     assert "curl -LsSf" not in wget_dry.stdout
-    assert "https://github.com/22-ai-00/FreeHand-wx/archive/refs/heads/main.tar.gz" in wget_dry.stdout
+    assert "https://github.com/22-ai-00/ray/archive/refs/heads/main.tar.gz" in wget_dry.stdout
 
     wget_real = subprocess.run(
         [runner_sh, str(INSTALL_SH), "--no-setup"],
@@ -622,6 +625,30 @@ def test_install_sh_posix_wget_xdg_and_linux_capabilities(tmp_path):
     assert no_fetch.returncode == 1
     assert "apt-get install -y curl" in no_fetch.stderr
     assert "dnf install -y curl" in no_fetch.stderr
+
+    # Prefer $bin_dir/ray over $bin_dir/freehand, falling back to freehand when ray is absent.
+    pref_home = tmp_path / "pref-home"
+    pref_home.mkdir()
+    pref_bin = tmp_path / "pref-bin"
+    pref_bin.mkdir()
+    inv_log = tmp_path / "inv.log"
+    pref_uv = pref_bin / "uv"
+    pref_uv.write_text(f'#!/bin/sh\n[ "$1 $2" = "tool dir" ] && echo "{pref_bin}"\nexit 0\n', encoding="utf-8")
+    pref_uv.chmod(0o755)
+    for cli_name in ("ray", "freehand"):
+        shim = pref_bin / cli_name
+        shim.write_text(f'#!/bin/sh\necho "{cli_name} $*" >> "{inv_log}"\nexit 0\n', encoding="utf-8")
+        shim.chmod(0o755)
+    both_res = _run_install("--setup", path_env=f"{pref_bin}:/usr/bin:/bin", home_dir=pref_home)
+    assert both_res.returncode == 0, both_res.stderr
+    for expected in ("Ray（文鳐）installed into", "ray setup", "ray model", "ray auth status", "ray doctor"):
+        assert expected in both_res.stdout
+    assert inv_log.read_text(encoding="utf-8").splitlines() == ["ray --version", "ray setup"]
+    inv_log.unlink()
+    (pref_bin / "ray").unlink()
+    fb_res = _run_install("--setup", path_env=f"{pref_bin}:/usr/bin:/bin", home_dir=pref_home)
+    assert fb_res.returncode == 0, fb_res.stderr
+    assert inv_log.read_text(encoding="utf-8").splitlines() == ["freehand --version", "freehand setup"]
 
 
 def test_linux_systemd_user_system_and_container_fallback(tmp_path, monkeypatch, capsys):

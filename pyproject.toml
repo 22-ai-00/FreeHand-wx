@@ -6,11 +6,11 @@ build-backend = "setuptools.build_meta"
 # Standalone living assistant & minimalist agent harness built on the single-bash philosophy.
 name = "freehand-ai"
 dynamic = ["version"]
-description = "FreeHand-wx: an always-on, self-evolving local personal assistant and minimalist coding harness."
+description = "Ray (文鳐): an always-on, self-evolving local personal AI assistant built from first principles."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
-authors = [{ name = "FreeHand-wx Contributors" }, { name = "Microsoft Corporation" }]
+authors = [{ name = "Ray Contributors" }, { name = "Microsoft Corporation" }]
 keywords = ["agent", "assistant", "autonomous", "coding-agent", "llm", "cli", "feishu", "telegram"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -34,11 +34,12 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/22-ai-00/FreeHand-wx"
-Repository = "https://github.com/22-ai-00/FreeHand-wx"
-Issues = "https://github.com/22-ai-00/FreeHand-wx/issues"
+Homepage = "https://github.com/22-ai-00/ray"
+Repository = "https://github.com/22-ai-00/ray"
+Issues = "https://github.com/22-ai-00/ray/issues"
 
 [project.scripts]
+ray = "freehand.cli:main"
 freehand = "freehand.cli:main"
 freehand-wx = "freehand.cli:main"
 

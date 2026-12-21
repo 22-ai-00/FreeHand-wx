@@ -170,20 +170,38 @@ def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path
                                                 check=True, env={**env, "PATH": f"{fake}:/usr/bin:/bin", **extra})
     run("--github")
     assert (
-        "tool install --force --python >=3.11 freehand-ai[all] @ git+https://github.com/22-ai-00/FreeHand-wx.git"
+        "tool install --force --python >=3.11 freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git"
         in log.read_text()
     )
     log.unlink()
     run("--github", "--feishu")
     assert (
-        "tool install --force --python >=3.11 freehand-ai[feishu] @ git+https://github.com/22-ai-00/FreeHand-wx.git"
+        "tool install --force --python >=3.11 freehand-ai[feishu] @ git+https://github.com/22-ai-00/ray.git"
         in log.read_text()
     )
     log.unlink()
     run("--github", "--no-channels")
-    assert "tool install --force --python >=3.11 git+https://github.com/22-ai-00/FreeHand-wx.git" in log.read_text()
+    assert "tool install --force --python >=3.11 git+https://github.com/22-ai-00/ray.git" in log.read_text()
     log.unlink()
     run(FREEHAND_INSTALL_SPEC=str(tmp_path / "checkout"))
     assert f"tool install --force --python >=3.11 {tmp_path / 'checkout'}[all]" in log.read_text()
     dry = run("--dry-run", "--editable", "--no-feishu")
     assert "--editable" in dry.stdout and "[all]" not in dry.stdout and "[feishu]" not in dry.stdout
+
+
+def test_pyproject_declares_ray_primary_script_and_repo_urls():
+    import re
+    text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'name = "freehand-ai"' in text
+    scripts = re.search(r"(?ms)^\[project\.scripts\]\n(.*?)(?=^\[|\Z)", text)
+    assert scripts is not None
+    script_lines = [ln.strip() for ln in scripts.group(1).splitlines() if ln.strip()]
+    assert script_lines[0] == 'ray = "freehand.cli:main"'
+    assert 'freehand = "freehand.cli:main"' in script_lines
+    assert 'freehand-wx = "freehand.cli:main"' in script_lines
+    urls = re.search(r"(?ms)^\[project\.urls\]\n(.*?)(?=^\[|\Z)", text)
+    assert urls is not None
+    url_block = urls.group(1)
+    assert 'Homepage = "https://github.com/22-ai-00/ray"' in url_block
+    assert 'Repository = "https://github.com/22-ai-00/ray"' in url_block
+    assert 'Issues = "https://github.com/22-ai-00/ray/issues"' in url_block
