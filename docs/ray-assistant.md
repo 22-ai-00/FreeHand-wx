@@ -124,8 +124,9 @@ Set credentials via environment variables (or `*_env` references in `~/.ray-fh/c
 # Feishu (WebSocket long connection — included in default `[feishu]` extra / ./install.sh)
 # In Feishu Open Platform: enable Bot capability, Event Subscription -> Long Connection (长连接),
 # and subscribe to `im.message.receive_v1` (plus `im:message` permissions).
-# Outbound Markdown replies render as schema 2.0 interactive cards with automatic plain-text fallback;
-# reaction events are handled quietly; transient progress stubs are patched in place and deleted on reply.
+# Outbound Markdown replies render as schema 2.0 interactive cards: GFM pipe tables become native `table`
+# elements and valid local images auto-upload to previewable native `img` elements, with safe degraded-card
+# fallback before plain text; reaction events are handled quietly; transient progress stubs patch in place.
 export FEISHU_APP_ID=...
 export FEISHU_APP_SECRET=...
 export FEISHU_DOMAIN=feishu   # or lark

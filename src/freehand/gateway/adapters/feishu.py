@@ -6,9 +6,11 @@ without installing `lark-oapi`; the SDK is imported lazily only when starting th
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import io
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -17,23 +19,43 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
 from freehand import net
 from freehand.gateway.base import ReconnectLoop
-from freehand.gateway.chunking import chunk_markdown
+from freehand.gateway.chunking import _update_fence, chunk_markdown, detect_table_end, split_table_row
 from freehand.gateway.security import resolve_secret
 from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
 
+logger = logging.getLogger(__name__)
+
 MAX_MESSAGE_CHARS = 3800
+MAX_NATIVE_TABLES = 5
+MAX_TABLE_COLUMNS = 50
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+DEFAULT_MAX_IMAGES = 12
+_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _MENTION_RE = re.compile(r"@_user_\d+\s*")
 _WS_LOOP_LOCK = threading.Lock()
 _MARKDOWN_RE = re.compile(
-    r"(```|`[^`\n]+`|^\s{0,3}#{1,6}\s+|^\s*(?:[-*+]|\d+\.)\s+|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?://|^\s*>\s+)",
+    r"(```|~~~|`[^`\n]+`|^\s{0,3}#{1,6}\s+|^\s*(?:[-*+]|\d+\.)\s+"
+    r"|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?://|!\[[^\]\n]*\]\([^)\n]+\)|^\s*>\s+)",
     re.MULTILINE,
 )
+_FEISHU_IMG_KEY_RE = re.compile(r"^img_v\d+_[A-Za-z0-9_-]+$")
+_ATX_HEADING_RE = re.compile(r"^[ ]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_HR_RE = re.compile(r"^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_IMAGE_TITLE_RE = re.compile(r'^(.*?)\s+(?:"[^"]*"|\'[^\']*\')$')
+_BR_RE = re.compile(r"(?i)<br\s*/?>")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_BOLD_STRIKE_RE = re.compile(r"(\*\*|__|~~)(.+?)\1")
+_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_ITALIC_UNDER_RE = re.compile(r"(?<!_)_([^_\n]+)_(?!_)")
 
 
 def transcribe_audio_file(
@@ -76,15 +98,480 @@ def transcribe_audio_file(
 
 def has_markdown_formatting(text: str) -> bool:
     """True when *text* uses Markdown syntax that benefits from Feishu interactive card rendering."""
-    return bool(text and _MARKDOWN_RE.search(text))
+    if not text:
+        return False
+    if _MARKDOWN_RE.search(text):
+        return True
+    lines = text.split("\n")
+    fence: tuple[str, int, str] | None = None
+    for idx, line in enumerate(lines):
+        if fence is None and detect_table_end(lines, idx) is not None:
+            return True
+        fence = _update_fence(line, fence)
+    return False
 
 
-def build_markdown_card(text: str) -> dict[str, Any]:
-    """Build a Feishu schema 2.0 interactive card containing a single markdown element."""
+def _iter_markdown_images(text: str) -> list[tuple[int, int, str, str]]:
+    """Return `(start, end, alt, target)` for Markdown images outside inline backtick code spans."""
+    results: list[tuple[int, int, str, str]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "`":
+            run = 1
+            while i + run < n and text[i + run] == "`":
+                run += 1
+            pos = i + run
+            close_at = -1
+            while pos < n:
+                if text[pos] == "`":
+                    c_run = 1
+                    while pos + c_run < n and text[pos + c_run] == "`":
+                        c_run += 1
+                    if c_run == run:
+                        close_at = pos
+                        break
+                    pos += c_run
+                else:
+                    pos += 1
+            i = (close_at + run) if close_at != -1 else (i + run)
+            continue
+        if ch == "!" and i + 1 < n and text[i + 1] == "[":
+            alt_start = i + 2
+            j = alt_start
+            close_bracket = -1
+            while j < n and text[j] != "\n":
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j] == "]":
+                    close_bracket = j
+                    break
+                j += 1
+            if close_bracket != -1 and close_bracket + 1 < n and text[close_bracket + 1] == "(":
+                alt = text[alt_start:close_bracket]
+                pos = close_bracket + 2
+                while pos < n and text[pos] in (" ", "\t"):
+                    pos += 1
+                if pos < n and text[pos] == "<":
+                    gt = text.find(">", pos + 1)
+                    nl = text.find("\n", pos + 1)
+                    if gt != -1 and (nl == -1 or gt < nl):
+                        target = text[pos + 1 : gt].strip()
+                        after = gt + 1
+                        while after < n and text[after] in (" ", "\t"):
+                            after += 1
+                        if after < n and text[after] in ('"', "'"):
+                            quote = text[after]
+                            q_end = text.find(quote, after + 1)
+                            q_nl = text.find("\n", after + 1)
+                            if q_end != -1 and (q_nl == -1 or q_end < q_nl):
+                                after = q_end + 1
+                                while after < n and text[after] in (" ", "\t"):
+                                    after += 1
+                        if after < n and text[after] == ")":
+                            results.append((i, after + 1, alt, target))
+                            i = after + 1
+                            continue
+                else:
+                    k = pos
+                    depth = 0
+                    close_paren = -1
+                    while k < n and text[k] != "\n":
+                        if text[k] == "(":
+                            depth += 1
+                        elif text[k] == ")":
+                            if depth == 0:
+                                close_paren = k
+                                break
+                            depth -= 1
+                        k += 1
+                    if close_paren != -1:
+                        raw_dest = text[pos:close_paren].strip()
+                        title_match = _IMAGE_TITLE_RE.match(raw_dest)
+                        target = title_match.group(1).strip() if title_match else raw_dest
+                        results.append((i, close_paren + 1, alt, target))
+                        i = close_paren + 1
+                        continue
+        i += 1
+    return results
+
+
+def _strip_markdown_plain(text: str, *, strip_images: bool = False) -> str:
+    """Strip common inline Markdown syntax to produce crisp plain text for headers and titles."""
+    imgs = _iter_markdown_images(text)
+    if imgs:
+        parts: list[str] = []
+        cursor = 0
+        for start, end, alt, _ in imgs:
+            parts.append(text[cursor:start])
+            if not strip_images:
+                parts.append(alt)
+            cursor = end
+        parts.append(text[cursor:])
+        cleaned = "".join(parts)
+    else:
+        cleaned = text
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
+    cleaned = _BOLD_STRIKE_RE.sub(r"\2", cleaned)
+    cleaned = _ITALIC_STAR_RE.sub(r"\1", cleaned)
+    cleaned = _ITALIC_UNDER_RE.sub(r"\1", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _resolve_local_image(target: str, resolve_dirs: Sequence[Path]) -> Path | None:
+    """Resolve a local image path safely, enforcing extension, regular-file, and size limits."""
+    raw = (target or "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme == "file":
+        if parsed.netloc not in ("", "localhost"):
+            return None
+        path_str = urllib.parse.unquote(parsed.path)
+    elif scheme and len(scheme) > 1:
+        return None
+    else:
+        path_str = raw
+    if not path_str:
+        return None
+    try:
+        candidate = Path(path_str).expanduser()
+        resolved: Path | None = None
+        if candidate.is_absolute():
+            cand = candidate.resolve()
+            if cand.is_file():
+                resolved = cand
+        else:
+            for base_dir in resolve_dirs:
+                base = Path(base_dir).expanduser().resolve()
+                cand = (base / candidate).resolve()
+                if cand.is_relative_to(base) and cand.is_file():
+                    resolved = cand
+                    break
+        if resolved is None:
+            return None
+        if resolved.suffix.lower() not in _IMAGE_EXTENSIONS:
+            return None
+        size = resolved.stat().st_size
+        if size <= 0 or size > MAX_IMAGE_BYTES:
+            return None
+        return resolved
+    except (OSError, ValueError):
+        return None
+
+
+def _fallback_image_label(alt: str, target: str) -> str:
+    """Derive a path-free display label for missing or non-uploadable image targets."""
+    clean_alt = (alt or "").strip()
+    if clean_alt:
+        return clean_alt
+    raw = (target or "").strip()
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlparse(raw)
+    path_part = urllib.parse.unquote(parsed.path if parsed.scheme else raw)
+    path_part = path_part.split("#", 1)[0].split("?", 1)[0]
+    name = path_part.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip()
+    if name in ("", ".", ".."):
+        return ""
+    return name
+
+
+def _sanitized_image_text(label: str) -> str:
+    return f"[图片: {label}]" if label else "[图片]"
+
+
+def _make_img_element(img_key: str, alt: str, title: str) -> dict[str, Any]:
+    elem: dict[str, Any] = {
+        "tag": "img",
+        "img_key": img_key,
+        "alt": {"tag": "plain_text", "content": alt or title or "image"},
+        "mode": "fit_horizontal",
+        "preview": True,
+    }
+    if title:
+        elem["title"] = {"tag": "plain_text", "content": title}
+    return elem
+
+
+def _format_table_as_bullets(plain_headers: list[str], processed_rows: list[list[str]]) -> list[str]:
+    """Convert a parsed table into readable pipe-free Markdown bullet lines."""
+    bullets: list[str] = []
+    if not processed_rows:
+        labels = [f"**{h}**" for h in plain_headers if h]
+        if labels:
+            bullets.append("- " + " · ".join(labels))
+        return bullets
+    for row in processed_rows:
+        parts: list[str] = []
+        for idx, value in enumerate(row):
+            cell = value.replace("\n", " / ").strip()
+            if not cell:
+                continue
+            header = plain_headers[idx] if idx < len(plain_headers) else ""
+            parts.append(f"**{header}**: {cell}" if header else cell)
+        if parts:
+            bullets.append("- " + " · ".join(parts))
+    return bullets
+
+
+def build_safe_markdown_card(text: str) -> dict[str, Any]:
+    """Build a guaranteed-safe schema 2.0 single-markdown card (tables as bullets, images sanitized)."""
+    return build_markdown_card(text, safe_degraded=True)
+
+
+def build_markdown_card(
+    text: str,
+    *,
+    image_uploader: Callable[[bytes], str | None] | None = None,
+    resolve_dirs: Sequence[Path | str] | None = None,
+    max_images: int = DEFAULT_MAX_IMAGES,
+    safe_degraded: bool = False,
+) -> dict[str, Any]:
+    """Convert Markdown into a Feishu Card JSON 2.0 payload with native tables, images, headings, and rules."""
+    norm_dirs = [Path(d) for d in (resolve_dirs or ())]
+    upload_cache: dict[str, str | None] = {}
+    emitted_img_keys: set[str] = set()
+    max_images_cap = max(0, int(max_images))
+    images_emitted = 0
+    native_tables = 0
+    elements: list[dict[str, Any]] = []
+    md_buf: list[str] = []
+
+    def flush_md() -> None:
+        if not md_buf:
+            return
+        body = "\n".join(md_buf).strip("\n")
+        md_buf.clear()
+        if body.strip():
+            elements.append({"tag": "markdown", "content": body})
+
+    def resolve_or_upload(alt: str, target: str, *, allow_upload: bool) -> tuple[str, str | None, str]:
+        dest = (target or "").strip()
+        if dest.startswith(("http://", "https://")):
+            return ("remote_url", None, alt.strip() or "图片")
+        if safe_degraded:
+            return ("sanitized", None, _fallback_image_label(alt, dest))
+        if _FEISHU_IMG_KEY_RE.match(dest):
+            return ("img_key", dest, alt.strip() or dest)
+        resolved = _resolve_local_image(dest, norm_dirs) if image_uploader is not None else None
+        if resolved is not None and image_uploader is not None:
+            cache_key = str(resolved)
+            if cache_key in upload_cache:
+                cached = upload_cache[cache_key]
+                if cached:
+                    return ("img_key", cached, alt.strip() or resolved.name)
+                return ("sanitized", None, _fallback_image_label(alt, dest))
+            if allow_upload:
+                try:
+                    data = resolved.read_bytes()
+                    raw_key = image_uploader(data)
+                    clean_key = str(raw_key).strip() if raw_key else None
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Feishu local image upload failed: %s", type(exc).__name__)
+                    clean_key = None
+                upload_cache[cache_key] = clean_key
+                if clean_key:
+                    return ("img_key", clean_key, alt.strip() or resolved.name)
+        return ("sanitized", None, _fallback_image_label(alt, dest))
+
+    def rewrite_inline_images(
+        line: str,
+        *,
+        row_label: str = "",
+        queued: list[tuple[str, str, str]] | None = None,
+    ) -> str:
+        imgs = _iter_markdown_images(line)
+        if not imgs:
+            return line
+        parts: list[str] = []
+        cursor = 0
+        for start, end, alt, target in imgs:
+            parts.append(line[cursor:start])
+            pending_count = len(queued) if queued is not None else 0
+            can_queue = (images_emitted + pending_count) < max_images_cap
+            kind, img_key, label = resolve_or_upload(alt, target, allow_upload=can_queue)
+            if kind == "img_key" and img_key:
+                parts.append(f"🖼️ {label}" if label else "🖼️")
+                if queued is not None and img_key not in emitted_img_keys and can_queue:
+                    if row_label and label and row_label != label:
+                        title = f"{row_label} · {label}"
+                    else:
+                        title = row_label or label
+                    emitted_img_keys.add(img_key)
+                    queued.append((img_key, label, title))
+            elif kind == "remote_url":
+                parts.append(f"[{label}]({target.strip()})")
+            else:
+                parts.append(_sanitized_image_text(label))
+            cursor = end
+        parts.append(line[cursor:])
+        return "".join(parts)
+
+    lines = (text or "").split("\n")
+    fence: tuple[str, int, str] | None = None
+    i = 0
+    total = len(lines)
+    while i < total:
+        line = lines[i]
+        if fence is not None:
+            md_buf.append(line)
+            fence = _update_fence(line, fence)
+            i += 1
+            continue
+        next_fence = _update_fence(line, None)
+        if next_fence is not None:
+            md_buf.append(line)
+            fence = next_fence
+            i += 1
+            continue
+
+        table = detect_table_end(lines, i)
+        if table is not None:
+            header_cells, aligns, end = table
+            col_count = len(header_cells)
+            plain_headers = [_strip_markdown_plain(h) for h in header_cells]
+            use_native = (
+                (not safe_degraded)
+                and native_tables < MAX_NATIVE_TABLES
+                and col_count <= MAX_TABLE_COLUMNS
+            )
+            queued_table_imgs: list[tuple[str, str, str]] = []
+            processed_rows: list[list[str]] = []
+            for row_idx in range(i + 2, end):
+                raw_cells = split_table_row(lines[row_idx]) or []
+                norm_cells = (raw_cells + [""] * col_count)[:col_count]
+                row_label = _strip_markdown_plain(norm_cells[0], strip_images=True)
+                out_cells: list[str] = []
+                for cell in norm_cells:
+                    cell_text = _BR_RE.sub("\n", cell)
+                    out_cells.append(
+                        rewrite_inline_images(cell_text, row_label=row_label, queued=queued_table_imgs)
+                    )
+                processed_rows.append(out_cells)
+
+            if use_native:
+                flush_md()
+                elements.append({
+                    "tag": "table",
+                    "page_size": min(10, max(1, len(processed_rows))),
+                    "row_height": "auto",
+                    "header_style": {
+                        "text_size": "normal",
+                        "background_style": "grey",
+                        "text_color": "default",
+                        "bold": True,
+                        "lines": 2,
+                    },
+                    "columns": [
+                        {
+                            "name": f"col_{idx}",
+                            "display_name": plain_headers[idx] or f"Col {idx + 1}",
+                            "data_type": "lark_md",
+                            "horizontal_align": aligns[idx],
+                            "vertical_align": "top",
+                            "width": "auto",
+                        }
+                        for idx in range(col_count)
+                    ],
+                    "rows": [
+                        {f"col_{idx}": row_vals[idx] for idx in range(col_count)}
+                        for row_vals in processed_rows
+                    ],
+                })
+                native_tables += 1
+            else:
+                md_buf.extend(_format_table_as_bullets(plain_headers, processed_rows))
+                if not safe_degraded and queued_table_imgs:
+                    flush_md()
+
+            for img_key, alt_text, title in queued_table_imgs:
+                elements.append(_make_img_element(img_key, alt_text, title))
+                images_emitted += 1
+            i = end
+            continue
+
+        if not safe_degraded and _HR_RE.match(line):
+            flush_md()
+            elements.append({"tag": "hr"})
+            i += 1
+            continue
+
+        if not safe_degraded:
+            heading_match = _ATX_HEADING_RE.match(line)
+            if heading_match:
+                level = len(heading_match.group(1))
+                if level <= 4:
+                    clean_heading = rewrite_inline_images(heading_match.group(2).strip(), queued=None)
+                    if not (
+                        clean_heading.startswith("**")
+                        and clean_heading.endswith("**")
+                        and len(clean_heading) > 4
+                    ):
+                        clean_heading = f"**{clean_heading}**"
+                    flush_md()
+                    elements.append({
+                        "tag": "markdown",
+                        "content": clean_heading,
+                        "text_size": f"heading-{level}",
+                    })
+                    i += 1
+                    continue
+
+        imgs = _iter_markdown_images(line)
+        if not imgs:
+            md_buf.append(line)
+            i += 1
+            continue
+
+        if (
+            not safe_degraded
+            and len(imgs) == 1
+            and line[: imgs[0][0]].strip() == ""
+            and line[imgs[0][1] :].strip() == ""
+        ):
+            _, _, alt, target = imgs[0]
+            kind, img_key, label = resolve_or_upload(alt, target, allow_upload=images_emitted < max_images_cap)
+            if kind == "img_key" and img_key:
+                if img_key not in emitted_img_keys and images_emitted < max_images_cap:
+                    flush_md()
+                    emitted_img_keys.add(img_key)
+                    elements.append(_make_img_element(img_key, label, label))
+                    images_emitted += 1
+                else:
+                    md_buf.append(f"🖼️ {label}" if label else "🖼️")
+            elif kind == "remote_url":
+                md_buf.append(f"[{label}]({target.strip()})")
+            else:
+                md_buf.append(_sanitized_image_text(label))
+            i += 1
+            continue
+
+        queued_inline: list[tuple[str, str, str]] = []
+        md_buf.append(rewrite_inline_images(line, queued=queued_inline))
+        if queued_inline:
+            flush_md()
+            for img_key, alt_text, title in queued_inline:
+                elements.append(_make_img_element(img_key, alt_text, title))
+                images_emitted += 1
+        i += 1
+
+    if safe_degraded:
+        content = "\n".join(md_buf).strip("\n") or (text or "")
+        elements = [{"tag": "markdown", "content": content}]
+    else:
+        flush_md()
+        if not elements:
+            elements = [{"tag": "markdown", "content": text}]
+
     return {
         "schema": "2.0",
         "config": {"wide_screen_mode": True},
-        "body": {"elements": [{"tag": "markdown", "content": text}]},
+        "body": {"elements": elements},
     }
 
 
@@ -669,6 +1156,11 @@ class FeishuAdapter(PlatformAdapter):
         resp = client.im.v1.image.create(req)
         if resp.success() and resp.data is not None:
             return str(resp.data.image_key)
+        logger.warning(
+            "Feishu image.create failed: code=%s msg=%s",
+            getattr(resp, "code", None),
+            getattr(resp, "msg", None),
+        )
         return None
 
     def _upload_file(self, lark: Any, client: Any, name: str, data: bytes) -> str | None:
@@ -721,6 +1213,14 @@ class FeishuAdapter(PlatformAdapter):
             resp = client.im.v1.message.create(req)
         if resp.success() and getattr(resp, "data", None) is not None:
             return str(getattr(resp.data, "message_id", "") or "") or None
+        action = "message.reply" if reply_to else "message.create"
+        logger.warning(
+            "Feishu %s failed (msg_type=%s): code=%s msg=%s",
+            action,
+            msg_type,
+            getattr(resp, "code", None),
+            getattr(resp, "msg", None),
+        )
         return None
 
     def _record_progress_id(self, chat_id: str, message_id: str) -> None:
@@ -743,19 +1243,79 @@ class FeishuAdapter(PlatformAdapter):
                 if not bucket:
                     self._progress_ids.pop(chat_id, None)
 
-    def _deliver_text_chunk(self, chat_id: str, chunk: str, reply_to: str | None, *, prefer_card: bool) -> str | None:
+    def _default_resolve_dirs(self) -> list[Path]:
+        dirs: list[Path] = []
+        configured = self.config.get("resolve_dirs")
+        if isinstance(configured, (list, tuple)):
+            for entry in configured:
+                if entry:
+                    dirs.append(Path(str(entry)))
+        try:
+            from freehand.assistant.home import AssistantHome
+
+            ah = AssistantHome()
+            for candidate in (ah.workspace_dir, ah.root):
+                if candidate not in dirs:
+                    dirs.append(candidate)
+        except Exception:  # noqa: BLE001
+            pass
+        return dirs
+
+    def _deliver_text_chunk(
+        self,
+        chat_id: str,
+        chunk: str,
+        reply_to: str | None,
+        *,
+        prefer_card: bool,
+        image_uploader: Callable[[bytes], str | None] | None = None,
+        resolve_dirs: Sequence[Path | str] | None = None,
+        delivered_image_keys: set[str] | None = None,
+    ) -> str | None:
         if prefer_card:
             try:
-                mid = self._deliver_raw(chat_id, "interactive", build_markdown_card(chunk), reply_to)
+                card = build_markdown_card(
+                    chunk,
+                    image_uploader=image_uploader,
+                    resolve_dirs=resolve_dirs,
+                )
+                mid = self._deliver_raw(chat_id, "interactive", card, reply_to)
+                if mid:
+                    if delivered_image_keys is not None:
+                        for elem in card.get("body", {}).get("elements", []):
+                            if elem.get("tag") == "img" and elem.get("img_key"):
+                                delivered_image_keys.add(str(elem["img_key"]))
+                    return mid
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Feishu rich card delivery failed: %s", type(exc).__name__)
+            try:
+                safe_card = build_safe_markdown_card(chunk)
+                mid = self._deliver_raw(chat_id, "interactive", safe_card, reply_to)
                 if mid:
                     return mid
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Feishu safe card fallback failed: %s", type(exc).__name__)
         return self._deliver_raw(chat_id, "text", {"text": chunk}, reply_to)
 
     def send(self, message: OutboundMessage) -> str | None:
         lark = self._load_lark()
         client = self._ensure_client()
+        upload_cache: dict[bytes, str | None] = {}
+        delivered_image_keys: set[str] = set()
+
+        def _upload_cached(data: bytes) -> str | None:
+            digest = hashlib.sha256(data).digest()
+            if digest in upload_cache:
+                return upload_cache[digest]
+            try:
+                key = self._upload_image(lark, client, data)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Feishu image upload failed: %s", type(exc).__name__)
+                key = None
+            upload_cache[digest] = key
+            return key
+
+        resolve_dirs = self._default_resolve_dirs()
         last_id: str | None = None
         if message.text:
             for idx, chunk in enumerate(chunk_markdown(message.text, self.max_message_chars)):
@@ -765,6 +1325,9 @@ class FeishuAdapter(PlatformAdapter):
                     chunk,
                     message.reply_to if idx == 0 else None,
                     prefer_card=prefer_card,
+                    image_uploader=_upload_cached,
+                    resolve_dirs=resolve_dirs,
+                    delivered_image_keys=delivered_image_keys,
                 )
                 if mid:
                     last_id = mid
@@ -774,7 +1337,10 @@ class FeishuAdapter(PlatformAdapter):
             if not att.data:
                 continue
             if att.kind == "image":
-                key = self._upload_image(lark, client, att.data)
+                digest = hashlib.sha256(att.data).digest()
+                if digest in upload_cache and upload_cache[digest] in delivered_image_keys:
+                    continue
+                key = _upload_cached(att.data)
                 if key:
                     last_id = self._deliver_raw(message.chat_id, "image", {"image_key": key}, None) or last_id
             else:
