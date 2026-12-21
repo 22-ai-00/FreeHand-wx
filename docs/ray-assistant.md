@@ -31,8 +31,9 @@ continue respecting host proxy settings (including SOCKS proxies via `socksio`).
   `assistant.json`, and `reflection.json` are excluded via `.gitignore` and defense-in-depth unstaging.
 - **Unified Context & Auto-Recall**: startup `<assistant-context>` includes a read-only host capability probe
   (OS/GUI, `cua-driver`, browser/Playwright MCP, host tools) plus `MAP.md`. Each incoming canonical turn runs
-  prompt-cache-safe auto-recall over `episodes.sqlite` FTS5 and 1-hop `[[topic-slug]]` links across `topics/`,
-  stripping `<recalled-memory>` before persisting new episodes.
+  prompt-cache-safe auto-recall over `episodes.sqlite` FTS5 and bidirectional 2-hop `[[topic-slug]]`
+  associative recall across `topics/` (with `aliases` for zero-cost query bridging and `supersedes` for
+  contradiction suppression), stripping `<recalled-memory>` before persisting new episodes.
 - **Background Workers (`workers.sqlite`)**: non-blocking isolated FreeHand sessions with concurrency caps and
   coalesced `[worker-handback]` wakeup.
 - **Proactive Scheduler (`schedules.sqlite`) & Budget Guard (`budget.sqlite`)**: cron, one-shot, heartbeat,

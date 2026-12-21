@@ -1,8 +1,9 @@
-"""Prompt-cache-safe automatic per-turn recall over episodes.sqlite and 1-hop [[linked]] topics.
+"""Prompt-cache-safe automatic per-turn recall over episodes.sqlite and bidirectional 2-hop [[linked]] topics.
 
 Zero new databases: reads the existing FTS5 episode store and Git-versioned MAP.md / topics/*.md strictly
-read-only, injects <recalled-memory>...</recalled-memory> only into the incoming user turn so prior
-provider prompt-cache prefixes stay intact, and strips recalled blocks before persisting episodes.
+read-only, bridges topic aliases into episode recall with zero extra LLM calls, applies supersedes damping,
+injects <recalled-memory>...</recalled-memory> only into the incoming user turn so prior provider prompt-cache
+prefixes stay intact, and strips recalled blocks before persisting episodes.
 """
 from __future__ import annotations
 
@@ -23,11 +24,24 @@ DEFAULT_MAX_ITEMS = 3
 DEFAULT_MAX_CHARS = 1200
 DEFAULT_EXCLUDE_RECENT = 2
 MAX_TOPIC_MATCHES = 2
-MAX_LINKED_PER_TOPIC = 2
+MAX_ASSOCIATED_TOPICS = 3
 MAX_QUERY_TOKENS = 12
+MAX_EXPANSION_TOKENS = 8
+FORWARD_EDGE_WEIGHT = 1.0
+REVERSE_EDGE_WEIGHT = 0.65
+PPR_ALPHA = 0.35
+PPR_ITERATIONS = 8
+PPR_MAX_HOPS = 2
+SUPERSEDED_DAMPING = 0.2
+SUPERSEDE_REDIRECT_WEIGHT = 0.5
 
 _LEADING_RECALL_RE = re.compile(r"^\s*<recalled-memory>.*?</recalled-memory>\s*", re.DOTALL)
 _WIKILINK_RE = re.compile(r"\[\[([a-zA-Z0-9_\u4e00-\u9fff-]+)(?:\|[^\]]+)?\]\]")
+_YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
+_YAML_ITEM_RE = re.compile(r"^\s*-\s+(.*)$")
+_PLAIN_META_RE = re.compile(r"^(aliases?|supersedes)\s*[:：]\s*(.*)$", re.IGNORECASE)
+_SLUG_RE = re.compile(r"^[a-zA-Z0-9_\u4e00-\u9fff-]+$")
+_ASCII_WORD_RE = re.compile(r"^[a-z0-9_]+$")
 _MEANINGFUL_RE = re.compile(r"[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
 _CJK_RANGES = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af"
 _RUN_RE = re.compile(rf"([{_CJK_RANGES}]+|[A-Za-z0-9_]+)")
@@ -133,28 +147,19 @@ def _norm(text: str) -> str:
     return unicodedata.normalize("NFKC", text or "").lower()
 
 
-def extract_query_tokens(query: str) -> list[str]:
-    """Return deduplicated content tokens for auto-recall, or [] for trivial/slash/short inputs."""
-    raw = strip_recalled_memory(query).strip()
-    if not raw or raw.startswith("/"):
+def _tokenize_text(text: str, *, max_tokens: int = MAX_QUERY_TOKENS) -> list[str]:
+    norm_text = _norm(text)
+    if not norm_text:
         return []
-    stripped_punct = re.sub(r"[\s.,!?;:~`'\"()\[\]{}<>/\\|@#$%^&*+=_\-。，！？；：～、（）【】《》“”‘’]+$", "", raw)
-    stripped_punct = stripped_punct.strip()
-    norm_full = _norm(stripped_punct)
-    if not norm_full or norm_full in _TRIVIAL_MESSAGES:
-        return []
-    if len(_MEANINGFUL_RE.findall(norm_full)) < 4:
-        return []
-
     seen: set[str] = set()
     tokens: list[str] = []
 
     def _add(tok: str) -> None:
-        if tok and tok not in seen and len(tokens) < MAX_QUERY_TOKENS:
+        if tok and tok not in seen and len(tokens) < max_tokens:
             seen.add(tok)
             tokens.append(tok)
 
-    for match in _RUN_RE.finditer(norm_full):
+    for match in _RUN_RE.finditer(norm_text):
         run = match.group(0)
         if _CJK_ONLY_RE.match(run):
             # Split around pure grammatical particles so bigrams stay semantic.
@@ -171,6 +176,21 @@ def extract_query_tokens(query: str) -> list[str]:
     return tokens
 
 
+def extract_query_tokens(query: str) -> list[str]:
+    """Return deduplicated content tokens for auto-recall, or [] for trivial/slash/short inputs."""
+    raw = strip_recalled_memory(query).strip()
+    if not raw or raw.startswith("/"):
+        return []
+    stripped_punct = re.sub(r"[\s.,!?;:~`'\"()\[\]{}<>/\\|@#$%^&*+=_\-。，！？；：～、（）【】《》“”‘’]+$", "", raw)
+    stripped_punct = stripped_punct.strip()
+    norm_full = _norm(stripped_punct)
+    if not norm_full or norm_full in _TRIVIAL_MESSAGES:
+        return []
+    if len(_MEANINGFUL_RE.findall(norm_full)) < 4:
+        return []
+    return _tokenize_text(norm_full, max_tokens=MAX_QUERY_TOKENS)
+
+
 def _clip_line(text: str, limit: int = 160) -> str:
     clean = " ".join((text or "").split())
     if len(clean) <= limit:
@@ -178,36 +198,182 @@ def _clip_line(text: str, limit: int = 160) -> str:
     return clean[: max(1, limit - 1)].rstrip() + "…"
 
 
+def _unquote(text: str) -> str:
+    s = (text or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1].strip()
+    return s
+
+
+def _normalize_slug(raw: str) -> str:
+    s = _unquote(raw)
+    wl = _WIKILINK_RE.search(s)
+    if wl:
+        s = wl.group(1)
+    else:
+        s = s.strip().strip("[]").strip()
+        if s.startswith("topics/"):
+            s = s[len("topics/"):]
+        if s.lower().endswith(".md"):
+            s = s[:-3]
+    s = unicodedata.normalize("NFKC", s).strip()
+    return s if _SLUG_RE.match(s) else ""
+
+
+def _split_metadata_values(raw: str, *, is_slug_list: bool = False) -> list[str]:
+    s = (raw or "").strip()
+    if not s:
+        return []
+    if not is_slug_list:
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1]
+        return [val for piece in re.split(r"[,，]", s) if (val := _unquote(piece))]
+    s = _unquote(s)
+    single_wikilink = s.startswith("[[") and s.endswith("]]") and "," not in s and "，" not in s
+    if s.startswith("[") and s.endswith("]") and not single_wikilink:
+        s = s[1:-1]
+    out: list[str] = []
+    for piece in re.split(r"[,，]", s):
+        wlinks = _WIKILINK_RE.findall(piece)
+        if wlinks:
+            out.extend(wlinks)
+        else:
+            norm = _normalize_slug(piece)
+            if norm:
+                out.append(norm)
+    return out
+
+
+def _dedupe_strings(items: list[str], *, exclude: str = "") -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in items:
+        val = (raw or "").strip()
+        if not val or val == exclude or val in seen:
+            continue
+        seen.add(val)
+        out.append(val)
+    return out
+
+
 def _parse_topic_file(path: Path) -> dict[str, Any]:
     try:
-        content = path.read_text(encoding="utf-8", errors="replace")
+        content = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
     except OSError:
         return {}
     slug = path.stem
+    lines = content.splitlines()
+    raw_aliases: list[str] = []
+    raw_supersedes: list[str] = []
+    remaining = lines
+
+    if len(lines) >= 3 and lines[0].strip() == "---":
+        end_idx = next(
+            (i for i in range(1, len(lines)) if lines[i].strip() in ("---", "...")),
+            -1,
+        )
+        if end_idx > 0:
+            current_key: str | None = None
+            for line in lines[1:end_idx]:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if not line[:1].isspace():
+                    km = _YAML_KEY_RE.match(line)
+                    if km:
+                        key = km.group(1).lower()
+                        val = km.group(2).strip()
+                        if key in ("aliases", "alias"):
+                            if val:
+                                raw_aliases.extend(_split_metadata_values(val, is_slug_list=False))
+                                current_key = None
+                            else:
+                                current_key = "aliases"
+                        elif key == "supersedes":
+                            if val:
+                                raw_supersedes.extend(_split_metadata_values(val, is_slug_list=True))
+                                current_key = None
+                            else:
+                                current_key = "supersedes"
+                        else:
+                            current_key = None
+                        continue
+                im = _YAML_ITEM_RE.match(line) if current_key else None
+                if im:
+                    item_raw = im.group(1).strip()
+                    if current_key == "aliases":
+                        val = _unquote(item_raw)
+                        if val:
+                            raw_aliases.append(val)
+                    else:
+                        raw_supersedes.extend(_split_metadata_values(item_raw, is_slug_list=True))
+                    continue
+                current_key = None
+            remaining = lines[end_idx + 1:]
+
     title = slug
     summary = ""
-    for line in content.splitlines():
+    in_header = True
+    plain_list_key: str | None = None
+    body_lines: list[str] = []
+    for line in remaining:
+        if not in_header:
+            body_lines.append(line)
+            continue
         s = line.strip()
         if not s:
+            plain_list_key = None
             continue
-        if s.startswith("#") and title == slug:
-            title = s.lstrip("#").strip() or slug
+        if s.startswith("#"):
+            plain_list_key = None
+            if title == slug:
+                title = s.lstrip("#").strip() or slug
+            body_lines.append(line)
             continue
-        if not s.startswith("#"):
-            summary = s
-            break
+        mm = _PLAIN_META_RE.match(s)
+        if mm:
+            key = "supersedes" if mm.group(1).lower() == "supersedes" else "aliases"
+            val = mm.group(2).strip()
+            if val:
+                target = raw_supersedes if key == "supersedes" else raw_aliases
+                target.extend(_split_metadata_values(val, is_slug_list=(key == "supersedes")))
+                plain_list_key = None
+            else:
+                plain_list_key = key
+            continue
+        im = _YAML_ITEM_RE.match(line) if plain_list_key else None
+        if im:
+            item_raw = im.group(1).strip()
+            if plain_list_key == "aliases":
+                val = _unquote(item_raw)
+                if val:
+                    raw_aliases.append(val)
+            else:
+                raw_supersedes.extend(_split_metadata_values(item_raw, is_slug_list=True))
+            continue
+        in_header = False
+        plain_list_key = None
+        summary = s
+        body_lines.append(line)
+
+    aliases = _dedupe_strings(raw_aliases)
+    supersedes = _dedupe_strings(raw_supersedes, exclude=slug)
+    superseded_set = set(supersedes)
+    body_text = "\n".join(body_lines)
     links: list[str] = []
     seen_links: set[str] = set()
-    for target in _WIKILINK_RE.findall(content):
-        if target != slug and target not in seen_links:
+    for target in _WIKILINK_RE.findall(body_text):
+        if target != slug and target not in superseded_set and target not in seen_links:
             seen_links.add(target)
             links.append(target)
     return {
         "slug": slug,
         "title": title,
         "summary": _clip_line(summary or title, 150),
-        "body": content[:4000],
+        "body": body_text[:4000],
         "links": links,
+        "aliases": aliases,
+        "supersedes": supersedes,
     }
 
 
@@ -230,7 +396,15 @@ def _scan_map_entries(map_path: Path) -> dict[str, dict[str, Any]]:
         others = [lk for lk in slugs[1:] if lk != primary]
         entry = entries.setdefault(
             primary,
-            {"slug": primary, "title": primary, "summary": _clip_line(s.lstrip("-* "), 150), "body": s, "links": []},
+            {
+                "slug": primary,
+                "title": primary,
+                "summary": _clip_line(s.lstrip("-* "), 150),
+                "body": s,
+                "links": [],
+                "aliases": [],
+                "supersedes": [],
+            },
         )
         for lk in others:
             if lk not in entry["links"]:
@@ -260,8 +434,156 @@ def _jaccard_overlap(q_grams: set[str], doc_grams: set[str]) -> tuple[float, int
     return inter / len(q_grams | doc_grams), inter
 
 
-def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> list[str]:
-    """Read-only topic + 1-hop [[link]] associative recall across topics/*.md and MAP.md."""
+def _build_superseded_by(topics_map: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+    lower_to_slug = {s.lower(): s for s in topics_map}
+    raw: dict[str, list[str]] = {}
+    for slug, info in topics_map.items():
+        for old in info.get("supersedes") or ():
+            target = old if old in topics_map else lower_to_slug.get(old.lower(), "")
+            if not target or target == slug:
+                continue
+            bucket = raw.setdefault(target, [])
+            if slug not in bucket:
+                bucket.append(slug)
+    for repls in raw.values():
+        # Prefer active (non-superseded) replacements first when ranking or formatting.
+        repls.sort(key=lambda repl: (1 if repl in raw else 0, repl))
+    return raw
+
+
+def _active_replacements(slug: str, superseded_by: dict[str, list[str]]) -> list[str]:
+    if slug not in superseded_by:
+        return []
+    seen: set[str] = {slug}
+    queue = list(superseded_by[slug])
+    active: list[str] = []
+    while queue:
+        cur = queue.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        nxt = superseded_by.get(cur)
+        if nxt:
+            queue.extend(nxt)
+        else:
+            active.append(cur)
+    return sorted(active) if active else list(superseded_by[slug])
+
+
+def _format_topic_tag(slug: str, superseded_by: dict[str, list[str]]) -> str:
+    repls = _active_replacements(slug, superseded_by)
+    return f"[[{slug}]] (superseded by [[{repls[0]}]])" if repls else f"[[{slug}]]"
+
+
+def _alias_in_query(alias: str, query_norm: str) -> bool:
+    a = _norm(alias).strip()
+    if len(a) < 2 or not query_norm:
+        return False
+    if _ASCII_WORD_RE.match(a):
+        return re.search(rf"(?<![a-z0-9_]){re.escape(a)}(?![a-z0-9_])", query_norm) is not None
+    return a in query_norm
+
+
+def _spread_activation(
+    topics_map: dict[str, dict[str, Any]],
+    seed_scores: dict[str, float],
+    superseded_by: dict[str, list[str]],
+    *,
+    max_hops: int = PPR_MAX_HOPS,
+    iterations: int = PPR_ITERATIONS,
+    alpha: float = PPR_ALPHA,
+) -> list[tuple[float, str]]:
+    """Bidirectional 2-hop damped spreading activation (lightweight PPR) over topics."""
+    adj: dict[str, dict[str, float]] = {}
+    for u, info in topics_map.items():
+        for v in info.get("links") or ():
+            if v not in topics_map or v == u:
+                continue
+            fwd = adj.setdefault(u, {})
+            fwd[v] = max(fwd.get(v, 0.0), FORWARD_EDGE_WEIGHT)
+            rev = adj.setdefault(v, {})
+            rev[u] = max(rev.get(u, 0.0), REVERSE_EDGE_WEIGHT)
+
+    positive_seeds = {s: float(w) for s, w in seed_scores.items() if s in topics_map and w > 0.0}
+    if not positive_seeds:
+        return []
+    total_seed = sum(positive_seeds.values())
+    norm_seeds = {s: w / total_seed for s, w in positive_seeds.items()}
+
+    # Restrict diffusion strictly to nodes within max_hops to prevent distant noise leaking in.
+    dist: dict[str, int] = {s: 0 for s in norm_seeds}
+    frontier = list(norm_seeds)
+    for depth in range(1, max_hops + 1):
+        next_frontier: list[str] = []
+        for u in frontier:
+            for v in adj.get(u, ()):
+                if v not in dist:
+                    dist[v] = depth
+                    next_frontier.append(v)
+        frontier = next_frontier
+        if not frontier:
+            break
+
+    subgraph = set(dist)
+    total_out = {u: sum(adj.get(u, {}).values()) for u in subgraph}
+    sub_adj = {u: [(v, w) for v, w in adj.get(u, {}).items() if v in subgraph] for u in subgraph}
+
+    rank = {u: norm_seeds.get(u, 0.0) for u in subgraph}
+    for _ in range(iterations):
+        nxt = {u: alpha * norm_seeds.get(u, 0.0) for u in subgraph}
+        for u, r_u in rank.items():
+            if r_u <= 0.0:
+                continue
+            out_w = total_out[u]
+            edges = sub_adj[u]
+            if out_w <= 0.0 or not edges:
+                continue
+            share = (1.0 - alpha) * r_u / out_w
+            for v, w in edges:
+                nxt[v] += share * w
+        rank = nxt
+
+    out: list[tuple[float, str]] = []
+    for u in subgraph:
+        if u in norm_seeds:
+            continue
+        score = rank[u] * (SUPERSEDED_DAMPING if u in superseded_by else 1.0)
+        if score > 0.0:
+            out.append((score, u))
+    out.sort(key=lambda item: (-item[0], item[1]))
+    return out
+
+
+def _extract_expansion_tokens(
+    active_infos: list[dict[str, Any]],
+    base_tokens: list[str],
+    *,
+    limit: int = MAX_EXPANSION_TOKENS,
+) -> list[str]:
+    base_set = set(base_tokens)
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _collect(text: str) -> None:
+        if len(out) >= limit or not text:
+            return
+        for tok in _tokenize_text(text, max_tokens=limit):
+            if tok not in base_set and tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+                if len(out) >= limit:
+                    return
+
+    for info in active_infos:
+        for alias in info.get("aliases") or ():
+            _collect(alias)
+    for info in active_infos:
+        _collect(str(info.get("title") or ""))
+    return out
+
+
+def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tuple[list[str], list[str]]:
+    """Read-only topic recall with aliases, supersedes damping, and bidirectional 2-hop PPR."""
     topics_map: dict[str, dict[str, Any]] = {}
     map_entries = _scan_map_entries(home_root / "MAP.md")
     topics_dir = home_root / "topics"
@@ -277,65 +599,86 @@ def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> li
         if slug not in topics_map:
             topics_map[slug] = m_entry
         else:
+            superseded_set = set(topics_map[slug]["supersedes"])
             for lk in m_entry["links"]:
-                if lk != slug and lk not in topics_map[slug]["links"]:
+                if lk != slug and lk not in superseded_set and lk not in topics_map[slug]["links"]:
                     topics_map[slug]["links"].append(lk)
     if not topics_map:
-        return []
+        return [], []
 
-    scored: list[tuple[float, str, dict[str, Any]]] = []
-    matched_slugs: set[str] = set()
+    superseded_by = _build_superseded_by(topics_map)
+    query_norm = _norm(strip_recalled_memory(query)) if query else ""
+    raw_scores: dict[str, float] = {}
     for slug, info in topics_map.items():
-        header_norm = _norm(f"{slug} {info['title']}")
+        aliases_text = " ".join(info["aliases"])
+        header_norm = _norm(f"{slug} {info['title']} {aliases_text}")
         body_norm = _norm(info["body"])
         header_hits = [t for t in tokens if t in header_norm]
         body_hits = [t for t in tokens if t in body_norm]
-        if not body_hits and not header_hits:
+        exact_aliases = [a for a in info["aliases"] if _alias_in_query(a, query_norm)]
+        if not body_hits and not header_hits and not exact_aliases:
             continue
         unique_hits = set(header_hits) | set(body_hits)
-        if len(tokens) >= 4 and len(unique_hits) < 2 and not any(ch.isdigit() for t in unique_hits for ch in t):
+        has_digit_hit = any(ch.isdigit() for t in unique_hits for ch in t)
+        if not exact_aliases and len(tokens) >= 4 and len(unique_hits) < 2 and not has_digit_hit:
             continue
-        score = len(header_hits) * 2.0 + len(body_hits)
-        scored.append((score, slug, info))
-        matched_slugs.add(slug)
+        raw_scores[slug] = len(header_hits) * 2.0 + len(body_hits) + len(exact_aliases) * 2.0
 
-    if len(scored) < MAX_TOPIC_MATCHES and query:
+    if len(raw_scores) < MAX_TOPIC_MATCHES and query:
         q_grams = _char_ngrams(strip_recalled_memory(query))
         if len(q_grams) >= 2:
-            fuzzy: list[tuple[float, str, dict[str, Any]]] = []
+            fuzzy: list[tuple[float, str]] = []
             for slug, info in topics_map.items():
-                if slug in matched_slugs:
+                if slug in raw_scores:
                     continue
-                d_grams = _char_ngrams(f"{slug} {info['title']} {info['body'][:600]}")
-                jac, inter = _jaccard_overlap(q_grams, d_grams)
-                if jac >= 0.08 and inter >= 2:
-                    fuzzy.append((jac, slug, info))
+                aliases_text = " ".join(info["aliases"])
+                candidates = [
+                    f"{slug} {info['title']} {aliases_text} {info['body'][:600]}",
+                    f"{slug} {info['title']}",
+                    *info["aliases"],
+                ]
+                best_jac = 0.0
+                for cand in candidates:
+                    jac, inter = _jaccard_overlap(q_grams, _char_ngrams(cand))
+                    if jac >= 0.08 and inter >= 2 and jac > best_jac:
+                        best_jac = jac
+                if best_jac > 0.0:
+                    fuzzy.append((best_jac, slug))
             fuzzy.sort(key=lambda item: (-item[0], item[1]))
-            scored.extend(fuzzy[: MAX_TOPIC_MATCHES - len(scored)])
+            for jac, slug in fuzzy[: MAX_TOPIC_MATCHES - len(raw_scores)]:
+                raw_scores[slug] = jac
 
-    if not scored:
-        return []
+    if not raw_scores:
+        return [], []
 
-    scored.sort(key=lambda item: (-item[0], item[1]))
+    # Damp superseded hits and redirect part of their score to active replacements.
+    effective_scores: dict[str, float] = {}
+    for slug, raw in raw_scores.items():
+        if slug in superseded_by:
+            effective_scores[slug] = effective_scores.get(slug, 0.0) + raw * SUPERSEDED_DAMPING
+            for repl in _active_replacements(slug, superseded_by):
+                if repl in topics_map:
+                    effective_scores[repl] = effective_scores.get(repl, 0.0) + raw * SUPERSEDE_REDIRECT_WEIGHT
+        else:
+            effective_scores[slug] = effective_scores.get(slug, 0.0) + raw
+
+    ranked_direct = sorted(
+        ((score, slug) for slug, score in effective_scores.items() if score > 0.0),
+        key=lambda item: (-item[0], 1 if item[1] in superseded_by else 0, item[1]),
+    )
+    direct_items = ranked_direct[:MAX_TOPIC_MATCHES]
+    seed_scores = {slug: score for score, slug in direct_items}
+    associated = _spread_activation(topics_map, seed_scores, superseded_by)[:MAX_ASSOCIATED_TOPICS]
+
     lines: list[str] = []
-    emitted: set[str] = set()
-    for _score, slug, info in scored[:MAX_TOPIC_MATCHES]:
-        if slug in emitted:
-            continue
-        emitted.add(slug)
-        lines.append(f"- Topic [[{slug}]] — {info['summary']}")
-        linked_count = 0
-        for target in info["links"]:
-            if linked_count >= MAX_LINKED_PER_TOPIC:
-                break
-            if target in emitted:
-                continue
-            linked = topics_map.get(target)
-            if linked is not None:
-                emitted.add(target)
-                lines.append(f"  -> linked [[{target}]] — {linked['summary']}")
-                linked_count += 1
-    return lines
+    for _score, slug in direct_items:
+        lines.append(f"- Topic {_format_topic_tag(slug, superseded_by)} — {topics_map[slug]['summary']}")
+    for _score, slug in associated:
+        lines.append(f"  -> linked {_format_topic_tag(slug, superseded_by)} — {topics_map[slug]['summary']}")
+
+    active_infos = [topics_map[slug] for _sc, slug in direct_items if slug not in superseded_by]
+    expansion_tokens = _extract_expansion_tokens(active_infos, tokens)
+    return lines, expansion_tokens
 
 
 def _recall_episodes(
@@ -343,6 +686,7 @@ def _recall_episodes(
     query: str,
     tokens: list[str],
     *,
+    expansion_tokens: list[str] | None = None,
     session_id: str | None,
     max_items: int,
     exclude_recent: int,
@@ -351,6 +695,7 @@ def _recall_episodes(
 ) -> list[str]:
     if not db_path.is_file():
         return []
+    exp_tokens = [t for t in (expansion_tokens or []) if t and t not in set(tokens)]
     try:
         store = episodes.EpisodeStore(db_path)
         excluded_ids: set[int] = set()
@@ -358,40 +703,65 @@ def _recall_episodes(
             eff_excl = exclude_recent if active_turns is None else min(exclude_recent, max(0, int(active_turns)))
             if eff_excl > 0:
                 excluded_ids = {int(r["id"]) for r in store.recent(limit=eff_excl, session_id=session_id)}
-        candidates = store.search(
-            query,
-            limit=max(max_items * 6, 18),
-            match_any=True,
-            query_tokens=tokens,
-        )
+        search_limit = max(max_items * 6, 18)
+        candidates_by_id: dict[int, dict[str, Any]] = {
+            int(r["id"]): r
+            for r in store.search(query, limit=search_limit, match_any=True, query_tokens=tokens)
+        }
+        if exp_tokens:
+            exp_rows = store.search(
+                " ".join(exp_tokens),
+                limit=search_limit,
+                match_any=True,
+                query_tokens=exp_tokens,
+            )
+            for row in exp_rows:
+                candidates_by_id.setdefault(int(row["id"]), row)
     except Exception:  # noqa: BLE001  (recall must never break a live turn)
         return []
 
-    ranked: list[tuple[float, dict[str, Any]]] = []
-    for row in candidates:
-        if int(row["id"]) in excluded_ids:
+    ranked: list[tuple[int, float, dict[str, Any]]] = []
+    for rid, row in candidates_by_id.items():
+        if rid in excluded_ids:
             continue
         haystack = _norm(f"{row.get('user_text', '')}\n{row.get('assistant_text', '')}\n{row.get('tool_summary', '')}")
-        hits = [t for t in tokens if t in haystack]
-        if not hits:
+        direct_hits = [t for t in tokens if t in haystack]
+        exp_hits = [t for t in exp_tokens if t in haystack] if exp_tokens else []
+
+        direct_qual = bool(direct_hits)
+        if direct_qual:
+            has_digit_hit = any(ch.isdigit() for t in direct_hits for ch in t)
+            if len(tokens) >= 4 and len(direct_hits) < 2 and not has_digit_hit:
+                direct_qual = False
+            elif len(tokens) >= 2 and (len(direct_hits) / len(tokens)) < 0.25 and len(direct_hits) < 2:
+                direct_qual = False
+            elif len(tokens) == 1 and len(tokens[0]) < 2:
+                direct_qual = False
+
+        exp_qual = bool(exp_hits) and (
+            len(exp_hits) >= 2
+            or any(ch.isdigit() for t in exp_hits for ch in t)
+            or len(exp_tokens) <= 2
+            or any(len(t) >= 4 and t.isascii() for t in exp_hits)
+        )
+        if not direct_qual and not exp_qual:
             continue
-        has_digit_hit = any(ch.isdigit() for t in hits for ch in t)
-        if len(tokens) >= 4 and len(hits) < 2 and not has_digit_hit:
-            continue
-        if len(tokens) >= 2 and (len(hits) / len(tokens)) < 0.25 and len(hits) < 2:
-            continue
-        if len(tokens) == 1 and len(tokens[0]) < 2:
-            continue
-        overlap = len(hits) / max(1, len(tokens))
+
+        if direct_qual:
+            overlap = len(direct_hits) / max(1, len(tokens))
+            tier = 1
+        else:
+            overlap = len(exp_hits) / max(1, len(exp_tokens))
+            tier = 0
         bm25_mag = max(0.0, -float(row.get("score") or 0.0))
         bm25_norm = bm25_mag / (1.0 + bm25_mag)
         age_days = max(0.0, (now_ts - float(row.get("timestamp") or now_ts)) / 86400.0)
         recency = 1.0 / (1.0 + age_days / 14.0)
         combined = overlap * 0.65 + bm25_norm * 0.20 + recency * 0.15
-        ranked.append((combined, row))
+        ranked.append((tier, combined, row))
 
-    ranked.sort(key=lambda item: (-item[0], -float(item[1].get("timestamp") or 0.0)))
-    kept_rows: list[dict[str, Any]] = [row for _score, row in ranked[:max_items]]
+    ranked.sort(key=lambda item: (-item[0], -item[1], -float(item[2].get("timestamp") or 0.0)))
+    kept_rows: list[dict[str, Any]] = [row for _tier, _score, row in ranked[:max_items]]
 
     if len(kept_rows) < max_items:
         q_grams = _char_ngrams(strip_recalled_memory(query))
@@ -465,11 +835,12 @@ def build_recall_context(
         if mention and str(mention.get("text") or "").strip():
             mention_lines.append(f"- [顺口提] {_clip_line(str(mention['text']), 220)}")
 
-    topic_lines = _recall_topics(root, tokens, query=query)
+    topic_lines, expansion_tokens = _recall_topics(root, tokens, query=query)
     episode_lines = _recall_episodes(
         target_db,
         query,
         tokens,
+        expansion_tokens=expansion_tokens,
         session_id=session_id,
         max_items=limit_items,
         exclude_recent=excl,
@@ -492,7 +863,7 @@ def build_recall_context(
         need = len(line) + 1
         if used + need > budget:
             if not kept:
-                kept.append(_clip_line(line, max(20, budget - 1)))
+                kept.append(_clip_line(line, max(1, budget - 1)))
             break
         kept.append(line)
         used += need
