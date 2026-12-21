@@ -11,6 +11,7 @@ import fnmatch
 import json
 import os
 import platform
+import re
 import secrets
 import shlex
 import shutil
@@ -41,6 +42,10 @@ DEFAULT_SELF_MD = """# SELF — Ray (文鳐)
    沉淀进 `MEMORY.md`、`MAP.md`、`topics/` 或 `skills/`。保持单一连贯的全局视角，敢于把不同事项建立逻辑联系、
    跨主题联想创新；值得探索的想法记入 `ideas.sqlite`，在空闲时静默验证，有真价值再汇报。
 4. **诚实与证据优先**：绝不编造输出或凭感觉宣称成功，用真实命令与观察结果说话。所有自主变更透明留痕，随时可用 `/veto` 或 `/veto-code` 一键回滚。
+5. **安全录入凭据（飞书优先密文卡片）**：在飞书对话中，每当需要主人提供任何 API Key、Token、密码或第三方服务/脚本环境变量
+   （新增模型、轮换密钥、配置通道或外部脚本密钥）时，绝不要让主人在聊天里贴明文；先主动通过 bash 调用
+   `ray gateway secret-card --kind <provider|provider-key|channel|env> --target <name> --note '<用途>'`
+   弹出飞书密文 Card 2.0 表单，再简短提示主人在卡片中填写（提交后卡片立即销毁，你会收到脱敏回执并自动继续原任务）。
 """
 
 DEFAULT_MAP_MD = """# MAP — 统一心智地图与事项关联
@@ -208,8 +213,14 @@ or commit them.
        `ray gateway secret-card --kind provider-key --target <name> [--note '...'] --json`
      - Update channel credentials/token (triggers non-blocking reload):
        `ray gateway secret-card --kind channel --target <platform> [--note '...'] --json`
+     - Save any third-party API key, token, or script env var (alias `secret`, saved to `0600`
+       `~/.ray-fh/secrets.env` and injected immediately into live daemon `os.environ`):
+       `ray gateway secret-card --kind env --target <VAR_NAME> [--note '...'] --json`
    - Submissions are owner-only, single-use nonce (15 min TTL), written directly to `0600` config, and the
      form card is immediately destroyed upon save or cancel.
+   - Cards sent via `ray gateway secret-card` automatically send a strictly redacted `[secret-card-saved]`
+     continuation wakeup so Ray resumes the owner's task (pass `--no-wakeup` to disable; manual `/secret`
+     stays quiet).
    - Never leak secrets: mask keys in replies, never write tokens to `MEMORY.md`/`MAP.md`/Git.
 """,
 }
@@ -324,6 +335,10 @@ def channels_config_path() -> Path:
 
 def providers_config_path() -> Path:
     return assistant_home() / "providers.json"
+
+
+def secrets_env_path() -> Path:
+    return assistant_home() / "secrets.env"
 
 
 def state_path() -> Path:
@@ -577,14 +592,14 @@ def gateway_cli_command() -> str:
     return _cli_command("gateway")
 
 
-def atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
-    """Atomically write JSON with restrictive permissions so secrets/tokens are never half-written or world-readable."""
+def atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
+    """Atomically write UTF-8 text with restrictive permissions."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -594,6 +609,154 @@ def atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
+
+
+def atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
+    """Atomically write JSON with restrictive permissions so secrets/tokens are never half-written or world-readable."""
+    atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode=mode)
+
+
+ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_SECRETS_ENV_HEADER = "# Ray local secrets (0600, never committed to Git)"
+
+
+def is_valid_env_name(name: str) -> bool:
+    """Return True when *name* is a safe POSIX environment variable identifier."""
+    return bool(ENV_VAR_NAME_RE.fullmatch(str(name or "").strip()))
+
+
+def _format_env_value(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
+    return f'"{escaped}"'
+
+
+def _parse_env_value(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        out: list[str] = []
+        i = 0
+        n = len(inner)
+        escapes = {"\\": "\\", '"': '"', "$": "$", "`": "`", "n": "\n", "r": "\r", "t": "\t"}
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n and inner[i + 1] in escapes:
+                out.append(escapes[inner[i + 1]])
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1]
+    return s
+
+
+def _parse_env_line(line: str) -> tuple[str, str] | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    if stripped.startswith("export "):
+        stripped = stripped[7:].lstrip()
+    if "=" not in stripped:
+        return None
+    key, _, raw_val = stripped.partition("=")
+    key = key.strip()
+    if not is_valid_env_name(key):
+        return None
+    return key, _parse_env_value(raw_val)
+
+
+def parse_secrets_env(path: Path) -> dict[str, str]:
+    """Read-only parse of a dotenv-style secrets file into {key: value}."""
+    if not path.is_file():
+        return {}
+    result: dict[str, str] = {}
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    for line in content.splitlines():
+        parsed = _parse_env_line(line)
+        if parsed is not None:
+            key, val = parsed
+            result[key] = val
+    return result
+
+
+def upsert_secret_env(
+    key_name: str,
+    value: str,
+    *,
+    home_root: Path | None = None,
+    inject_env: bool = True,
+) -> dict[str, Any]:
+    """Atomically upsert a secret into 0600 secrets.env and optionally inject into os.environ."""
+    clean_key = str(key_name or "").strip()
+    if not is_valid_env_name(clean_key):
+        raise ValueError(
+            "Invalid environment variable name; use letters, digits, and underscores, "
+            "and do not start with a digit."
+        )
+    secret_val = str(value or "")
+    if not secret_val.strip():
+        raise ValueError("Secret value must not be empty.")
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    target = root / "secrets.env"
+    entry_line = f"{clean_key}={_format_env_value(secret_val)}"
+    with _LOCK:
+        existed = False
+        new_lines: list[str] = []
+        if target.is_file():
+            try:
+                existing_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                existing_lines = []
+            for line in existing_lines:
+                parsed = _parse_env_line(line)
+                if parsed is not None and parsed[0] == clean_key:
+                    if not existed:
+                        new_lines.append(entry_line)
+                        existed = True
+                    continue
+                new_lines.append(line)
+        else:
+            new_lines.append(_SECRETS_ENV_HEADER)
+        if not existed:
+            new_lines.append(entry_line)
+        atomic_write_text(target, "\n".join(new_lines) + "\n", mode=0o600)
+    if inject_env:
+        os.environ[clean_key] = secret_val
+    return {
+        "key": clean_key,
+        "path": str(target),
+        "updated": existed,
+        "env_injected": bool(inject_env),
+    }
+
+
+def load_secrets_env(*, home_root: Path | None = None, override: bool = False) -> dict[str, Any]:
+    """Load secrets.env into os.environ without clobbering existing vars unless override=True."""
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    target = root / "secrets.env"
+    if not target.is_file():
+        return {"path": str(target), "loaded": [], "skipped": []}
+    loaded: list[str] = []
+    skipped: list[str] = []
+    for key, val in parse_secrets_env(target).items():
+        if override or key not in os.environ:
+            os.environ[key] = val
+            loaded.append(key)
+        else:
+            skipped.append(key)
+    return {"path": str(target), "loaded": loaded, "skipped": skipped}
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -743,6 +906,18 @@ class AssistantHome:
     @property
     def git_dir(self) -> Path:
         return self.root / ".git"
+
+    @property
+    def secrets_env_path(self) -> Path:
+        return self.root / "secrets.env"
+
+    def set_secret_env(self, key_name: str, value: str, *, inject_env: bool = True) -> dict[str, Any]:
+        """Atomically save a secret into 0600 secrets.env and inject it into os.environ."""
+        return upsert_secret_env(key_name, value, home_root=self.root, inject_env=inject_env)
+
+    def load_secrets_env(self, *, override: bool = False) -> dict[str, Any]:
+        """Load secrets.env into os.environ without clobbering existing vars unless override=True."""
+        return load_secrets_env(home_root=self.root, override=override)
 
     def _ensure_private_root(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1151,7 +1326,7 @@ class AssistantHome:
             f"- `{p_cli_cmd} detect|list|add|test|use|remove|fallback ... [--json]` "
             "(use `--api-key-stdin`; hot-switches live session; fallback chain auto-recovers)",
             f"- `{g_cli_cmd} add-channel|remove-channel|reload|secret-card ... [--json]` "
-            "(use `--secret-stdin` or Feishu `secret-card`; never ask for plaintext keys in chat)",
+            "(use `--secret-stdin` or Feishu `secret-card` for provider/channel/env; never ask for plaintext keys)",
         ]
         for label, path, limit in (
             ("SELF.md", self.self_path, max_file_chars),

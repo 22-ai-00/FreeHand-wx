@@ -207,6 +207,7 @@ def serve(
     token: str | None = None
     bind_port = 0 if port is None else int(port)
     if persistent:
+        assistant_home.AssistantHome().load_secrets_env(override=False)
         cfg = assistant_home.ensure_daemon_config(port=port)
         token = cfg["token"]
         bind_port = 0 if port == 0 else int(cfg["port"])

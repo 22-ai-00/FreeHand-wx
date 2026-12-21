@@ -45,7 +45,7 @@ KNOWN_DBS: tuple[str, ...] = (
     "ideas.sqlite",
     "rsi.sqlite",
 )
-SECRET_CONFIG_FILES: tuple[str, ...] = ("channels.json", "providers.json", "daemon.json")
+SECRET_CONFIG_FILES: tuple[str, ...] = ("channels.json", "providers.json", "daemon.json", "secrets.env")
 
 _EXCLUDED_DIRS = frozenset({
     ".git",

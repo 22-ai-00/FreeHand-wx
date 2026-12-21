@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 import threading
 import time
 import weakref
@@ -15,6 +16,7 @@ from freehand.assistant import recall, rolling
 
 DEFAULT_SAVORING_MIN_TURNS = 4
 DEFAULT_SAVORING_IDLE_S = 600.0
+_LEADING_CHANNEL_TAG_RE = re.compile(r"^\[channel:[^\n\]]+\]\s*")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -131,7 +133,7 @@ def _savoring_timer_cb(home_root: Path) -> None:
 def _record_savoring_turn(controller: Any, *, source: str, now_ts: float, episode: dict[str, Any] | None) -> None:
     if episode is None:
         return
-    if source.startswith(("schedule:", "worker-handback")):
+    if source.startswith(("schedule:", "worker-handback", "secret-card:")):
         return
     root, key = _home_key()
     cfg = load_savoring_config(root)
@@ -225,16 +227,16 @@ def prepare_turn_recall(controller: Any, text: str, *, source: str = "") -> str:
     """Return compact <recalled-memory> for the current canonical incoming turn only (never throws)."""
     if not assistant_home.is_canonical_session(controller.dir):
         return ""
-    if source.startswith(("schedule:", "worker-handback")):
+    if source.startswith(("schedule:", "worker-handback", "secret-card:")):
         return ""
-    stripped = (text or "").lstrip()
-    if not stripped or stripped.startswith(("[worker-handback]", "[harness]", "/")):
+    stripped = _LEADING_CHANNEL_TAG_RE.sub("", (text or "").lstrip())
+    if not stripped or stripped.startswith(("[worker-handback]", "[secret-card-saved]", "[harness]", "/")):
         return ""
     try:
         items = getattr(controller.agent, "items", None) or []
         active_turns = len(rolling.split_turns(items)[0])
         return recall.build_recall_context(
-            text,
+            stripped,
             session_id=controller.dir.name,
             active_turns=active_turns,
             consume_mention=True,

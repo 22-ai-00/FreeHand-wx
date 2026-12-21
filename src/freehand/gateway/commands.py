@@ -23,7 +23,7 @@ HELP_TEXT = (
     "- `/model fallback [set <p1> [p2 ...]|clear]` — inspect or manage automatic fallback chain\n"
     "- `/providers` — list configured provider profiles (redacted) and fallback chain\n"
     "- `/auth [provider]` — show redacted subscription CLI and API-key auth status\n"
-    "- `/secret [provider [name]|key <name>|channel <name>]` — Feishu password-masked secret card\n"
+    "- `/secret [provider [name]|key <name>|channel <name>|env [VAR]]` — Feishu password-masked secret card\n"
     "\n"
     "**记忆、回滚与后台**\n"
     "- `/veto [--dry-run]` — revert the most recent assistant-home Git snapshot\n"
@@ -56,9 +56,12 @@ HELP_CONFIG_TEXT = (
     "CLI：`ray cron budget --unlimited|--reset-defaults|--set-turns|--set-runs|--set-cost`\n"
     "\n"
     "3. **飞书密文录入卡 (Feishu Secret Card)**\n"
-    "   - 自然语言：“给我发张卡片填 deepseek 的 API Key”、“轮换 openai 密钥”、“重新填飞书/telegram 凭据”\n"
-    "   - 指令：`/secret` · `/secret provider [name]` · `/secret key <name>` · `/secret channel <name>`\n"
-    "   - 安全：仅主人可操作，单次随机 nonce（15 分钟过期），直写 `0600` 配置，不入聊天/记忆/上下文\n"
+    "   - 自然语言：“给我发张卡片填 deepseek 的 API Key”、“轮换 openai 密钥”、“重新填飞书/telegram 凭据”、"
+    "“保存 NOTION_TOKEN”\n"
+    "   - 指令：`/secret` · `/secret provider [name]` · `/secret key <name>` · `/secret channel <name>` · "
+    "`/secret env [VAR_NAME]`（别名 `secret`，直写 `0600` `~/.ray-fh/secrets.env` 并即时注入运行环境）\n"
+    "   - 安全：仅主人可操作，单次随机 nonce（15 分钟过期），直写 `0600` 配置，不入聊天/记忆/上下文；"
+    "Ray 主动触发的卡片保存后自动发送脱敏 `[secret-card-saved]` 回执续跑任务（手动 `/secret` 默认静默）\n"
     "\n"
     "4. **静默模式 (Quiet Mode)**\n"
     "   - 自然语言：“别打扰我 12 小时”、“恢复主动提醒”\n"
@@ -586,8 +589,10 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
             if len(tokens) < 2:
                 return "Usage: `/secret channel <feishu|telegram|discord|slack|dingtalk|email>`"
             kind, target = "channel", tokens[1].lower()
+        elif tokens[0].lower() in ("env", "secret"):
+            kind, target = "env", (tokens[1] if len(tokens) >= 2 else "")
         else:
-            return "Usage: `/secret [provider [name]|key <name>|channel <name>]`"
+            return "Usage: `/secret [provider [name]|key <name>|channel <name>|env [VAR_NAME]]`"
         try:
             manager.send_secret_card(
                 kind=kind,
@@ -595,6 +600,7 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
                 chat_id=msg.chat_id,
                 owner_open_id=msg.sender_id,
                 reply_to=msg.message_id or None,
+                notify_on_save=False,
             )
         except Exception as exc:  # noqa: BLE001
             return f"Could not send secret card: {exc}"

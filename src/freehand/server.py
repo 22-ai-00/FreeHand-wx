@@ -1709,6 +1709,8 @@ class Handler(BaseHTTPRequestHandler):
             if action == "secret-card" and len(parts) == 3:
                 if hub.gateway is None:
                     raise ApiError(409, "Gateway is not active.", code="gateway_inactive")
+                raw_notify = data.get("notify_on_save")
+                notify_on_save = True if raw_notify is None else bool(raw_notify)
                 try:
                     return hub.gateway.send_secret_card(
                         kind=str(data.get("kind") or "provider"),
@@ -1716,6 +1718,7 @@ class Handler(BaseHTTPRequestHandler):
                         chat_id=str(data.get("chat_id") or data.get("chat") or ""),
                         owner_open_id=str(data.get("owner_open_id") or ""),
                         note=str(data.get("note") or ""),
+                        notify_on_save=notify_on_save,
                     )
                 except ValueError as exc:
                     raise ApiError(400, str(exc)) from None
@@ -1874,6 +1877,8 @@ def make_server(
 ) -> tuple[ThreadingHTTPServer, Hub]:
     from freehand.assistant import home as assistant_home
 
+    if persistent or start_gateway:
+        assistant_home.AssistantHome().load_secrets_env(override=False)
     hub = Hub(cwd, token=token, persistent=persistent)
     if start_gateway:
         from freehand.gateway.manager import GatewayManager

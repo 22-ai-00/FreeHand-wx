@@ -1241,6 +1241,7 @@ def cmd_gateway(args: argparse.Namespace) -> int:
             "target": str(args.target or ""),
             "chat_id": str(args.chat or ""),
             "note": str(args.note or ""),
+            "notify_on_save": not bool(getattr(args, "no_wakeup", False)),
         }
         try:
             res = discover_hub().request("/api/gateway/secret-card", payload)
@@ -3389,12 +3390,13 @@ def main(argv: list[str] | None = None) -> int:
     gp.add_argument(
         "--kind",
         default="provider",
-        choices=["provider", "provider-key", "provider_key", "channel"],
+        choices=["provider", "provider-key", "provider_key", "channel", "env", "secret"],
         help="secret card scope",
     )
-    gp.add_argument("--target", default="", help="provider profile name or channel platform")
+    gp.add_argument("--target", default="", help="provider profile name, channel platform, or env var name")
     gp.add_argument("--chat", default="", help="override Feishu chat_id (defaults to paired owner DM)")
     gp.add_argument("--note", default="", help="optional context note shown inside the card")
+    gp.add_argument("--no-wakeup", action="store_true", help="do not wake the canonical session after save")
     gp.add_argument("--json", action="store_true")
     gp = g.add_parser("send", help="send a message through the local loopback adapter")
     gp.add_argument("text")

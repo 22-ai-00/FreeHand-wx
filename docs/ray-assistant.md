@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 # Or with wget (minimal Linux / POSIX sh):
 wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 # Pin a release version or upgrade cleanly (preserves ~/.ray-fh):
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.0
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.1
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
 ```
 
@@ -35,7 +35,7 @@ continue respecting host proxy settings (including SOCKS proxies via `socksio`).
 - **Portable Memory Home (`~/.ray-fh`)**: `SELF.md`, `USER.md`, `MAP.md`, `topics/`, `MEMORY.md`,
   `AUTOBIOGRAPHY.md`, `journal/`, `skills/` (5 pre-seeded starter skills: `problem-solving`, `browser-control`,
   `desktop-control`, `skill-learning`, `self-config`), and `bin/` — auto-versioned in a local Git repo with 1-turn
-  `/veto` rollback. Runtime DBs (`*.sqlite`), tokens, `channels.json`, `providers.json`, `daemon.json`,
+  `/veto` rollback. Runtime DBs (`*.sqlite`), tokens, `secrets.env`, `channels.json`, `providers.json`, `daemon.json`,
   `assistant.json`, and `reflection.json` are excluded via `.gitignore` and defense-in-depth unstaging.
 - **Unified Context & Auto-Recall**: startup `<assistant-context>` includes a read-only host capability probe
   (OS/GUI, `cua-driver`, browser/Playwright MCP, host tools) plus `MAP.md`. Each incoming canonical turn runs
@@ -207,25 +207,37 @@ ray provider fallback clear
 ```
 
 In gateway chats, use `/auth`, `/providers`, `/model [profile|profile:model|model]`, `/model fallback`,
-`/model fallback set <p1> [p2 ...]`, `/model fallback clear`, `/secret [provider [name]|key <name>|channel <name>]`,
-and `/help config`.
+`/model fallback set <p1> [p2 ...]`, `/model fallback clear`,
+`/secret [provider [name]|key <name>|channel <name>|env [VAR_NAME]]`, and `/help config`.
 
-### Feishu Password-Masked Secret Cards (`v0.2.0`)
+### Feishu Password-Masked Secret Cards (`v0.2.1`)
 
-Instead of pasting plaintext API keys or channel tokens into chat, trigger a Feishu Card JSON 2.0 interactive
-form with `input_type: "password"`, owner-only callback gate (runs before nonce consumption), capped single-use
-random nonce (max 64, 15 min TTL), direct `0600` persistence to `providers.json` or `channels.json`, and
-immediate form destruction upon save or cancel:
+Instead of pasting plaintext API keys, tokens, passwords, or script credentials into chat, Ray proactively
+triggers a Feishu Card JSON 2.0 interactive form with `input_type: "password"`, owner-only callback gate
+(runs before nonce consumption), capped single-use random nonce (max 64, 15 min TTL), direct `0600` persistence
+to `providers.json`, `channels.json`, or `secrets.env`, and immediate form destruction upon save or cancel.
+Invalid `env` variable names or empty secrets return an error toast without burning the nonce:
 
 ```sh
 ray gateway secret-card --kind provider --target deepseek-flash --note "Add DeepSeek API key"
 ray gateway secret-card --kind provider-key --target deepseek-flash
 ray gateway secret-card --kind channel --target telegram
+ray gateway secret-card --kind env --target NOTION_TOKEN --note "Notion API integration token"
+ray gateway secret-card --kind env --target MY_SCRIPT_KEY --no-wakeup
 ```
 
-In Feishu chats, send `/secret`, `/secret provider [name]`, `/secret key <name>`, or `/secret channel <name>`.
-Loopback Hub endpoint: `POST /api/gateway/secret-card` (defaults to the paired Feishu owner DM when `chat_id`
-is omitted).
+The `env` scope (alias `secret`) saves atomically to `0600` `~/.ray-fh/secrets.env` (checked by `ray doctor`
+under `config_perms`) and immediately injects `os.environ[KEY_NAME]` in the live daemon. On daemon startup,
+`AssistantHome.load_secrets_env()` loads `~/.ray-fh/secrets.env` without clobbering explicitly set env vars.
+
+In Feishu chats, send `/secret`, `/secret provider [name]`, `/secret key <name>`, `/secret channel <name>`,
+or `/secret env [VAR_NAME]` (alias `/secret secret [VAR_NAME]`). Cards triggered via `POST
+/api/gateway/secret-card` or `ray gateway secret-card` default to `notify_on_save=true`: after returning the
+Feishu callback immediately, Ray queues a strictly redacted `[secret-card-saved]` continuation wakeup (only
+`kind`, `target`, masked preview, and storage hint — zero plaintext) into the canonical session and delivers
+the reply proactively to Feishu. Pass `--no-wakeup` (CLI) or `"notify_on_save": false` (API) to opt out;
+manual `/secret` commands default to `notify_on_save=false`. Loopback Hub endpoint: `POST
+/api/gateway/secret-card` (defaults to the paired Feishu owner DM when `chat_id` is omitted).
 
 ### Interactive Binding (`ray auth`, `ray model`, `ray setup`)
 

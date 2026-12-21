@@ -37,7 +37,8 @@ _QUIET_PHRASE_RE = re.compile(
     r"(?i)(别打扰|少推送|不要推送|太频繁|别老发|少发点|quiet down|stop nudging|fewer notifications)"
 )
 PROGRESS_INTERVAL_S = 3.0
-_PROACTIVE_SOURCES = ("worker-handback:", "schedule:", "reflection:")
+_PROACTIVE_SOURCES = ("worker-handback:", "schedule:", "reflection:", "secret-card:")
+FEISHU_INBOUND_TAG = "[channel: feishu | secret-card: ray gateway secret-card]"
 
 
 def _sanitize_filename(name: str) -> str:
@@ -277,6 +278,7 @@ class GatewayManager:
         self._deliveries: dict[tuple[str, str, str], _DeliveryStream] = {}
         self._managed_specs: dict[str, str] = {}
         self.started = False
+        self._closed = False
 
     def _effective_adapter_specs(self) -> dict[str, tuple[dict[str, Any], str]]:
         """Return {platform: (effective_config, sha256_fingerprint)} for enabled channels."""
@@ -406,6 +408,100 @@ class GatewayManager:
         except Exception:  # noqa: BLE001
             pass
 
+    @staticmethod
+    def _frame_inbound_text(msg: InboundMessage, text: str) -> str:
+        """Tag Feishu turns lightweightly without mutating the stable system prompt."""
+        if msg.platform == "feishu":
+            return f"{FEISHU_INBOUND_TAG}\n{text}" if text else FEISHU_INBOUND_TAG
+        return text
+
+    @staticmethod
+    def _format_secret_saved_prompt(receipt: dict[str, Any]) -> str:
+        kind = str(receipt.get("kind") or "env")
+        target = str(receipt.get("target") or "")
+        masked = str(receipt.get("masked") or "****")
+        storage_hint = str(receipt.get("storage_hint") or "saved securely; never print raw value")
+        return (
+            f"[secret-card-saved] kind={kind} target={target} masked={masked} "
+            f"({storage_hint}). Continue the owner's previous request now and reply concisely."
+        )
+
+    def _on_secret_card_saved(self, receipt: dict[str, Any]) -> None:
+        """Enqueue a strictly redacted continuation wakeup into the canonical session."""
+        from freehand.control import ControlError
+
+        if self._closed:
+            return
+        platform = str(receipt.get("platform") or "feishu")
+        chat_id = str(receipt.get("chat_id") or "")
+        prompt = self._format_secret_saved_prompt(receipt)
+        source = f"secret-card:{uuid.uuid4().hex[:10]}"
+        canonical: Controller | None = None
+        inbox: queue.Queue[dict[str, Any]] = queue.Queue()
+        listener_attached = False
+        try:
+            canonical = self.hub.ensure_assistant_session()
+            with canonical.lock:
+                canonical.listeners.append(inbox.put)
+                listener_attached = True
+            canonical.send(
+                prompt,
+                mode="queue",
+                source=source,
+                origin={"platform": platform, "chat_id": chat_id, "reply_to": ""},
+            )
+            active = False
+            step_text = ""
+            last_text = ""
+            turn_status = ""
+            turn_summary = ""
+            failover_notice = ""
+            while not self._closed and not getattr(canonical, "closed", False):
+                try:
+                    ev = inbox.get(timeout=0.5)
+                except queue.Empty:
+                    if not active and not canonical.busy and inbox.empty():
+                        break
+                    continue
+                kind = ev.get("type")
+                if kind == "user" and ev.get("source") == source:
+                    active = True
+                    step_text = ""
+                    last_text = ""
+                elif active and kind == "model_call":
+                    if step_text.strip():
+                        last_text = step_text
+                    step_text = ""
+                elif active and kind == "text":
+                    step_text += str(ev.get("delta") or "")
+                elif kind == "turn_end" and (ev.get("source") == source or active):
+                    turn_status = str(ev.get("status") or "")
+                    turn_summary = str(ev.get("summary") or "")
+                    failover_notice = str(ev.get("failover_notice") or "").strip()
+                    if step_text.strip():
+                        last_text = step_text
+                        step_text = ""
+                    break
+                elif kind == "idle" and not active:
+                    break
+                elif kind == "idle" and active:
+                    break
+
+            if self._closed or turn_status not in ("replied", "done"):
+                return
+            reply_text = (step_text.strip() or last_text.strip() or turn_summary.strip())
+            if failover_notice:
+                reply_text = f"{failover_notice}\n\n{reply_text}" if reply_text else failover_notice
+            if platform and chat_id and reply_text:
+                self.deliver_proactive(platform, chat_id, reply_text, controller=canonical)
+        except (ControlError, Exception):  # noqa: BLE001
+            pass
+        finally:
+            if listener_attached and canonical is not None:
+                with canonical.lock:
+                    if inbox.put in canonical.listeners:
+                        canonical.listeners.remove(inbox.put)
+
     def _bind_adapter_hooks(self, platform: str, adapter: PlatformAdapter) -> None:
         if platform == "feishu" and hasattr(adapter, "bind_secret_context"):
             adapter.bind_secret_context(
@@ -414,6 +510,7 @@ class GatewayManager:
                 channel_store=self.store,
                 on_provider_activate=self._bg_apply_active_provider,
                 on_channel_reload=self.reload,
+                on_secret_saved=self._on_secret_card_saved,
             )
 
     def _build_default_adapters(self) -> dict[str, PlatformAdapter]:
@@ -436,6 +533,7 @@ class GatewayManager:
         owner_open_id: str = "",
         note: str = "",
         reply_to: str | None = None,
+        notify_on_save: bool = True,
     ) -> dict[str, Any]:
         """Deliver a Feishu password-masked secret-input card to the paired owner DM."""
         adapter = self.adapters.get("feishu")
@@ -466,6 +564,7 @@ class GatewayManager:
             target=target,
             note=note,
             reply_to=reply_to,
+            notify_on_save=notify_on_save,
         )
 
     def reload(self) -> dict[str, Any]:
@@ -540,6 +639,7 @@ class GatewayManager:
         with self._lock:
             if self.started:
                 return
+            self._closed = False
             if not self._explicit_adapters and not self.adapters:
                 self.adapters = self._build_default_adapters()
             self.started = True
@@ -554,6 +654,7 @@ class GatewayManager:
     def stop(self) -> None:
         with self._lock:
             self.started = False
+            self._closed = True
             adapters = list(self.adapters.values())
             deliveries = list(self._deliveries.values())
             self._deliveries.clear()
@@ -757,8 +858,9 @@ class GatewayManager:
                 created_stream.start()
 
         try:
+            expanded = self.hub.expand(controller, text)
             outcome = controller.send(
-                self.hub.expand(controller, text),
+                self._frame_inbound_text(msg, expanded),
                 images=images,
                 mode="steer",
                 source=f"gateway:{msg.platform}",

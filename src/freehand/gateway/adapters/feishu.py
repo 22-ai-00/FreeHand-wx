@@ -41,7 +41,7 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_IMAGES = 12
 SECRET_NONCE_MAX = 64
 SECRET_NONCE_TTL_S = 15 * 60.0
-SECRET_CARD_KINDS = ("provider", "provider_key", "channel")
+SECRET_CARD_KINDS = ("provider", "provider_key", "channel", "env")
 CHANNEL_SECRET_FIELDS: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
     "telegram": (("bot_token", "Bot Token", True, "输入 Telegram Bot Token"),),
     "discord": (("bot_token", "Bot Token", True, "输入 Discord Bot Token"),),
@@ -602,7 +602,7 @@ def build_markdown_card(
 
 
 def normalize_secret_kind(raw: str) -> str:
-    """Normalize secret card scope aliases to provider | provider_key | channel."""
+    """Normalize secret card scope aliases to provider | provider_key | channel | env."""
     key = str(raw or "").strip().lower().replace("-", "_")
     if key == "provider":
         return "provider"
@@ -610,7 +610,11 @@ def normalize_secret_kind(raw: str) -> str:
         return "provider_key"
     if key == "channel":
         return "channel"
-    raise ValueError(f"Unsupported secret card kind {raw!r}; expected provider, provider-key, or channel.")
+    if key in ("env", "secret", "env_var", "secret_env"):
+        return "env"
+    raise ValueError(
+        f"Unsupported secret card kind {raw!r}; expected provider, provider-key, channel, or env."
+    )
 
 
 def _input_element(
@@ -707,6 +711,25 @@ def build_secret_input_card(
                 required=True,
             )
         )
+    elif norm_kind == "env":
+        title = f"安全保存环境变量：{target}" if target else "安全保存环境变量 / 凭据"
+        subtitle = "密文直写 ~/.ray-fh/secrets.env (0600) 并立即注入运行环境"
+        form_elements.extend([
+            _input_element(
+                name="key_name",
+                label="环境变量名",
+                placeholder="OPENAI_API_KEY / NOTION_TOKEN",
+                required=True,
+                default_value=target or prefill.get("key_name", ""),
+            ),
+            _input_element(
+                name="secret_value",
+                label="密钥值（密文）",
+                placeholder="输入 API Key / Token / 密码",
+                input_type="password",
+                required=True,
+            ),
+        ])
     else:
         chan = str(target or "").strip().lower()
         if chan not in CHANNEL_SECRET_FIELDS:
@@ -1015,6 +1038,8 @@ class FeishuAdapter(PlatformAdapter):
         channel_store: Any = None,
         on_provider_activate: Callable[[str], Any] | None = None,
         on_channel_reload: Callable[[], Any] | None = None,
+        on_secret_saved: Callable[[dict[str, Any]], Any] | None = None,
+        home_root: Path | None = None,
     ) -> None:
         self.config = dict(config or {})
         self.app_id = resolve_secret(self.config, "app_id", "app_id_env")
@@ -1031,6 +1056,8 @@ class FeishuAdapter(PlatformAdapter):
         self._channel_store = channel_store
         self._on_provider_activate = on_provider_activate
         self._on_channel_reload = on_channel_reload
+        self._on_secret_saved = on_secret_saved
+        self._home_root = Path(home_root).expanduser() if home_root is not None else None
         self._secret_nonces: dict[str, dict[str, Any]] = {}
         self._tenant_token: str = ""
         self._tenant_token_expires_at: float = 0.0
@@ -1051,6 +1078,8 @@ class FeishuAdapter(PlatformAdapter):
         channel_store: Any = None,
         on_provider_activate: Callable[[str], Any] | None = None,
         on_channel_reload: Callable[[], Any] | None = None,
+        on_secret_saved: Callable[[dict[str, Any]], Any] | None = None,
+        home_root: Path | None = None,
     ) -> None:
         """Attach owner-gate, secret stores, and hot-reload callbacks for card actions."""
         if owner_checker is not None and self._owner_checker is None:
@@ -1063,6 +1092,10 @@ class FeishuAdapter(PlatformAdapter):
             self._on_provider_activate = on_provider_activate
         if on_channel_reload is not None and self._on_channel_reload is None:
             self._on_channel_reload = on_channel_reload
+        if on_secret_saved is not None and self._on_secret_saved is None:
+            self._on_secret_saved = on_secret_saved
+        if home_root is not None and self._home_root is None:
+            self._home_root = Path(home_root).expanduser()
 
     def _prune_secret_nonces_locked(self, now: float) -> None:
         expired = [k for k, v in self._secret_nonces.items() if float(v.get("expires_at") or 0.0) <= now]
@@ -1107,6 +1140,7 @@ class FeishuAdapter(PlatformAdapter):
         reply_to: str | None = None,
         ttl_s: float = SECRET_NONCE_TTL_S,
         now: float | None = None,
+        notify_on_save: bool = False,
     ) -> dict[str, Any]:
         """Register a single-use nonce and send a password-masked Card JSON 2.0 form."""
         norm_kind = normalize_secret_kind(kind)
@@ -1130,6 +1164,13 @@ class FeishuAdapter(PlatformAdapter):
             if clean_target not in CHANNEL_SECRET_FIELDS:
                 choices = ", ".join(sorted(CHANNEL_SECRET_FIELDS))
                 raise ValueError(f"Unsupported channel {target!r}; expected one of: {choices}.")
+        elif norm_kind == "env":
+            from freehand.assistant import home as assistant_home
+            if clean_target and not assistant_home.is_valid_env_name(clean_target):
+                raise ValueError(
+                    f"Invalid environment variable name {clean_target!r}; "
+                    "expected ^[A-Za-z_][A-Za-z0-9_]{0,127}$."
+                )
 
         ts = time.time() if now is None else float(now)
         nonce = secrets.token_urlsafe(24)
@@ -1151,6 +1192,7 @@ class FeishuAdapter(PlatformAdapter):
                 "chat_id": clean_chat,
                 "kind": norm_kind,
                 "target": clean_target,
+                "notify_on_save": bool(notify_on_save),
                 "created_at": ts,
                 "expires_at": ts + max(1.0, float(ttl_s)),
             }
@@ -1167,6 +1209,7 @@ class FeishuAdapter(PlatformAdapter):
             "target": clean_target,
             "message_id": mid,
             "expires_in_s": int(max(1.0, float(ttl_s))),
+            "notify_on_save": bool(notify_on_save),
         }
 
     def _trigger_bg(self, fn: Callable[..., Any] | None, *args: Any) -> None:
@@ -1252,6 +1295,21 @@ class FeishuAdapter(PlatformAdapter):
             has_secret = any(str(form.get(fname) or "").strip() for fname, _lbl, is_sec, _ph in fields if is_sec)
             if not has_any or not has_secret:
                 return {"toast": {"type": "warning", "content": "请至少填写一项密钥/Token"}}
+        elif kind == "env":
+            from freehand.assistant import home as assistant_home
+            key_name = str(form.get("key_name") or target).strip()
+            secret_value = str(form.get("secret_value") or "").strip()
+            if not key_name:
+                return {"toast": {"type": "warning", "content": "请填写环境变量名"}}
+            if not assistant_home.is_valid_env_name(key_name):
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": "环境变量名格式无效（仅支持字母/数字/下划线，且不能以数字开头）",
+                    }
+                }
+            if not secret_value:
+                return {"toast": {"type": "warning", "content": "请填写密钥值"}}
         else:
             return {"toast": {"type": "error", "content": "不支持的录入类型"}}
 
@@ -1261,8 +1319,10 @@ class FeishuAdapter(PlatformAdapter):
             if consumed is None:
                 return {"toast": {"type": "error", "content": "卡片已过期或已使用，请重新发送 /secret"}}
 
+        notify_on_save = bool(consumed.get("notify_on_save"))
+        bound_chat = str(consumed.get("chat_id") or open_chat_id or "")
         try:
-            saved_label, masked_label = self._persist_secret_submission(kind, target, form)
+            saved_info = self._persist_secret_submission(kind, target, form)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Feishu secret card save failed: kind=%s err=%s", kind, type(exc).__name__)
             return {
@@ -1277,20 +1337,37 @@ class FeishuAdapter(PlatformAdapter):
                 },
             }
 
+        post_hook = saved_info.get("post_hook")
+        post_args = tuple(saved_info.get("post_args") or ())
+        receipt = {
+            "kind": str(saved_info["kind"]),
+            "target": str(saved_info["target"]),
+            "masked": str(saved_info["masked"]),
+            "storage_hint": str(saved_info["storage_hint"]),
+            "chat_id": bound_chat,
+            "platform": "feishu",
+        }
+        if post_hook is not None or (notify_on_save and self._on_secret_saved is not None):
+            def _run_after_save() -> None:
+                if post_hook is not None:
+                    post_hook(*post_args)
+                if notify_on_save and self._on_secret_saved is not None:
+                    self._on_secret_saved(receipt)
+
+            self._trigger_bg(_run_after_save)
+
         card = build_secret_result_card(
             "安全保存成功",
-            [
-                f"✅ 已安全保存：{saved_label} ({masked_label})",
-                "密钥未进入聊天记录与记忆库",
-            ],
+            saved_info["card_lines"],
             template="green",
         )
         return {
-            "toast": {"type": "success", "content": f"已安全保存 {saved_label}"},
+            "toast": {"type": "success", "content": f"已安全保存 {saved_info['target']}"},
             "card": {"type": "raw", "data": card},
         }
 
-    def _persist_secret_submission(self, kind: str, target: str, form: dict[str, Any]) -> tuple[str, str]:
+    def _persist_secret_submission(self, kind: str, target: str, form: dict[str, Any]) -> dict[str, Any]:
+        from freehand.assistant import home as assistant_home
         from freehand.assistant import providers as asst_providers
         from freehand.gateway.security import ChannelStore
 
@@ -1313,9 +1390,19 @@ class FeishuAdapter(PlatformAdapter):
                     engine=str(prev.get("engine") or ""),
                     activate=bool(prev.get("active")),
                 )
-                if saved.get("active"):
-                    self._trigger_bg(self._on_provider_activate, saved["name"])
-                return saved["name"], str(saved.get("api_key_masked") or asst_providers.mask_secret(api_key))
+                masked = str(saved.get("api_key_masked") or asst_providers.mask_secret(api_key))
+                return {
+                    "kind": "provider_key",
+                    "target": saved["name"],
+                    "masked": masked,
+                    "storage_hint": "rotated in 0600 ~/.ray-fh/providers.json; never print raw value",
+                    "card_lines": [
+                        f"✅ 已安全保存：{saved['name']} ({masked})",
+                        "密钥未进入聊天记录与记忆库",
+                    ],
+                    "post_hook": self._on_provider_activate if saved.get("active") else None,
+                    "post_args": (saved["name"],) if saved.get("active") else (),
+                }
 
             prof_name = str(form.get("profile_name") or target).strip().lower()
             api_key = str(form.get("api_key") or "").strip()
@@ -1345,9 +1432,44 @@ class FeishuAdapter(PlatformAdapter):
                 engine=str(prev_raw.get("engine") or ""),
                 activate=activate,
             )
-            if activate:
-                self._trigger_bg(self._on_provider_activate, saved["name"])
-            return saved["name"], str(saved.get("api_key_masked") or asst_providers.mask_secret(api_key))
+            masked = str(saved.get("api_key_masked") or asst_providers.mask_secret(api_key))
+            act_hint = " and activated" if activate else ""
+            return {
+                "kind": "provider",
+                "target": saved["name"],
+                "masked": masked,
+                "storage_hint": f"saved to 0600 ~/.ray-fh/providers.json{act_hint}; never print raw value",
+                "card_lines": [
+                    f"✅ 已安全保存：{saved['name']} ({masked})",
+                    "密钥未进入聊天记录与记忆库",
+                ],
+                "post_hook": self._on_provider_activate if activate else None,
+                "post_args": (saved["name"],) if activate else (),
+            }
+
+        if kind == "env":
+            key_name = str(form.get("key_name") or target).strip()
+            secret_value = str(form.get("secret_value") or "").strip()
+            assistant_home.AssistantHome(self._home_root).set_secret_env(
+                key_name,
+                secret_value,
+                inject_env=True,
+            )
+            masked = asst_providers.mask_secret(secret_value)
+            return {
+                "kind": "env",
+                "target": key_name,
+                "masked": masked,
+                "storage_hint": (
+                    "saved to 0600 ~/.ray-fh/secrets.env and loaded into live env; never print raw value"
+                ),
+                "card_lines": [
+                    f"✅ 已安全保存环境变量：{key_name} ({masked})",
+                    "已写入 0600 ~/.ray-fh/secrets.env 并注入当前运行环境，密钥未进入聊天记录与记忆库",
+                ],
+                "post_hook": None,
+                "post_args": (),
+            }
 
         cstore = self._channel_store or ChannelStore()
         cfg = cstore.adapter_config(target)
@@ -1361,8 +1483,19 @@ class FeishuAdapter(PlatformAdapter):
             if is_sec:
                 masked_parts.append(f"{fname}={asst_providers.mask_secret(val)}")
         cstore.set_adapter_config(target, cfg)
-        self._trigger_bg(self._on_channel_reload)
-        return target, ", ".join(masked_parts) or "****"
+        masked = ", ".join(masked_parts) or "****"
+        return {
+            "kind": "channel",
+            "target": target,
+            "masked": masked,
+            "storage_hint": "saved to 0600 ~/.ray-fh/channels.json and reloading gateway; never print raw value",
+            "card_lines": [
+                f"✅ 已安全保存：{target} ({masked})",
+                "密钥未进入聊天记录与记忆库",
+            ],
+            "post_hook": self._on_channel_reload,
+            "post_args": (),
+        }
 
     def _on_card_action(self, raw_data: Any) -> Any:
         try:
