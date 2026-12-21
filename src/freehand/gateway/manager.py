@@ -214,6 +214,9 @@ class _DeliveryStream:
                         body = f"Error: {summary}" if summary else (final or "Turn failed.")
                     else:
                         body = final or summary or "(done)"
+                    notice = str(ev.get("failover_notice") or "").strip()
+                    if notice and status in ("replied", "done"):
+                        body = f"{notice}\n\n{body}" if body else notice
                     attachments = self._extract_images(body)
                     self._safe_send(
                         OutboundMessage(
@@ -380,14 +383,90 @@ class GatewayManager:
             return EmailAdapter(cfg)
         raise ValueError(f"Unsupported channel platform: {platform!r}")
 
+    def _bg_apply_active_provider(self, name: str) -> None:
+        hub = self.hub
+        store = getattr(hub, "providers", None)
+        if store is None:
+            return
+        try:
+            bridge_url = f"{hub.url}/api/bridge/v1" if getattr(hub, "url", "") else ""
+            bridge_token = str(getattr(hub, "token", "") or "") if bridge_url else ""
+            overrides = store.profile_overrides_by_name(
+                name,
+                bridge_url=bridge_url,
+                bridge_token=bridge_token,
+            )
+            fb_state = getattr(hub, "fallback_state", None)
+            if fb_state is not None:
+                fb_state.clear()
+            sid = assistant_home.get_canonical_session_id()
+            ctrl = hub.controllers.get(sid) if sid else None
+            if ctrl is not None:
+                ctrl.apply_provider_profile(overrides)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _bind_adapter_hooks(self, platform: str, adapter: PlatformAdapter) -> None:
+        if platform == "feishu" and hasattr(adapter, "bind_secret_context"):
+            adapter.bind_secret_context(
+                owner_checker=lambda uid: self.store.is_owner("feishu", uid),
+                provider_store=getattr(self.hub, "providers", None),
+                channel_store=self.store,
+                on_provider_activate=self._bg_apply_active_provider,
+                on_channel_reload=self.reload,
+            )
+
     def _build_default_adapters(self) -> dict[str, PlatformAdapter]:
         specs = self._effective_adapter_specs()
         built: dict[str, PlatformAdapter] = {}
         self._managed_specs = {}
         for plat, (cfg, fp) in specs.items():
-            built[plat] = self._construct_adapter(plat, cfg)
+            adapter = self._construct_adapter(plat, cfg)
+            self._bind_adapter_hooks(plat, adapter)
+            built[plat] = adapter
             self._managed_specs[plat] = fp
         return built
+
+    def send_secret_card(
+        self,
+        *,
+        kind: str = "provider",
+        target: str = "",
+        chat_id: str = "",
+        owner_open_id: str = "",
+        note: str = "",
+        reply_to: str | None = None,
+    ) -> dict[str, Any]:
+        """Deliver a Feishu password-masked secret-input card to the paired owner DM."""
+        adapter = self.adapters.get("feishu")
+        if adapter is None or not hasattr(adapter, "send_secret_card"):
+            raise ValueError("Feishu adapter is not active; configure Feishu first or use `ray auth` / CLI stdin.")
+        self._bind_adapter_hooks("feishu", adapter)
+        resolved_chat = str(chat_id or "").strip()
+        resolved_owner = str(owner_open_id or "").strip()
+        if not resolved_chat:
+            dm_rec = self.store.owner_dms().get("feishu") or {}
+            resolved_chat = str(dm_rec.get("chat_id") or "").strip()
+            if not resolved_owner:
+                resolved_owner = str(dm_rec.get("user_id") or "").strip()
+        if not resolved_owner:
+            owners = (self.store.redacted_status().get("owners") or {}).get("feishu") or []
+            if owners:
+                resolved_owner = str(owners[0]).strip()
+        if not resolved_chat:
+            target_pair = self.resolve_owner_dm("feishu", "")
+            if target_pair is not None:
+                resolved_chat = target_pair[1]
+        if not resolved_chat:
+            raise ValueError("No paired Feishu owner DM found. Send a DM to the Feishu bot first or pass chat_id.")
+        return adapter.send_secret_card(
+            chat_id=resolved_chat,
+            owner_open_id=resolved_owner,
+            kind=kind,
+            target=target,
+            note=note,
+            reply_to=reply_to,
+        )
 
     def reload(self) -> dict[str, Any]:
         """Hot-reload channel adapters from channels.json/env without interrupting active sessions."""
@@ -420,6 +499,7 @@ class GatewayManager:
                     unchanged.append(plat)
                     continue
                 new_adapter = self._construct_adapter(plat, cfg)
+                self._bind_adapter_hooks(plat, new_adapter)
                 to_stop.append((plat, old_adapter))
                 self.adapters[plat] = new_adapter
                 self._managed_specs[plat] = fp
@@ -430,6 +510,7 @@ class GatewayManager:
                 if plat in self.adapters:
                     continue
                 new_adapter = self._construct_adapter(plat, cfg)
+                self._bind_adapter_hooks(plat, new_adapter)
                 self.adapters[plat] = new_adapter
                 self._managed_specs[plat] = fp
                 to_start.append((plat, new_adapter))
@@ -462,8 +543,9 @@ class GatewayManager:
             if not self._explicit_adapters and not self.adapters:
                 self.adapters = self._build_default_adapters()
             self.started = True
-            items = list(self.adapters.values())
-        for adapter in items:
+            items = list(self.adapters.items())
+        for plat, adapter in items:
+            self._bind_adapter_hooks(plat, adapter)
             try:
                 adapter.start(self.handle_inbound)
             except Exception:  # noqa: BLE001

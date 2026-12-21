@@ -25,6 +25,8 @@ DEFAULT_DAILY_MAX_COST_USD = 2.0
 DEFAULT_DAILY_MAX_TURNS = 80
 DEFAULT_DAILY_MAX_RUNS = 30
 WIND_DOWN_RATIO = 0.85
+UNLIMITED_TOKENS = frozenset({"unlimited", "none", "off", "inf", "infinity", "∞", "no-limit", "nolimit"})
+_UNSET: Any = object()
 
 _COUNTED_STATUSES = ("running", "completed", "failed", "canceled")
 
@@ -58,31 +60,130 @@ CREATE TABLE IF NOT EXISTS daily_notices (
 
 @dataclasses.dataclass(frozen=True)
 class BudgetConfig:
-    daily_max_cost_usd: float = DEFAULT_DAILY_MAX_COST_USD
-    daily_max_turns: int = DEFAULT_DAILY_MAX_TURNS
-    daily_max_runs: int = DEFAULT_DAILY_MAX_RUNS
+    daily_max_cost_usd: float | None = DEFAULT_DAILY_MAX_COST_USD
+    daily_max_turns: int | None = DEFAULT_DAILY_MAX_TURNS
+    daily_max_runs: int | None = DEFAULT_DAILY_MAX_RUNS
+
+    @property
+    def is_all_unlimited(self) -> bool:
+        return (
+            self.daily_max_cost_usd is None
+            and self.daily_max_turns is None
+            and self.daily_max_runs is None
+        )
 
 
-def _parse_nonneg_float(raw: Any, default: float) -> float:
+def parse_budget_float(raw: Any) -> float | None:
+    """Parse a cost limit into non-negative float or None (unlimited). Raises ValueError on bad input."""
+    if raw is None:
+        return None
     if isinstance(raw, bool):
-        return default
-    try:
+        raise ValueError(f"Invalid cost limit: {raw!r}")
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            raise ValueError("Cost limit cannot be empty.")
+        if cleaned in UNLIMITED_TOKENS:
+            return None
+        if cleaned.startswith("$"):
+            cleaned = cleaned[1:].strip()
+            if not cleaned:
+                raise ValueError(f"Invalid cost limit: {raw!r}")
+        try:
+            val = float(cleaned)
+        except ValueError:
+            raise ValueError(f"Invalid cost limit: {raw!r}") from None
+    elif isinstance(raw, (int, float)):
         val = float(raw)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(val) or val < 0.0:
-        return default
+    else:
+        raise ValueError(f"Invalid cost limit: {raw!r}")
+    if math.isnan(val):
+        raise ValueError(f"Invalid cost limit: {raw!r}")
+    if math.isinf(val) or val < 0.0:
+        return None
     return val
 
 
-def _parse_nonneg_int(raw: Any, default: int) -> int:
+def parse_budget_int(raw: Any) -> int | None:
+    """Parse a turn/run limit into non-negative int or None (unlimited). Raises ValueError on bad input."""
+    if raw is None:
+        return None
     if isinstance(raw, bool):
-        return default
+        raise ValueError(f"Invalid integer limit: {raw!r}")
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            raise ValueError("Limit cannot be empty.")
+        if cleaned in UNLIMITED_TOKENS:
+            return None
+        try:
+            val = int(cleaned)
+        except ValueError:
+            raise ValueError(f"Invalid integer limit: {raw!r}") from None
+        return None if val < 0 else val
+    if isinstance(raw, float):
+        if math.isnan(raw):
+            raise ValueError(f"Invalid integer limit: {raw!r}")
+        if math.isinf(raw) or raw < 0.0:
+            return None
+        if raw.is_integer():
+            return int(raw)
+        raise ValueError(f"Invalid integer limit: {raw!r}")
+    if isinstance(raw, int):
+        return None if raw < 0 else raw
+    raise ValueError(f"Invalid integer limit: {raw!r}")
+
+
+def _parse_limit_float(raw: Any, default: float | None) -> float | None:
     try:
-        val = int(raw)
-    except (TypeError, ValueError):
+        return parse_budget_float(raw)
+    except ValueError:
         return default
-    return max(0, val)
+
+
+def _parse_limit_int(raw: Any, default: int | None) -> int | None:
+    try:
+        return parse_budget_int(raw)
+    except ValueError:
+        return default
+
+
+def format_limit_cost(limit: float | None) -> str:
+    return "unlimited" if limit is None else f"${float(limit):.2f}"
+
+
+def format_limit_int(limit: int | None) -> str:
+    return "unlimited" if limit is None else str(int(limit))
+
+
+def format_summary(snap: dict[str, Any], *, compact: bool = False) -> str:
+    """Render an autonomous budget snapshot cleanly, displaying 'unlimited' for unset axes."""
+    if snap.get("tripped"):
+        flag = " [TRIPPED]"
+    elif snap.get("wind_down"):
+        flag = " [WIND-DOWN]"
+    elif snap.get("unlimited"):
+        flag = " [UNLIMITED]"
+    else:
+        flag = ""
+    cost_used = float(snap.get("cost_usd") or 0.0)
+    cost_lim = snap.get("daily_max_cost_usd")
+    turns_used = snap.get("turns", 0)
+    turns_lim = snap.get("daily_max_turns")
+    runs_used = snap.get("runs", 0)
+    runs_lim = snap.get("daily_max_runs")
+    if compact:
+        return (
+            f"${cost_used:.2f}/{format_limit_cost(cost_lim)}, "
+            f"{turns_used}/{format_limit_int(turns_lim)} turns, "
+            f"{runs_used}/{format_limit_int(runs_lim)} runs{flag}"
+        )
+    return (
+        f"Autonomous budget ({snap.get('day', 'today')}){flag}:\n"
+        f"- Cost: ${cost_used:.4f} / {format_limit_cost(cost_lim)}\n"
+        f"- Turns: {turns_used} / {format_limit_int(turns_lim)}\n"
+        f"- Runs: {runs_used} / {format_limit_int(runs_lim)} (blocked: {snap.get('blocked_runs', 0)})"
+    )
 
 
 def _day_key(ts: float | None = None) -> str:
@@ -102,25 +203,100 @@ def load_budget_config(home_root: Path | None = None) -> BudgetConfig:
     data = assistant_home._read_json(root / "assistant.json")
     raw = data.get("autonomous_budget") if isinstance(data.get("autonomous_budget"), dict) else {}
 
-    cost_limit = _parse_nonneg_float(raw.get("daily_max_cost_usd"), DEFAULT_DAILY_MAX_COST_USD)
-    turn_limit = _parse_nonneg_int(raw.get("daily_max_turns"), DEFAULT_DAILY_MAX_TURNS)
-    run_limit = _parse_nonneg_int(raw.get("daily_max_runs"), DEFAULT_DAILY_MAX_RUNS)
+    all_unlimited = raw.get("unlimited") is True
+    cost_limit: float | None = None if all_unlimited else DEFAULT_DAILY_MAX_COST_USD
+    turn_limit: int | None = None if all_unlimited else DEFAULT_DAILY_MAX_TURNS
+    run_limit: int | None = None if all_unlimited else DEFAULT_DAILY_MAX_RUNS
+
+    if "daily_max_cost_usd" in raw:
+        cost_limit = _parse_limit_float(raw.get("daily_max_cost_usd"), cost_limit)
+    if "daily_max_turns" in raw:
+        turn_limit = _parse_limit_int(raw.get("daily_max_turns"), turn_limit)
+    if "daily_max_runs" in raw:
+        run_limit = _parse_limit_int(raw.get("daily_max_runs"), run_limit)
 
     env_cost = os.environ.get("FREEHAND_DAILY_AUTONOMOUS_BUDGET_USD")
     if env_cost is not None and env_cost.strip() != "":
-        cost_limit = _parse_nonneg_float(env_cost.strip(), cost_limit)
+        cost_limit = _parse_limit_float(env_cost.strip(), cost_limit)
     env_turns = os.environ.get("FREEHAND_DAILY_AUTONOMOUS_MAX_TURNS")
     if env_turns is not None and env_turns.strip() != "":
-        turn_limit = _parse_nonneg_int(env_turns.strip(), turn_limit)
+        turn_limit = _parse_limit_int(env_turns.strip(), turn_limit)
     env_runs = os.environ.get("FREEHAND_DAILY_AUTONOMOUS_MAX_RUNS")
     if env_runs is not None and env_runs.strip() != "":
-        run_limit = _parse_nonneg_int(env_runs.strip(), run_limit)
+        run_limit = _parse_limit_int(env_runs.strip(), run_limit)
 
     return BudgetConfig(
         daily_max_cost_usd=cost_limit,
         daily_max_turns=turn_limit,
         daily_max_runs=run_limit,
     )
+
+
+def update_budget_config(
+    *,
+    unlimited: bool | None = None,
+    reset_defaults: bool = False,
+    daily_max_cost_usd: Any = _UNSET,
+    daily_max_turns: Any = _UNSET,
+    daily_max_runs: Any = _UNSET,
+    home_root: Path | None = None,
+) -> BudgetConfig:
+    """Atomically update assistant.json['autonomous_budget'] preserving all other keys."""
+    has_axis = (
+        daily_max_cost_usd is not _UNSET
+        or daily_max_turns is not _UNSET
+        or daily_max_runs is not _UNSET
+    )
+    parsed_cost = _UNSET if daily_max_cost_usd is _UNSET else parse_budget_float(daily_max_cost_usd)
+    parsed_turns = _UNSET if daily_max_turns is _UNSET else parse_budget_int(daily_max_turns)
+    parsed_runs = _UNSET if daily_max_runs is _UNSET else parse_budget_int(daily_max_runs)
+
+    root = Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
+    target = root / "assistant.json"
+    with assistant_home._LOCK:
+        data = assistant_home._read_json(target)
+        if reset_defaults:
+            new_cfg: dict[str, Any] = {
+                "unlimited": False,
+                "daily_max_cost_usd": DEFAULT_DAILY_MAX_COST_USD,
+                "daily_max_turns": DEFAULT_DAILY_MAX_TURNS,
+                "daily_max_runs": DEFAULT_DAILY_MAX_RUNS,
+            }
+        elif unlimited is True and not has_axis:
+            new_cfg = {
+                "unlimited": True,
+                "daily_max_cost_usd": None,
+                "daily_max_turns": None,
+                "daily_max_runs": None,
+            }
+        else:
+            raw = data.get("autonomous_budget") if isinstance(data.get("autonomous_budget"), dict) else {}
+            base_unlim = (unlimited is True) or (unlimited is None and raw.get("unlimited") is True)
+            cost_val: float | None = None if base_unlim else DEFAULT_DAILY_MAX_COST_USD
+            turn_val: int | None = None if base_unlim else DEFAULT_DAILY_MAX_TURNS
+            run_val: int | None = None if base_unlim else DEFAULT_DAILY_MAX_RUNS
+            if "daily_max_cost_usd" in raw:
+                cost_val = _parse_limit_float(raw.get("daily_max_cost_usd"), cost_val)
+            if "daily_max_turns" in raw:
+                turn_val = _parse_limit_int(raw.get("daily_max_turns"), turn_val)
+            if "daily_max_runs" in raw:
+                run_val = _parse_limit_int(raw.get("daily_max_runs"), run_val)
+            if parsed_cost is not _UNSET:
+                cost_val = parsed_cost
+            if parsed_turns is not _UNSET:
+                turn_val = parsed_turns
+            if parsed_runs is not _UNSET:
+                run_val = parsed_runs
+            new_cfg = {
+                "unlimited": cost_val is None and turn_val is None and run_val is None,
+                "daily_max_cost_usd": cost_val,
+                "daily_max_turns": turn_val,
+                "daily_max_runs": run_val,
+            }
+        data["autonomous_budget"] = new_cfg
+        data["updated"] = time.time()
+        assistant_home.atomic_write_json(target, data, mode=0o600)
+    return load_budget_config(root)
 
 
 def model_has_known_pricing(cfg: dict[str, Any] | None) -> bool:
@@ -134,29 +310,34 @@ def model_has_known_pricing(cfg: dict[str, Any] | None) -> bool:
 
 
 def per_run_limits(
-    remaining_cost_usd: float,
-    remaining_turns: int,
+    remaining_cost_usd: float | None,
+    remaining_turns: int | None,
     *,
     requested_max_turns: int | None = None,
     requested_max_cost_usd: float | None = None,
     session_cfg: dict[str, Any] | None = None,
-) -> tuple[int, float | None]:
-    """Compute per-run (max_turns, max_cost_usd) safe for both priced and local $0 endpoints."""
-    rem_turns = max(1, int(remaining_turns))
-    if requested_max_turns is not None:
-        eff_turns = max(1, min(int(requested_max_turns), rem_turns))
+) -> tuple[int | None, float | None]:
+    """Compute per-run (max_turns, max_cost_usd) safe for priced, unpriced, and unlimited endpoints."""
+    if remaining_turns is None:
+        eff_turns: int | None = max(1, int(requested_max_turns)) if requested_max_turns is not None else None
     else:
-        eff_turns = rem_turns
+        rem_turns = max(1, int(remaining_turns))
+        eff_turns = max(1, min(int(requested_max_turns), rem_turns)) if requested_max_turns is not None else rem_turns
 
-    rem_cost = float(remaining_cost_usd)
-    if requested_max_cost_usd is not None:
-        req_cost = float(requested_max_cost_usd)
-        eff_cost: float | None = round(min(req_cost, rem_cost), 6) if rem_cost > 0 else round(req_cost, 6)
-    elif session_cfg is not None and model_has_known_pricing(session_cfg) and rem_cost > 0:
-        eff_cost = round(rem_cost, 6)
+    if remaining_cost_usd is None:
+        eff_cost: float | None = (
+            round(float(requested_max_cost_usd), 6) if requested_max_cost_usd is not None else None
+        )
     else:
-        # Leave max_cost_usd unset for unpriced local endpoints so runtime._budget_stop() does not abort turn 1.
-        eff_cost = None
+        rem_cost = float(remaining_cost_usd)
+        if requested_max_cost_usd is not None:
+            req_cost = float(requested_max_cost_usd)
+            eff_cost = round(min(req_cost, rem_cost), 6) if rem_cost > 0 else round(req_cost, 6)
+        elif session_cfg is not None and model_has_known_pricing(session_cfg) and rem_cost > 0:
+            eff_cost = round(rem_cost, 6)
+        else:
+            # Leave max_cost_usd unset for unpriced local endpoints so runtime._budget_stop() does not abort turn 1.
+            eff_cost = None
     return eff_turns, eff_cost
 
 
@@ -195,17 +376,17 @@ def _open_readonly(db_path: Path) -> sqlite3.Connection:
 
 
 def _trip_reason(used_cost: float, used_turns: int, used_runs: int, cfg: BudgetConfig) -> tuple[str, str]:
-    if used_cost >= cfg.daily_max_cost_usd:
+    if cfg.daily_max_cost_usd is not None and used_cost >= cfg.daily_max_cost_usd:
         return (
             "daily_max_cost_usd",
             f"Daily autonomous cost budget reached (${used_cost:.4f} / ${cfg.daily_max_cost_usd:.2f}).",
         )
-    if used_turns >= cfg.daily_max_turns:
+    if cfg.daily_max_turns is not None and used_turns >= cfg.daily_max_turns:
         return (
             "daily_max_turns",
             f"Daily autonomous turn budget reached ({used_turns} / {cfg.daily_max_turns} turns).",
         )
-    if used_runs >= cfg.daily_max_runs:
+    if cfg.daily_max_runs is not None and used_runs >= cfg.daily_max_runs:
         return (
             "daily_max_runs",
             f"Daily autonomous run budget reached ({used_runs} / {cfg.daily_max_runs} runs).",
@@ -235,16 +416,19 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _wind_down_state(used_cost: float, used_turns: int, used_runs: int, cfg: BudgetConfig) -> tuple[bool, str]:
-    if used_cost >= cfg.daily_max_cost_usd or (
-        cfg.daily_max_cost_usd > 0 and used_cost + 1e-9 >= cfg.daily_max_cost_usd * WIND_DOWN_RATIO
+    if cfg.daily_max_cost_usd is not None and (
+        used_cost >= cfg.daily_max_cost_usd
+        or (cfg.daily_max_cost_usd > 0 and used_cost + 1e-9 >= cfg.daily_max_cost_usd * WIND_DOWN_RATIO)
     ):
         return True, "daily_max_cost_usd"
-    if used_turns >= cfg.daily_max_turns or (
-        cfg.daily_max_turns > 0 and used_turns >= cfg.daily_max_turns * WIND_DOWN_RATIO
+    if cfg.daily_max_turns is not None and (
+        used_turns >= cfg.daily_max_turns
+        or (cfg.daily_max_turns > 0 and used_turns >= cfg.daily_max_turns * WIND_DOWN_RATIO)
     ):
         return True, "daily_max_turns"
-    if used_runs >= cfg.daily_max_runs or (
-        cfg.daily_max_runs > 0 and used_runs >= cfg.daily_max_runs * WIND_DOWN_RATIO
+    if cfg.daily_max_runs is not None and (
+        used_runs >= cfg.daily_max_runs
+        or (cfg.daily_max_runs > 0 and used_runs >= cfg.daily_max_runs * WIND_DOWN_RATIO)
     ):
         return True, "daily_max_runs"
     return False, ""
@@ -271,16 +455,19 @@ def _build_snapshot(
         "exists": exists,
         "db_path": str(target),
         "day": day,
-        "daily_max_cost_usd": round(cfg.daily_max_cost_usd, 6),
+        "unlimited": cfg.is_all_unlimited,
+        "daily_max_cost_usd": None if cfg.daily_max_cost_usd is None else round(cfg.daily_max_cost_usd, 6),
         "daily_max_turns": cfg.daily_max_turns,
         "daily_max_runs": cfg.daily_max_runs,
         "cost_usd": round(used_cost, 6),
         "turns": used_turns,
         "runs": used_runs,
         "blocked_runs": blocked_runs,
-        "remaining_cost_usd": max(0.0, round(cfg.daily_max_cost_usd - used_cost, 6)),
-        "remaining_turns": max(0, cfg.daily_max_turns - used_turns),
-        "remaining_runs": max(0, cfg.daily_max_runs - used_runs),
+        "remaining_cost_usd": (
+            None if cfg.daily_max_cost_usd is None else max(0.0, round(cfg.daily_max_cost_usd - used_cost, 6))
+        ),
+        "remaining_turns": None if cfg.daily_max_turns is None else max(0, cfg.daily_max_turns - used_turns),
+        "remaining_runs": None if cfg.daily_max_runs is None else max(0, cfg.daily_max_runs - used_runs),
         "wind_down": bool(wind_down),
         "wind_down_by": wind_down_by,
         "tripped": bool(tripped_by),
@@ -505,9 +692,15 @@ class BudgetTracker:
                     conn.execute("ROLLBACK")
                 raise
 
-        remaining_cost = max(0.0, round(cfg.daily_max_cost_usd - used_cost, 6))
-        remaining_turns = max(1, cfg.daily_max_turns - used_turns)
-        remaining_runs = max(0, cfg.daily_max_runs - (used_runs + 1))
+        remaining_cost: float | None = (
+            None if cfg.daily_max_cost_usd is None else max(0.0, round(cfg.daily_max_cost_usd - used_cost, 6))
+        )
+        remaining_turns: int | None = (
+            None if cfg.daily_max_turns is None else max(1, cfg.daily_max_turns - used_turns)
+        )
+        remaining_runs: int | None = (
+            None if cfg.daily_max_runs is None else max(0, cfg.daily_max_runs - (used_runs + 1))
+        )
         snap = _build_snapshot(
             exists=True,
             target=self.db_path,

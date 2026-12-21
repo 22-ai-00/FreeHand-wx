@@ -7,6 +7,7 @@ stays completely untouched.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -244,6 +245,7 @@ class ProviderProfile:
     has_api_key: bool = False
     env_present: bool = False
     updated_at: float = 0.0
+    fallback_order: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -263,10 +265,13 @@ class ProviderProfile:
             "has_api_key": self.has_api_key,
             "env_present": self.env_present,
             "updated_at": self.updated_at,
+            "fallback_order": self.fallback_order,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProviderProfile":
+        raw_order = data.get("fallback_order")
+        fb_order = int(raw_order) if isinstance(raw_order, int) and not isinstance(raw_order, bool) else None
         return cls(
             name=str(data.get("name") or ""),
             active=bool(data.get("active")),
@@ -284,6 +289,7 @@ class ProviderProfile:
             has_api_key=bool(data.get("has_api_key")),
             env_present=bool(data.get("env_present")),
             updated_at=float(data.get("updated_at") or 0.0),
+            fallback_order=fb_order,
         )
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9]+")
@@ -349,8 +355,257 @@ def _resolve_path(path: Path | None = None, home_root: Path | None = None) -> Pa
     return assistant_home._resolve_home_path() / "providers.json"
 
 
+DEFAULT_FALLBACK_COOLDOWN_SECONDS = 180.0
+
+_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"',;]+"), r"\1<redacted>"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1<redacted>"),
+    (re.compile(r"(?i)(x-api-key\s*[:=]\s*)[^\s\"',;]+"), r"\1<redacted>"),
+    (re.compile(r"(https?://)[^/@\s]+:[^/@\s]+@"), r"\1<redacted>@"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}"), "sk-<redacted>"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"), "<redacted-token>"),
+    (re.compile(r"\bt-[A-Za-z0-9]{16,}"), "<redacted-token>"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted-key>"),
+)
+
+_NON_FAILOVER_STATUSES = frozenset({
+    "interrupted",
+    "context_full",
+    "stopped_max_turns",
+    "stopped_max_cost",
+    "stopped_refusal",
+})
+
+_FAILOVER_HTTP_RE = re.compile(r"\bHTTP\s*(?:401|402|403|404|408|429|5\d\d)\b", re.IGNORECASE)
+_FAILOVER_ERROR_RE = re.compile(
+    r"(?i)(no answer from|connection (?:refused|reset|aborted|closed|error|failed)|"
+    r"timed? ?out|timeout|network|unreachable|name or service not known|dns|ssl|tls|"
+    r"eof occurred|broken pipe|remote end closed|proxy|socks|tunnel|"
+    r"rate[- ]?limit|too many requests|overloaded|insufficient_quota|quota|no credit|"
+    r"unauthorized|forbidden|authentication|not signed in|sign in|login required|"
+    r"not logged in|auth_required|needlogin|no api key|did not accept|"
+    r"could not be read|no assistant text or tool calls|invalid json|bad gateway|"
+    r"service unavailable|gateway timeout|internal server error|"
+    r"bridge|cli_failed|parked-mcp|subscription|\bacp\b)"
+)
+_NO_FAILOVER_BODY_RE = re.compile(
+    r"(?i)(rejected the compacted conversation|reasoning_effort|\beffort\b.*(?:invalid|unsupported|must be))"
+)
+
+
+def redact_error_text(text: str, *, limit: int = 200) -> str:
+    """Redact credentials/tokens from an error string before showing or storing it in memory."""
+    cleaned = " ".join(str(text or "").split())
+    for pat, repl in _REDACT_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 1].rstrip() + "…"
+    return cleaned
+
+
+def classify_failover_error(
+    status: str,
+    summary: str = "",
+    exc: BaseException | None = None,
+) -> tuple[bool, str]:
+    """Return (should_failover, redacted_reason). Never fails over on user cancel or hard turn stops."""
+    if exc is not None:
+        name = type(exc).__name__
+        if name in ("Cancelled", "KeyboardInterrupt", "SessionBusy"):
+            return False, ""
+        return True, redact_error_text(f"{name}: {exc}")
+    st = str(status or "").strip().lower()
+    if st in _NON_FAILOVER_STATUSES:
+        return False, ""
+    if st == "stopped_usage_limit":
+        return True, "usage limit reached"
+    if st != "error":
+        return False, ""
+    raw = str(summary or "").strip()
+    if not raw or _NO_FAILOVER_BODY_RE.search(raw):
+        return False, ""
+    if _FAILOVER_HTTP_RE.search(raw) or _FAILOVER_ERROR_RE.search(raw):
+        return True, redact_error_text(raw)
+    return False, ""
+
+
+class FallbackState:
+    """Lightweight in-memory degraded/cooldown tracker (never overwrites providers.json['active'])."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._primary_name: str = ""
+        self._primary_degraded_until: float = 0.0
+        self._active_fallback_name: str = ""
+        self._last_failover_reason: str = ""
+        self._degraded_profiles: dict[str, float] = {}
+
+    @property
+    def primary_degraded_until(self) -> float:
+        with self._lock:
+            return self._primary_degraded_until
+
+    @primary_degraded_until.setter
+    def primary_degraded_until(self, value: float) -> None:
+        with self._lock:
+            self._primary_degraded_until = float(value or 0.0)
+
+    @property
+    def active_fallback_name(self) -> str:
+        with self._lock:
+            return self._active_fallback_name
+
+    @active_fallback_name.setter
+    def active_fallback_name(self, value: str) -> None:
+        with self._lock:
+            self._active_fallback_name = str(value or "")
+
+    @property
+    def last_failover_reason(self) -> str:
+        with self._lock:
+            return self._last_failover_reason
+
+    @last_failover_reason.setter
+    def last_failover_reason(self, value: str) -> None:
+        with self._lock:
+            self._last_failover_reason = str(value or "")
+
+    def _prune(self, now: float) -> None:
+        expired = [k for k, until in self._degraded_profiles.items() if until <= now]
+        for k in expired:
+            self._degraded_profiles.pop(k, None)
+
+    def mark_failed(
+        self,
+        profile_name: str,
+        *,
+        primary_name: str,
+        cooldown_s: float,
+        reason: str,
+        next_fallback: str = "",
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else float(now)
+        until = ts + max(0.0, float(cooldown_s))
+        redacted = redact_error_text(reason)
+        with self._lock:
+            self._prune(ts)
+            self._degraded_profiles[profile_name] = until
+            self._last_failover_reason = redacted
+            if profile_name == primary_name:
+                self._primary_name = primary_name
+                self._primary_degraded_until = until
+            if next_fallback:
+                self._active_fallback_name = next_fallback
+
+    def activate_fallback(
+        self,
+        primary_name: str,
+        fallback_name: str,
+        *,
+        cooldown_s: float,
+        reason: str,
+        now: float | None = None,
+    ) -> None:
+        self.mark_failed(
+            primary_name,
+            primary_name=primary_name,
+            cooldown_s=cooldown_s,
+            reason=reason,
+            next_fallback=fallback_name,
+            now=now,
+        )
+
+    def is_degraded(self, profile_name: str, *, now: float | None = None) -> bool:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune(ts)
+            return self._degraded_profiles.get(profile_name, 0.0) > ts
+
+    def is_primary_degraded(self, primary_name: str, *, now: float | None = None) -> bool:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune(ts)
+            if self._primary_name and self._primary_name != primary_name:
+                return False
+            return self._primary_degraded_until > ts
+
+    def was_primary_degraded(self, primary_name: str) -> bool:
+        with self._lock:
+            return bool(
+                self._primary_degraded_until > 0.0
+                and (not self._primary_name or self._primary_name == primary_name)
+            )
+
+    def mark_recovered(self, primary_name: str) -> None:
+        with self._lock:
+            if not self._primary_name or self._primary_name == primary_name:
+                self._primary_name = ""
+                self._primary_degraded_until = 0.0
+                self._active_fallback_name = ""
+                self._last_failover_reason = ""
+            self._degraded_profiles.pop(primary_name, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._primary_name = ""
+            self._primary_degraded_until = 0.0
+            self._active_fallback_name = ""
+            self._last_failover_reason = ""
+            self._degraded_profiles.clear()
+
+    def status(self, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune(ts)
+            remaining = max(0.0, self._primary_degraded_until - ts) if self._primary_degraded_until > 0 else 0.0
+            return {
+                "primary": self._primary_name,
+                "degraded": remaining > 0.0,
+                "degraded_until": self._primary_degraded_until if remaining > 0.0 else 0.0,
+                "cooldown_remaining_s": round(remaining, 1),
+                "active_fallback": self._active_fallback_name if remaining > 0.0 else "",
+                "last_reason": self._last_failover_reason if remaining > 0.0 else "",
+                "degraded_profiles": sorted(self._degraded_profiles.keys()),
+            }
+
+
 def _default_data() -> dict[str, Any]:
-    return {"active": "", "profiles": {}}
+    return {
+        "active": "",
+        "fallbacks": [],
+        "fallback_cooldown_seconds": DEFAULT_FALLBACK_COOLDOWN_SECONDS,
+        "profiles": {},
+    }
+
+
+def _parse_cooldown(raw: Any, default: float = DEFAULT_FALLBACK_COOLDOWN_SECONDS) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val) or val < 0.0:
+        return default
+    return val
+
+
+def _normalize_fallbacks(raw_fallbacks: Any, profiles: dict[str, Any]) -> list[str]:
+    if not isinstance(raw_fallbacks, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_fallbacks:
+        try:
+            name = _normalize_name(str(item))
+        except ProviderError:
+            continue
+        if name in seen or not isinstance(profiles.get(name), dict):
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
 
 
 def _validate_effort(effort: str) -> str:
@@ -369,10 +624,18 @@ def _validate_engine(engine: str) -> str:
     return val
 
 
-def _redact_profile(name: str, raw: dict[str, Any], active: str) -> dict[str, Any]:
+def _redact_profile(
+    name: str,
+    raw: dict[str, Any],
+    active: str,
+    fallbacks: list[str] | None = None,
+) -> dict[str, Any]:
     has_key = bool(raw.get("api_key"))
     key_env = str(raw.get("api_key_env") or "")
     env_present = bool(key_env and os.environ.get(key_env))
+    fb_order: int | None = None
+    if fallbacks and name in fallbacks:
+        fb_order = fallbacks.index(name) + 1
     return ProviderProfile(
         name=name,
         active=name == active,
@@ -390,6 +653,7 @@ def _redact_profile(name: str, raw: dict[str, Any], active: str) -> dict[str, An
         has_api_key=has_key,
         env_present=env_present,
         updated_at=float(raw.get("updated_at") or 0.0),
+        fallback_order=fb_order,
     ).to_dict()
 
 
@@ -508,7 +772,14 @@ class ProviderStore:
             return _default_data()
         profiles = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
         active = str(raw.get("active") or "")
-        return {"active": active, "profiles": dict(profiles)}
+        fallbacks = _normalize_fallbacks(raw.get("fallbacks"), profiles)
+        cooldown = _parse_cooldown(raw.get("fallback_cooldown_seconds"), DEFAULT_FALLBACK_COOLDOWN_SECONDS)
+        return {
+            "active": active,
+            "fallbacks": fallbacks,
+            "fallback_cooldown_seconds": cooldown,
+            "profiles": dict(profiles),
+        }
 
     def _save(self, data: dict[str, Any]) -> None:
         assistant_home.atomic_write_json(self.path, data, mode=0o600)
@@ -643,6 +914,8 @@ class ProviderStore:
                 raise ProviderNotFoundError(f"No provider profile named {prof_name!r}.")
             if data.get("active") == prof_name:
                 data["active"] = ""
+            if isinstance(data.get("fallbacks"), list):
+                data["fallbacks"] = [f for f in data["fallbacks"] if f != prof_name]
             self._save(data)
         if isinstance(removed, dict) and removed.get("api_key") and removed.get("api_key_env"):
             _sync_key_to_auth(str(removed["api_key_env"]), None)
@@ -664,13 +937,105 @@ class ProviderStore:
         with self._lock:
             data = self._load()
             active = str(data.get("active") or "")
+            fallbacks = list(data.get("fallbacks") or [])
             profiles = data.get("profiles") or {}
             items = [
-                _redact_profile(str(k), v, active)
+                _redact_profile(str(k), v, active, fallbacks)
                 for k, v in sorted(profiles.items())
                 if isinstance(v, dict)
             ]
         return items
+
+    def list_fallbacks(self) -> list[str]:
+        with self._lock:
+            data = self._load()
+            return list(data.get("fallbacks") or [])
+
+    def fallback_cooldown_seconds(self) -> float:
+        with self._lock:
+            data = self._load()
+            return _parse_cooldown(data.get("fallback_cooldown_seconds"), DEFAULT_FALLBACK_COOLDOWN_SECONDS)
+
+    def get_fallback_config(self) -> dict[str, Any]:
+        with self._lock:
+            data = self._load()
+            return {
+                "active": str(data.get("active") or ""),
+                "fallbacks": list(data.get("fallbacks") or []),
+                "fallback_cooldown_seconds": _parse_cooldown(
+                    data.get("fallback_cooldown_seconds"),
+                    DEFAULT_FALLBACK_COOLDOWN_SECONDS,
+                ),
+            }
+
+    def set_fallbacks(
+        self,
+        names: list[str] | tuple[str, ...],
+        *,
+        cooldown_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        if cooldown_seconds is not None:
+            if isinstance(cooldown_seconds, bool) or not math.isfinite(float(cooldown_seconds)):
+                raise ProviderError("fallback_cooldown_seconds must be a finite non-negative number.")
+            if float(cooldown_seconds) < 0.0:
+                raise ProviderError("fallback_cooldown_seconds must be >= 0.")
+        with self._lock:
+            data = self._load()
+            profiles = data.get("profiles") or {}
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for raw_name in names:
+                prof_name = _normalize_name(raw_name)
+                if not isinstance(profiles.get(prof_name), dict):
+                    raise ProviderNotFoundError(f"No provider profile named {prof_name!r}.")
+                if prof_name not in seen:
+                    seen.add(prof_name)
+                    deduped.append(prof_name)
+            data["fallbacks"] = deduped
+            if cooldown_seconds is not None:
+                data["fallback_cooldown_seconds"] = float(cooldown_seconds)
+            self._save(data)
+            return {
+                "active": str(data.get("active") or ""),
+                "fallbacks": list(data["fallbacks"]),
+                "fallback_cooldown_seconds": _parse_cooldown(
+                    data.get("fallback_cooldown_seconds"),
+                    DEFAULT_FALLBACK_COOLDOWN_SECONDS,
+                ),
+            }
+
+    def clear_fallbacks(self) -> dict[str, Any]:
+        with self._lock:
+            data = self._load()
+            data["fallbacks"] = []
+            self._save(data)
+            return {
+                "active": str(data.get("active") or ""),
+                "fallbacks": [],
+                "fallback_cooldown_seconds": _parse_cooldown(
+                    data.get("fallback_cooldown_seconds"),
+                    DEFAULT_FALLBACK_COOLDOWN_SECONDS,
+                ),
+            }
+
+    def profile_overrides_by_name(
+        self,
+        name: str,
+        *,
+        model: str | None = None,
+        bridge_url: str = "",
+        bridge_token: str = "",
+        start_bridge: bool = True,
+    ) -> dict[str, Any]:
+        raw = self.get_profile(name, include_secret=True)
+        return profile_to_overrides(
+            raw["name"],
+            raw,
+            model=model,
+            bridge_url=bridge_url,
+            bridge_token=bridge_token,
+            start_bridge=start_bridge,
+        )
 
     def use_profile(
         self,
@@ -741,17 +1106,43 @@ def readonly_summary(path: Path | None = None, *, home_root: Path | None = None)
     """Strictly read-only summary of providers.json (never creates files or exposes secrets)."""
     target = _resolve_path(path, home_root)
     if not target.is_file():
-        return {"exists": False, "path": str(target), "active": "", "count": 0, "profiles": []}
+        return {
+            "exists": False,
+            "path": str(target),
+            "active": "",
+            "fallbacks": [],
+            "fallback_cooldown_seconds": DEFAULT_FALLBACK_COOLDOWN_SECONDS,
+            "count": 0,
+            "profiles": [],
+        }
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"exists": False, "path": str(target), "active": "", "count": 0, "profiles": []}
+        return {
+            "exists": False,
+            "path": str(target),
+            "active": "",
+            "fallbacks": [],
+            "fallback_cooldown_seconds": DEFAULT_FALLBACK_COOLDOWN_SECONDS,
+            "count": 0,
+            "profiles": [],
+        }
     if not isinstance(raw, dict):
-        return {"exists": False, "path": str(target), "active": "", "count": 0, "profiles": []}
+        return {
+            "exists": False,
+            "path": str(target),
+            "active": "",
+            "fallbacks": [],
+            "fallback_cooldown_seconds": DEFAULT_FALLBACK_COOLDOWN_SECONDS,
+            "count": 0,
+            "profiles": [],
+        }
     active = str(raw.get("active") or "")
     profiles_raw = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
+    fallbacks = _normalize_fallbacks(raw.get("fallbacks"), profiles_raw)
+    cooldown = _parse_cooldown(raw.get("fallback_cooldown_seconds"), DEFAULT_FALLBACK_COOLDOWN_SECONDS)
     profiles = [
-        _redact_profile(str(k), v, active)
+        _redact_profile(str(k), v, active, fallbacks)
         for k, v in sorted(profiles_raw.items())
         if isinstance(v, dict)
     ]
@@ -759,6 +1150,8 @@ def readonly_summary(path: Path | None = None, *, home_root: Path | None = None)
         "exists": True,
         "path": str(target),
         "active": active,
+        "fallbacks": fallbacks,
+        "fallback_cooldown_seconds": cooldown,
         "count": len(profiles),
         "profiles": profiles,
     }

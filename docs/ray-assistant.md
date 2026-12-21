@@ -15,11 +15,15 @@ updates `PATH`; prints Linux SSH/`systemd`/browser checks; and hands off to `ray
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 # Or with wget (minimal Linux / POSIX sh):
 wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
+# Pin a release version or upgrade cleanly (preserves ~/.ray-fh):
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.0
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
 ```
 
-Local checkouts also work via `./install.sh` (with `--setup`, `--no-setup`, `--no-auto-uv`,
-`--feishu`, `--no-channels`, `--editable`, and `--dry-run`), installing `ray` as the primary command alongside
-compatibility aliases `freehand` and `freehand-wx`.
+Local checkouts also work via `./install.sh` (with `--version <vX.Y.Z>`, `--upgrade`, `--setup`, `--no-setup`,
+`--no-auto-uv`, `--feishu`, `--no-channels`, `--editable`, and `--dry-run`; `RAY_VERSION=<vX.Y.Z>` is also
+supported), installing `ray` as the primary command alongside compatibility aliases `freehand` and `freehand-wx`
+and printing the exact installed `ray --version`.
 Loopback HTTP calls (`127.0.0.1`, `localhost`, `::1`) always bypass proxy environment variables while remote calls
 continue respecting host proxy settings (including SOCKS proxies via `socksio`).
 
@@ -195,9 +199,33 @@ ray provider test custom-gw --json
 ray provider list --json
 ray provider use grok
 ray provider remove custom-gw
+
+# Ordered automatic fallback chain (cooldown default 180s; never overwrites providers.json["active"])
+ray provider fallback
+ray provider fallback set local-agy local-codex --cooldown 180
+ray provider fallback clear
 ```
 
-In gateway chats, use `/auth`, `/providers`, and `/model [profile|profile:model|model]`.
+In gateway chats, use `/auth`, `/providers`, `/model [profile|profile:model|model]`, `/model fallback`,
+`/model fallback set <p1> [p2 ...]`, `/model fallback clear`, `/secret [provider [name]|key <name>|channel <name>]`,
+and `/help config`.
+
+### Feishu Password-Masked Secret Cards (`v0.2.0`)
+
+Instead of pasting plaintext API keys or channel tokens into chat, trigger a Feishu Card JSON 2.0 interactive
+form with `input_type: "password"`, owner-only callback gate (runs before nonce consumption), capped single-use
+random nonce (max 64, 15 min TTL), direct `0600` persistence to `providers.json` or `channels.json`, and
+immediate form destruction upon save or cancel:
+
+```sh
+ray gateway secret-card --kind provider --target deepseek-flash --note "Add DeepSeek API key"
+ray gateway secret-card --kind provider-key --target deepseek-flash
+ray gateway secret-card --kind channel --target telegram
+```
+
+In Feishu chats, send `/secret`, `/secret provider [name]`, `/secret key <name>`, or `/secret channel <name>`.
+Loopback Hub endpoint: `POST /api/gateway/secret-card` (defaults to the paired Feishu owner DM when `chat_id`
+is omitted).
 
 ### Interactive Binding (`ray auth`, `ray model`, `ray setup`)
 
@@ -386,6 +414,24 @@ export FREEHAND_DAILY_AUTONOMOUS_MAX_RUNS=30      # default 30 (protects $0 loca
 When a cap trips, new autonomous LLM runs are recorded as `budget_exceeded` and at most one deduplicated daily
 notice is sent to the owner DM. At `>= 85%` of any cap (`wind_down=true`), speculative idle exploration and
 automatic light savoring pause while leaving headroom for remaining scheduled runs.
+
+### Unlimited Autonomous Budget (`v0.2.0`)
+
+Use explicit unlimited mode per axis or via top-level `"unlimited": true` in
+`~/.ray-fh/assistant.json["autonomous_budget"]`. Accepted unlimited tokens across config, env vars, CLI, and
+slash commands: `unlimited`, `none`, `off`, `inf`, `∞`, JSON `null`, and negative values (e.g. `-1`). `0`
+preserves immediate blocking. Changes write atomically and take effect immediately without restarting the
+daemon:
+
+```sh
+ray cron budget
+ray cron budget --unlimited
+ray cron budget --set-turns 200 --set-runs unlimited --set-cost unlimited
+ray cron budget --reset-defaults
+```
+
+In gateway chats, use `/cron budget`, `/cron budget unlimited`, `/cron budget default` (alias `reset`), and
+`/cron budget set [turns=<N|unlimited>] [runs=<N|unlimited>] [cost=<X|unlimited>]`.
 
 ---
 

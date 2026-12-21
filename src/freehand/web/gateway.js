@@ -164,12 +164,18 @@
     const bud = info.budget || null;
     if (bud) {
       const budSec = el("div", "gw-section");
-      const costText = `$${Number(bud.cost_usd || 0).toFixed(2)} / $${Number(bud.daily_max_cost_usd || 0).toFixed(2)}`;
-      const turnText = `${bud.turns || 0} / ${bud.daily_max_turns || 0}`;
-      const runText = `${bud.runs || 0} / ${bud.daily_max_runs || 0}`;
+      const unlim = tr("unlimited", "无限制");
+      const costMax = bud.daily_max_cost_usd == null ? unlim : `$${Number(bud.daily_max_cost_usd).toFixed(2)}`;
+      const turnMax = bud.daily_max_turns == null ? unlim : String(bud.daily_max_turns);
+      const runMax = bud.daily_max_runs == null ? unlim : String(bud.daily_max_runs);
+      const costText = `$${Number(bud.cost_usd || 0).toFixed(2)} / ${costMax}`;
+      const turnText = `${bud.turns || 0} / ${turnMax}`;
+      const runText = `${bud.runs || 0} / ${runMax}`;
+      const statusText = bud.tripped ? tr("Tripped", "已熔断")
+        : bud.unlimited ? tr("Unlimited", "无限制") : tr("OK", "正常");
       budSec.append(
         el("h3", "", tr("Autonomous Budget", "自主预算守卫")),
-        kvRow(tr("Status", "状态"), bud.tripped ? tr("Tripped", "已熔断") : tr("OK", "正常")),
+        kvRow(tr("Status", "状态"), statusText),
         kvRow(tr("Cost", "费用"), costText),
         kvRow(tr("Turns", "轮次"), turnText),
         kvRow(tr("Runs", "运行次数"), runText),

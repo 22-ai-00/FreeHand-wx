@@ -9,28 +9,81 @@ from freehand.assistant import rolling
 from freehand.gateway.types import InboundMessage
 
 HELP_TEXT = (
-    "Gateway commands (handled directly, no LLM call):\n"
-    "- `/help` — show this command list\n"
-    "- `/status` — daemon, session, model, memory, epoch, and gateway status\n"
+    "Ray Gateway commands (handled directly in Python, no LLM call):\n"
+    "\n"
+    "**会话与状态**\n"
+    "- `/help` — show this grouped command list (`/help config` for config cheat sheet)\n"
+    "- `/status` — daemon, session, model, budget, memory, epoch, and gateway status\n"
     "- `/stop` — interrupt the active turn in this chat's session\n"
-    "- `/model [profile|profile:model|name]` — show or switch model/provider profile\n"
-    "- `/providers` — list configured provider profiles (redacted) and active model\n"
-    "- `/auth [provider]` — show redacted subscription CLI and API-key auth status\n"
     "- `/new` — start a fresh session (rotates canonical session in DM)\n"
+    "- `/bind <path|canonical>` / `/unbind` — bind or unbind a group chat\n"
+    "\n"
+    "**模型、备用链与安全录入**\n"
+    "- `/model [profile|profile:model|name]` — show or switch model/profile (clears cooldown)\n"
+    "- `/model fallback [set <p1> [p2 ...]|clear]` — inspect or manage automatic fallback chain\n"
+    "- `/providers` — list configured provider profiles (redacted) and fallback chain\n"
+    "- `/auth [provider]` — show redacted subscription CLI and API-key auth status\n"
+    "- `/secret [provider [name]|key <name>|channel <name>]` — Feishu password-masked secret card\n"
+    "\n"
+    "**记忆、回滚与后台**\n"
     "- `/veto [--dry-run]` — revert the most recent assistant-home Git snapshot\n"
-    "- `/rollover [--keep N]` (alias `/compact`) — archive current epoch and roll transcript safely\n"
+    "- `/rollover [--keep N]` (alias `/compact`) — archive current epoch and roll transcript\n"
     "- `/workers [status <id>|cancel <id>]` — list, inspect, or cancel background workers\n"
-    "- `/cron [list|run <id>|pause <id>|resume <id>|del <id>|budget]` — manage schedules and daily budget\n"
-    "- `/rsi [list|status|run <hypothesis>|promote <id>|reject <id>|veto]` — manage code-level RSI experiments\n"
-    "- `/veto-code [--dry-run]` — revert the latest promoted RSI code commit and restart cleanly\n"
-    "- `/learning [days]` — read-only growth scorecard over existing DBs and Git history\n"
+    "\n"
+    "**主动生命与自进化**\n"
+    "- `/cron [list|run <id>|pause <id>|resume <id>|del <id>|budget ...]` — schedules & budget\n"
     "- `/quiet [hours|off]` — pause/widen proactive nudges (`off` clears quiet mode)\n"
-    "- `/bind <path|canonical>` — bind a group chat to a directory or the canonical session\n"
-    "- `/unbind` — remove the group chat binding"
+    "- `/learning [days]` — read-only growth scorecard over existing DBs and Git history\n"
+    "- `/rsi [list|status|run <hypothesis>|promote <id>|reject <id>|veto]` — code-level RSI\n"
+    "- `/veto-code [--dry-run]` — revert the latest promoted RSI code commit and restart cleanly"
+)
+
+HELP_CONFIG_TEXT = (
+    "Ray Configuration Cheat Sheet (`/help config`):\n"
+    "You can use slash commands below directly, or ask Ray in natural language.\n"
+    "\n"
+    "1. **模型与自动降级 (Model & Fallback)**\n"
+    "   - 自然语言：“切到 agy”、“把 codex 和 deepseek 设为备用模型”、“清空备用模型”\n"
+    "   - 指令：`/model [profile|profile:model]` · `/model fallback` · "
+    "`/model fallback set <p1> [p2 ...]` · `/model fallback clear`\n"
+    "   - 参数：`providers.json` 的 `fallbacks`（顺序数组）、`fallback_cooldown_seconds`（默认 `180`）\n"
+    "\n"
+    "2. **自主预算与无限模式 (Autonomous Budget & Unlimited)**\n"
+    "   - 自然语言：“把自主预算设为无限制”、“把每日后台轮次改到 200，费用不限”、“恢复默认预算”\n"
+    "   - 指令：`/cron budget` · `/cron budget unlimited` · `/cron budget default` · "
+    "`/cron budget set [turns=<N|unlimited>] [runs=<N|unlimited>] [cost=<X|unlimited>]`\n"
+    "   - 参数：`unlimited|none|off|inf|∞|null|-1` 均表示无限制；`0` 表示立即拦截；"
+    "CLI：`ray cron budget --unlimited|--reset-defaults|--set-turns|--set-runs|--set-cost`\n"
+    "\n"
+    "3. **飞书密文录入卡 (Feishu Secret Card)**\n"
+    "   - 自然语言：“给我发张卡片填 deepseek 的 API Key”、“轮换 openai 密钥”、“重新填飞书/telegram 凭据”\n"
+    "   - 指令：`/secret` · `/secret provider [name]` · `/secret key <name>` · `/secret channel <name>`\n"
+    "   - 安全：仅主人可操作，单次随机 nonce（15 分钟过期），直写 `0600` 配置，不入聊天/记忆/上下文\n"
+    "\n"
+    "4. **静默模式 (Quiet Mode)**\n"
+    "   - 自然语言：“别打扰我 12 小时”、“恢复主动提醒”\n"
+    "   - 指令：`/quiet [hours|off]`（CLI：`ray proactive quiet <hours>`）\n"
+    "\n"
+    "5. **定时任务与主动生命 (Cron & Living Loop)**\n"
+    "   - 自然语言：“每天早上 9 点帮我检查一次仓库状态”、“暂停这个定时任务”\n"
+    "   - 指令：`/cron [list|run <id>|pause <id>|resume <id>|del <id>]` · "
+    "CLI：`ray cron install-living --enable`\n"
+    "\n"
+    "6. **代码级自进化 (RSI)**\n"
+    "   - 自然语言：“启动一个 RSI 实验优化某个模块”、“回滚上次代码改动”\n"
+    "   - 指令：`/rsi [list|status|run <hypothesis>|promote <id>|reject <id>|veto]` · `/veto-code`\n"
+    "   - 参数：`FREEHAND_RSI_MODE=auto|confirm`（默认 `auto`）\n"
+    "\n"
+    "7. **记忆召回与闲时回味 (Recall & Savoring)**\n"
+    "   - 自然语言：“现在归档当前对话纪元”、“撤销上一轮记忆改动”、“看看最近 30 天成长分”\n"
+    "   - 指令：`/rollover [--keep N]` · `/veto [--dry-run]` · `/learning [days]`\n"
+    "   - 参数：`assistant.json[\"savoring\"]`（`enabled`, `min_turns`=4, `idle_s`=600）"
 )
 
 
 def _format_status(manager: Any, msg: InboundMessage) -> str:
+    from freehand.assistant import budget as budget_mod
+
     hub = manager.hub
     controller = manager.peek_controller(msg)
     summary = manager.summary()
@@ -42,17 +95,13 @@ def _format_status(manager: Any, msg: InboundMessage) -> str:
     ideas = info.get("ideas") or {}
     rsi_info = info.get("rsi") or {}
     prov_info = info.get("providers") or {}
-    bud_flag = " [TRIPPED]" if bud.get("tripped") else (" [WIND-DOWN]" if bud.get("wind_down") else "")
     lines = [
         f"Daemon: {'persistent' if getattr(hub, 'persistent', False) else 'ephemeral'}",
         f"Adapters: {summary['connected']}/{summary['total']} connected",
         f"Workers: {wk.get('running', 0)} running, {wk.get('queued', 0)} queued "
         f"(max {wk.get('max_concurrent', 4)}, {wk.get('total', 0)} total)",
         f"Schedules: {sch.get('enabled', 0)} enabled, {sch.get('paused', 0)} paused",
-        f"Autonomous budget ({bud.get('day', 'today')}): "
-        f"${float(bud.get('cost_usd') or 0):.2f}/${float(bud.get('daily_max_cost_usd') or 0):.2f}, "
-        f"{bud.get('turns', 0)}/{bud.get('daily_max_turns', 0)} turns, "
-        f"{bud.get('runs', 0)}/{bud.get('daily_max_runs', 0)} runs{bud_flag}",
+        f"Autonomous budget ({bud.get('day', 'today')}): {budget_mod.format_summary(bud, compact=True)}",
         f"Ideas: {ideas.get('open', 0)} open, {ideas.get('exploring', 0)} exploring",
         f"RSI ({rsi_info.get('mode', 'auto')}): {rsi_info.get('promoted', 0)} promoted, "
         f"{rsi_info.get('awaiting_confirm', 0)} awaiting, {rsi_info.get('rolled_back', 0)} rolled back",
@@ -215,14 +264,51 @@ def _handle_cron(manager: Any, rest: str) -> str:
     sub = tokens[0].lower() if tokens else "list"
 
     if sub == "budget":
-        bud = bt.status() if bt is not None else budget_mod.readonly_status()
-        flag = " [TRIPPED]" if bud.get("tripped") else (" [WIND-DOWN]" if bud.get("wind_down") else "")
+        b_args = tokens[1:]
+        if not b_args:
+            bud = bt.status() if bt is not None else budget_mod.readonly_status()
+            return budget_mod.format_summary(bud)
+        b_sub = b_args[0].lower()
+        if b_sub in ("unlimited", "off", "none"):
+            budget_mod.update_budget_config(unlimited=True)
+            bud = bt.status() if bt is not None else budget_mod.readonly_status()
+            return "Autonomous budget set to unlimited.\n" + budget_mod.format_summary(bud)
+        if b_sub in ("default", "reset", "defaults"):
+            budget_mod.update_budget_config(reset_defaults=True)
+            bud = bt.status() if bt is not None else budget_mod.readonly_status()
+            return "Autonomous budget reset to defaults.\n" + budget_mod.format_summary(bud)
+        if b_sub == "set":
+            kwargs: dict[str, Any] = {}
+            for pair in b_args[1:]:
+                if "=" not in pair:
+                    return (
+                        "Usage: `/cron budget set [turns=<N|unlimited>] "
+                        "[runs=<N|unlimited>] [cost=<X|unlimited>]`"
+                    )
+                key, _, val = pair.partition("=")
+                k_low = key.strip().lower()
+                if k_low in ("turns", "daily_max_turns"):
+                    kwargs["daily_max_turns"] = val.strip()
+                elif k_low in ("runs", "daily_max_runs"):
+                    kwargs["daily_max_runs"] = val.strip()
+                elif k_low in ("cost", "cost_usd", "daily_max_cost_usd"):
+                    kwargs["daily_max_cost_usd"] = val.strip()
+                else:
+                    return f"Unknown budget field `{key}`. Use `turns`, `runs`, or `cost`."
+            if not kwargs:
+                return (
+                    "Usage: `/cron budget set [turns=<N|unlimited>] "
+                    "[runs=<N|unlimited>] [cost=<X|unlimited>]`"
+                )
+            try:
+                budget_mod.update_budget_config(**kwargs)
+            except ValueError as exc:
+                return f"Invalid budget value: {exc}"
+            bud = bt.status() if bt is not None else budget_mod.readonly_status()
+            return "Autonomous budget updated.\n" + budget_mod.format_summary(bud)
         return (
-            f"Autonomous budget ({bud.get('day', 'today')}){flag}:\n"
-            f"- Cost: ${float(bud.get('cost_usd') or 0):.4f} / ${float(bud.get('daily_max_cost_usd') or 0):.2f}\n"
-            f"- Turns: {bud.get('turns', 0)} / {bud.get('daily_max_turns', 0)}\n"
-            f"- Runs: {bud.get('runs', 0)} / {bud.get('daily_max_runs', 0)} "
-            f"(blocked: {bud.get('blocked_runs', 0)})"
+            "Usage: `/cron budget [unlimited|default|reset|"
+            "set [turns=<N|unlimited>] [runs=<N|unlimited>] [cost=<X|unlimited>]]`"
         )
 
     if sub == "run":
@@ -278,13 +364,10 @@ def _handle_cron(manager: Any, rest: str) -> str:
 
     items = sm.list_schedules() if sm is not None else sched_mod.readonly_list()
     bud = bt.status() if bt is not None else budget_mod.readonly_status()
-    flag = " [TRIPPED]" if bud.get("tripped") else (" [WIND-DOWN]" if bud.get("wind_down") else "")
     header = (
         f"Schedules ({sum(1 for s in items if s['enabled'])} enabled, "
         f"{sum(1 for s in items if not s['enabled'])} paused) · "
-        f"Budget: ${float(bud.get('cost_usd') or 0):.2f}/${float(bud.get('daily_max_cost_usd') or 0):.2f}, "
-        f"{bud.get('turns', 0)}/{bud.get('daily_max_turns', 0)}t, "
-        f"{bud.get('runs', 0)}/{bud.get('daily_max_runs', 0)}r{flag}"
+        f"Budget: {budget_mod.format_summary(bud, compact=True)}"
     )
     if not items:
         return f"{header}\n(none)"
@@ -404,6 +487,8 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         cmd = cmd.split("@", 1)[0]
     rest = text[len(parts[0]):].strip()
     if cmd == "/help":
+        if rest.strip().lower() in ("config", "cfg", "配置"):
+            return HELP_CONFIG_TEXT
         return HELP_TEXT
     if cmd == "/status":
         return _format_status(manager, msg)
@@ -457,7 +542,7 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
         summary = store.readonly_summary() if store is not None else asst_providers.readonly_summary()
         items = summary.get("profiles") or []
         if not items:
-            return "No provider profiles configured yet. Add one with `freehand provider add <name> ...`."
+            return "No provider profiles configured yet. Add one with `ray provider add <name> ...`."
         lines = [f"Provider profiles (active: `{summary.get('active') or 'none'}`):"]
         for p in items:
             mark = " *" if p.get("active") else ""
@@ -469,21 +554,95 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
                 extras.append(f"effort={p['effort']}")
             if p.get("engine"):
                 extras.append(f"engine={p['engine']}")
+            if p.get("fallback_order"):
+                extras.append(f"fb#{p['fallback_order']}")
             extra_txt = f" [{', '.join(extras)}]" if extras else ""
             lines.append(
                 f"- `{p['name']}`{mark} [{p.get('protocol')}] model=`{p.get('model') or '(unset)'}`"
                 f"{extra_txt} ({key_state})"
             )
+        fbs = summary.get("fallbacks") or []
+        if fbs:
+            cd = float(summary.get("fallback_cooldown_seconds") or 0.0)
+            lines.append(f"Fallbacks: {' → '.join(f'`{n}`' for n in fbs)} (cooldown={cd:g}s)")
         return "\n".join(lines)
+    if cmd == "/secret":
+        if msg.platform != "feishu":
+            return (
+                "Interactive password-masked secret cards are supported on Feishu only.\n"
+                "Here, configure secrets safely via CLI:\n"
+                "- `ray auth login <provider>`\n"
+                "- `printf '%s' \"$KEY\" | ray provider add <name> ... --api-key-stdin --use`\n"
+                "- `printf '%s' \"$SECRET\" | ray gateway add-channel <platform> --secret-stdin <key> --reload`"
+            )
+        tokens = rest.split()
+        if not tokens:
+            kind, target = "provider", ""
+        elif tokens[0].lower() == "provider":
+            kind, target = "provider", (tokens[1] if len(tokens) >= 2 else "")
+        elif tokens[0].lower() in ("key", "provider-key", "provider_key"):
+            kind, target = "provider_key", (tokens[1] if len(tokens) >= 2 else "")
+        elif tokens[0].lower() == "channel":
+            if len(tokens) < 2:
+                return "Usage: `/secret channel <feishu|telegram|discord|slack|dingtalk|email>`"
+            kind, target = "channel", tokens[1].lower()
+        else:
+            return "Usage: `/secret [provider [name]|key <name>|channel <name>]`"
+        try:
+            manager.send_secret_card(
+                kind=kind,
+                target=target,
+                chat_id=msg.chat_id,
+                owner_open_id=msg.sender_id,
+                reply_to=msg.message_id or None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"Could not send secret card: {exc}"
+        return ""
     if cmd == "/model":
         from freehand.assistant import providers as asst_providers
+        store = getattr(manager.hub, "providers", None) or asst_providers.ProviderStore()
+        fb_state = getattr(manager.hub, "fallback_state", None)
+        tokens = rest.split()
+        if tokens and tokens[0].lower() == "fallback":
+            fb_sub = tokens[1].lower() if len(tokens) >= 2 else "list"
+            if fb_sub in ("list", "show", "status"):
+                cfg = store.get_fallback_config()
+                chain = " → ".join(f"`{n}`" for n in cfg["fallbacks"]) or "(none)"
+                lines = [
+                    f"Primary profile: `{cfg['active'] or 'none'}`",
+                    f"Fallback chain: {chain} (cooldown={cfg['fallback_cooldown_seconds']:g}s)",
+                ]
+                if fb_state is not None:
+                    fs = fb_state.status()
+                    if fs.get("degraded"):
+                        lines.append(
+                            f"Degraded: active fallback `{fs['active_fallback'] or 'none'}` "
+                            f"(retry primary in {fs['cooldown_remaining_s']:g}s; reason: {fs['last_reason']})"
+                        )
+                return "\n".join(lines)
+            if fb_sub == "clear":
+                store.clear_fallbacks()
+                if fb_state is not None:
+                    fb_state.clear()
+                return "Fallback model chain cleared."
+            if fb_sub == "set":
+                names = tokens[2:]
+                if not names:
+                    return "Usage: `/model fallback set <p1> [p2 ...]`"
+                try:
+                    res = store.set_fallbacks(names)
+                except asst_providers.ProviderError as exc:
+                    return f"Could not set fallbacks: {exc}"
+                chain = " → ".join(f"`{n}`" for n in res["fallbacks"])
+                return f"Fallback chain updated: {chain} (cooldown={res['fallback_cooldown_seconds']:g}s)."
+            return "Usage: `/model fallback [set <p1> [p2 ...]|clear]`"
         controller = manager.resolve_controller(msg, create=msg.is_dm)
         if controller is None:
             return "No session is bound to this chat yet. Send a message or run `/bind canonical` first."
         arg = rest
         if not arg:
             st = controller.state()
-            store = getattr(manager.hub, "providers", None) or asst_providers.ProviderStore()
             summary = store.readonly_summary()
             active = str(summary.get("active") or "")
             extras: list[str] = []
@@ -496,8 +655,21 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
                             extras.append(f"engine={p['engine']}")
                         break
             extra_txt = f" [{', '.join(extras)}]" if extras else ""
-            return f"Current model: `{st.get('model') or '(unset)'}` ({st.get('provider')}){extra_txt}"
-        store = getattr(manager.hub, "providers", None) or asst_providers.ProviderStore()
+            lines = [f"Current model: `{st.get('model') or '(unset)'}` ({st.get('provider')}){extra_txt}"]
+            if active:
+                lines.append(f"Primary profile: `{active}`")
+            fbs = summary.get("fallbacks") or []
+            if fbs:
+                cd = float(summary.get("fallback_cooldown_seconds") or 0.0)
+                lines.append(f"Fallbacks: {' → '.join(f'`{n}`' for n in fbs)} (cooldown={cd:g}s)")
+            if fb_state is not None:
+                fs = fb_state.status()
+                if fs.get("degraded"):
+                    lines.append(
+                        f"Degraded: active fallback `{fs['active_fallback'] or 'none'}` "
+                        f"(retry primary in {fs['cooldown_remaining_s']:g}s; reason: {fs['last_reason']})"
+                    )
+            return "\n".join(lines)
         prof_part, sep, model_part = arg.partition(":")
         candidate_prof = prof_part.strip().lower()
         known_profiles = {p["name"] for p in store.list_profiles()}
@@ -512,6 +684,8 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
                     bridge_url=f"{hub_url}/api/bridge/v1" if hub_url else "",
                     bridge_token=hub_token if hub_url else "",
                 )
+                if fb_state is not None:
+                    fb_state.clear()
                 res = controller.apply_provider_profile(overrides)
             except Exception as exc:  # noqa: BLE001
                 return f"Could not switch provider profile: {exc}"
@@ -528,6 +702,8 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
             )
         try:
             controller.configure("model", arg)
+            if fb_state is not None:
+                fb_state.clear()
         except Exception as exc:  # noqa: BLE001
             return f"Could not switch model: {exc}"
         suffix = " (will apply after the current turn finishes)" if controller.busy else ""

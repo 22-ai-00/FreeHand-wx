@@ -14,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, safepath
+from freehand import RAY_VERSION, __version__, safepath
 from freehand.runtime import agent as runtime
 from freehand.runtime import auth, providers
 
@@ -1233,6 +1233,26 @@ def cmd_gateway(args: argparse.Namespace) -> int:
                 f"removed={res.get('removed')}, unchanged={res.get('unchanged')}."
             )
         return 0
+    if action == "secret-card":
+        from freehand.attach import AttachError, discover_hub
+        as_json = bool(getattr(args, "json", False))
+        payload = {
+            "kind": str(args.kind or "provider"),
+            "target": str(args.target or ""),
+            "chat_id": str(args.chat or ""),
+            "note": str(args.note or ""),
+        }
+        try:
+            res = discover_hub().request("/api/gateway/secret-card", payload)
+        except AttachError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            target_lbl = f" ({res['target']})" if res.get("target") else ""
+            print(f"Sent Feishu secret card [{res.get('kind')}]{target_lbl} to {res.get('chat_id')}.")
+        return 0
     if action == "send":
         state = daemon.read_state()
         if state is None or daemon.ping(state) is None:
@@ -1760,8 +1780,14 @@ def cmd_provider(args: argparse.Namespace) -> int:
                 extra_fields += f"  effort={p['effort']}"
             if p.get("engine"):
                 extra_fields += f"  engine={p['engine']}"
+            if p.get("fallback_order"):
+                extra_fields += f"  fb#{p['fallback_order']}"
             print(f"  {mark} {p['name']}  [{p['protocol']}]  model={p.get('model') or '(unset)'}{extra_fields}  "
                   f"base={p.get('api_base') or '(default)'}  ({key_info})")
+        fbs = summary.get("fallbacks") or []
+        if fbs:
+            cd = float(summary.get("fallback_cooldown_seconds") or 0.0)
+            print(f"Fallbacks: {' -> '.join(fbs)} (cooldown={cd:g}s)")
         return 0
 
     try:
@@ -1861,6 +1887,65 @@ def cmd_provider(args: argparse.Namespace) -> int:
             else:
                 print(f"Removed provider profile '{res['name']}'.")
             return 0
+
+        if action == "fallback":
+            fb_action = getattr(args, "fb_action", None) or "list"
+            if fb_action == "list":
+                cfg = store.get_fallback_config()
+                fb_state: dict[str, Any] | None = None
+                try:
+                    hub_data = discover_hub().request("/api/assistant/providers")
+                    if isinstance(hub_data.get("fallback_state"), dict):
+                        fb_state = hub_data["fallback_state"]
+                except AttachError:
+                    fb_state = None
+                out = {"ok": True, **cfg}
+                if fb_state is not None:
+                    out["fallback_state"] = fb_state
+                if as_json:
+                    print(json.dumps(out, indent=2, ensure_ascii=False))
+                else:
+                    chain = " -> ".join(cfg["fallbacks"]) or "(none)"
+                    print(f"Primary: {cfg['active'] or 'none'}")
+                    print(f"Fallbacks: {chain} (cooldown={cfg['fallback_cooldown_seconds']:g}s)")
+                    if fb_state and fb_state.get("degraded"):
+                        print(
+                            f"Degraded: active fallback={fb_state.get('active_fallback') or 'none'} "
+                            f"(retry in {fb_state.get('cooldown_remaining_s')}s, "
+                            f"reason={fb_state.get('last_reason')})"
+                        )
+                return 0
+            if fb_action == "set":
+                cooldown = getattr(args, "cooldown", None)
+                res = store.set_fallbacks(list(args.profiles), cooldown_seconds=cooldown)
+                try:
+                    discover_hub().request(
+                        "/api/assistant/providers/fallbacks",
+                        {"fallbacks": res["fallbacks"], "cooldown_seconds": res["fallback_cooldown_seconds"]},
+                    )
+                except AttachError:
+                    pass
+                out = {"ok": True, **res}
+                if as_json:
+                    print(json.dumps(out, indent=2, ensure_ascii=False))
+                else:
+                    chain = " -> ".join(res["fallbacks"]) or "(none)"
+                    print(f"Fallbacks set: {chain} (cooldown={res['fallback_cooldown_seconds']:g}s).")
+                return 0
+            if fb_action == "clear":
+                res = store.clear_fallbacks()
+                try:
+                    discover_hub().request("/api/assistant/providers/fallbacks", {"clear": True})
+                except AttachError:
+                    pass
+                out = {"ok": True, **res}
+                if as_json:
+                    print(json.dumps(out, indent=2, ensure_ascii=False))
+                else:
+                    print("Cleared fallback model chain.")
+                return 0
+            print(f"Unknown fallback action {fb_action!r}", file=sys.stderr)
+            return 2
     except asst_providers.ProviderError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
         return 1
@@ -2330,6 +2415,40 @@ def cmd_cron(args: argparse.Namespace) -> int:
         return 1 if res.get("blocked") else 0
 
     if action == "budget":
+        unlim_flag = bool(getattr(args, "unlimited", False))
+        reset_flag = bool(getattr(args, "reset_defaults", False))
+        set_turns = getattr(args, "set_turns", None)
+        set_runs = getattr(args, "set_runs", None)
+        set_cost = getattr(args, "set_cost", None)
+        if unlim_flag and reset_flag:
+            msg = "Cannot pass both --unlimited and --reset-defaults."
+            print(json.dumps({"ok": False, "error": msg}) if as_json else msg, file=sys.stderr)
+            return 2
+        has_mutation = (
+            unlim_flag
+            or reset_flag
+            or set_turns is not None
+            or set_runs is not None
+            or set_cost is not None
+        )
+        if has_mutation:
+            kwargs: dict[str, Any] = {}
+            if reset_flag:
+                kwargs["reset_defaults"] = True
+            elif unlim_flag:
+                kwargs["unlimited"] = True
+            if set_turns is not None:
+                kwargs["daily_max_turns"] = set_turns
+            if set_runs is not None:
+                kwargs["daily_max_runs"] = set_runs
+            if set_cost is not None:
+                kwargs["daily_max_cost_usd"] = set_cost
+            try:
+                budget_mod.update_budget_config(**kwargs)
+            except ValueError as exc:
+                msg = f"Invalid budget setting: {exc}"
+                print(json.dumps({"ok": False, "error": msg}) if as_json else msg, file=sys.stderr)
+                return 2
         client = _try_hub()
         if client is not None:
             try:
@@ -2341,12 +2460,7 @@ def cmd_cron(args: argparse.Namespace) -> int:
         if as_json:
             print(json.dumps(data, indent=2, ensure_ascii=False))
             return 0
-        flag = " [TRIPPED]" if data.get("tripped") else (" [WIND-DOWN]" if data.get("wind_down") else "")
-        print(f"Autonomous budget ({data.get('day')}){flag}")
-        print(f"  Cost:  ${float(data.get('cost_usd') or 0):.4f} / ${float(data.get('daily_max_cost_usd') or 0):.2f}")
-        print(f"  Turns: {data.get('turns', 0)} / {data.get('daily_max_turns', 0)}")
-        print(f"  Runs:  {data.get('runs', 0)} / {data.get('daily_max_runs', 0)} "
-              f"(blocked: {data.get('blocked_runs', 0)})")
+        print(budget_mod.format_summary(data))
         if data.get("trip_reason"):
             print(f"  Reason: {data['trip_reason']}")
         elif data.get("wind_down") and data.get("wind_down_by"):
@@ -3107,7 +3221,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
-    parser.add_argument("--version", action="version", version=f"freehand {__version__}")
+    parser.add_argument("--version", action="version", version=f"ray {RAY_VERSION} (freehand {__version__})")
     parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK without the interactive UI; "
                         "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
     parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line on stdout "
@@ -3270,6 +3384,17 @@ def main(argv: list[str] | None = None) -> int:
     gp.add_argument("--reload", action="store_true", help="hot-reload running Hub gateway")
     gp.add_argument("--json", action="store_true")
     gp = g.add_parser("reload", help="hot-reload gateway adapters on the running Hub without restart")
+    gp.add_argument("--json", action="store_true")
+    gp = g.add_parser("secret-card", help="send a Feishu password-masked secret-input Card 2.0 form")
+    gp.add_argument(
+        "--kind",
+        default="provider",
+        choices=["provider", "provider-key", "provider_key", "channel"],
+        help="secret card scope",
+    )
+    gp.add_argument("--target", default="", help="provider profile name or channel platform")
+    gp.add_argument("--chat", default="", help="override Feishu chat_id (defaults to paired owner DM)")
+    gp.add_argument("--note", default="", help="optional context note shown inside the card")
     gp.add_argument("--json", action="store_true")
     gp = g.add_parser("send", help="send a message through the local loopback adapter")
     gp.add_argument("text")
@@ -3462,6 +3587,17 @@ def main(argv: list[str] | None = None) -> int:
     pvp = pv.add_parser("remove", help="remove a configured provider profile")
     pvp.add_argument("name")
     pvp.add_argument("--json", action="store_true")
+    pvp = pv.add_parser("fallback", help="inspect or configure ordered automatic fallback profiles")
+    pvp.add_argument("--json", action="store_true")
+    fb_sub = pvp.add_subparsers(dest="fb_action")
+    fb_ls = fb_sub.add_parser("list", help="list configured fallback chain and active degraded state")
+    fb_ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    fb_set = fb_sub.add_parser("set", help="set ordered fallback profile chain")
+    fb_set.add_argument("profiles", nargs="+")
+    fb_set.add_argument("--cooldown", type=float, default=None, help="degraded primary cooldown in seconds")
+    fb_set.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    fb_clr = fb_sub.add_parser("clear", help="clear fallback model chain")
+    fb_clr.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p = sub.add_parser("auth", help="manage interactive subscription CLI and API-key authentication")
     p.set_defaults(func=cmd_auth)
     au = p.add_subparsers(dest="action")
@@ -3541,7 +3677,12 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--wait", action="store_true")
     cp.add_argument("--timeout", type=float, default=120.0)
     cp.add_argument("--json", action="store_true")
-    cp = cr.add_parser("budget", help="show daily autonomous budget usage and limits")
+    cp = cr.add_parser("budget", help="show or update daily autonomous budget usage and limits")
+    cp.add_argument("--unlimited", action="store_true", help="disable all daily autonomous budget caps")
+    cp.add_argument("--reset-defaults", action="store_true", help="restore default daily autonomous budget caps")
+    cp.add_argument("--set-turns", default=None, metavar="N|unlimited", help="set daily max turns or unlimited")
+    cp.add_argument("--set-runs", default=None, metavar="N|unlimited", help="set daily max runs or unlimited")
+    cp.add_argument("--set-cost", default=None, metavar="X|unlimited", help="set daily max USD cost or unlimited")
     cp.add_argument("--json", action="store_true")
     cp = cr.add_parser("install-reflection", help="create paused-by-default daily and weekly reflection schedules")
     cp.add_argument("--json", action="store_true")

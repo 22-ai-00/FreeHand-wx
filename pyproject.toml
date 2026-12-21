@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 # Standalone living assistant & minimalist agent harness built on the single-bash philosophy.
 name = "freehand-ai"
-dynamic = ["version"]
+version = "0.2.0"
 description = "Ray (文鳐): an always-on, self-evolving local personal AI assistant built from first principles."
 readme = "README.md"
 license = "MIT"
@@ -50,9 +50,6 @@ channels = ["lark-oapi>=1.4", "websockets>=13"]
 all = ["lark-oapi>=1.4", "websockets>=13"]
 copilot = ["microsoft-copilot-sdk==2.0.6; python_version >= '3.11'"]
 vertex = ["google-auth[requests]>=2,<3"]
-
-[tool.setuptools.dynamic]
-version = { attr = "freehand.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

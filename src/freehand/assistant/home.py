@@ -158,40 +158,59 @@ Turn repeated wins and observed human/project patterns into compounding capabili
 """,
     "self-config": """---
 name: self-config
-description: Configure and hot-reload model providers and messaging channels conversationally without restarts.
+description: Configure models, fallbacks, unlimited budgets, channels, and Feishu secret cards without restarts.
 ---
 
 # Conversational Self-Configuration
 
-When the owner shares a model endpoint/key or asks to connect a messaging channel (Feishu, Telegram, Discord,
-Slack, DingTalk, Email), configure it directly through the CLI — never echo raw secrets back or commit them.
+When the owner asks to change models, fallback chains, autonomous budgets, or messaging channels (Feishu,
+Telegram, Discord, Slack, DingTalk, Email), configure them directly via CLI — never echo raw secrets back
+or commit them.
 
-1. **Model providers & coding-tool subscriptions (`~/.ray-fh/providers.json`, `0600`)**:
-   - Discover existing logins/CLIs/proxies: `freehand provider detect --json`
+1. **Model providers, subscriptions & fallback chain (`~/.ray-fh/providers.json`, `0600`)**:
+   - Discover existing logins/CLIs/proxies: `ray provider detect --json`
    - Add a preset or custom endpoint (pass secrets via stdin, NEVER as argv):
-     `printf '%s' "$KEY" | freehand provider add <name> --protocol openai-chat --base-url <url>`
+     `printf '%s' "$KEY" | ray provider add <name> --protocol openai-chat --base-url <url>`
      `  --model <m> --api-key-stdin --use --json`
-   - Or reference an env var: `freehand provider add grok --preset grok --api-key-env XAI_API_KEY --use --json`
-   - Interactive setup & binding (Hermes-style): `freehand auth status|login|logout <provider>`,
-     `freehand model` (or `--provider agy --model gemini-4-neon --effort low --engine parked-mcp`),
-     and `freehand setup [model|channels|daemon]`.
-   - Or switch to a local coding-tool subscription bridge (zero API key; uses the tool's own login):
-     presets are `agy-sub` (default `engine=parked-mcp` persistent ACP + loopback MCP; `engine=replay` opt-in),
-     `codex-sub`, `claude-sub`, `grok-sub`, `cursor-sub`, `dsh-sub`, and `copilot-acp`.
-     Friendly aliases work too (`agy`, `antigravity`, `codex`, `claude`, `grok`, `cursor`, `dsh`, `copilot`).
-     Example: `freehand provider add local-agy --preset agy-sub --model gemini-4-neon`
-     `  --effort low --engine parked-mcp --use --json`
-     or `freehand provider add local-codex --preset codex-sub --use --json`.
-   - Test & hot-switch: `freehand provider test <name> --json` and
-     `freehand provider use <name> [--model <m>] [--effort <e>] [--engine parked-mcp|replay] --json`
-2. **Messaging channels (`~/.ray-fh/channels.json`, `0600`) & live hot-reload**:
-   - Add/update a channel and reload without restarting the daemon:
-     `printf '%s' "$SECRET" | freehand gateway add-channel <platform> --env-ref ...`
+   - Or reference an env var: `ray provider add grok --preset grok --api-key-env XAI_API_KEY --use --json`
+   - Interactive setup & binding (Hermes-style): `ray auth status|login|logout <provider>`,
+     `ray model` (or `--provider agy --model gemini-4-neon --effort low --engine parked-mcp`),
+     and `ray setup [model|channels|daemon]`.
+   - Local coding-tool subscription bridges (zero API key): `agy-sub` (default `engine=parked-mcp`),
+     `codex-sub`, `claude-sub`, `grok-sub`, `cursor-sub`, `dsh-sub`, and `copilot-acp`
+     (aliases: `agy`, `codex`, `claude`, `grok`, `cursor`, `dsh`, `copilot`).
+   - Test & hot-switch: `ray provider test <name> --json` and
+     `ray provider use <name> [--model <m>] [--effort <e>] [--engine parked-mcp|replay] --json`
+   - Automatic fallback chain (takes effect immediately; cooldown defaults to 180s):
+     `ray provider fallback` · `ray provider fallback set <p1> [p2 ...] [--cooldown 180]` ·
+     `ray provider fallback clear`
+
+2. **Autonomous budget & unlimited mode (`~/.ray-fh/assistant.json`)**:
+   - Inspect: `ray cron budget --json`
+   - Unlimited mode: `ray cron budget --unlimited` (or per-axis `--set-turns unlimited`, `--set-runs unlimited`,
+     `--set-cost unlimited`; accepts `unlimited|none|off|inf|∞|-1`; `0` still blocks immediately)
+   - Set numeric limits or reset defaults:
+     `ray cron budget --set-turns 200 --set-runs 100 --set-cost 5.0` · `ray cron budget --reset-defaults`
+
+3. **Messaging channels (`~/.ray-fh/channels.json`, `0600`) & live hot-reload**:
+   - Add/update a channel and reload without restarting:
+     `printf '%s' "$SECRET" | ray gateway add-channel <platform> --env-ref ...`
      `  --secret-stdin <key> --reload --json`
-   - Remove or reload: `freehand gateway remove-channel <platform> --reload --json` / `freehand gateway reload --json`
-   - Pair owner accounts with `freehand gateway allow <platform> <user_id>` or `freehand gateway approve <CODE>`.
-3. **Never leak secrets**: mask keys in replies, never write tokens to `MEMORY.md`/`MAP.md`/Git, and remember
-   `providers.json` and `channels.json` are always gitignored at mode `0600`.
+   - Remove or reload: `ray gateway remove-channel <platform> --reload --json` / `ray gateway reload --json`
+   - Pair owner accounts with `ray gateway allow <platform> <user_id>` or `ray gateway approve <CODE>`.
+
+4. **Feishu password-masked secret cards (NEVER ask for plaintext keys in chat)**:
+   - Whenever a secret, API key, or channel token is needed over Feishu, proactively send an interactive
+     password-masked Card 2.0 form instead of asking the owner to paste plaintext in chat:
+     - New/update provider profile:
+       `ray gateway secret-card --kind provider [--target <name>] [--note '...'] --json`
+     - Rotate an existing provider API key:
+       `ray gateway secret-card --kind provider-key --target <name> [--note '...'] --json`
+     - Update channel credentials/token (triggers non-blocking reload):
+       `ray gateway secret-card --kind channel --target <platform> [--note '...'] --json`
+   - Submissions are owner-only, single-use nonce (15 min TTL), written directly to `0600` config, and the
+     form card is immediately destroyed upon save or cancel.
+   - Never leak secrets: mask keys in replies, never write tokens to `MEMORY.md`/`MAP.md`/Git.
 """,
 }
 
@@ -1129,10 +1148,10 @@ class AssistantHome:
             f"- `{rsi_cli_cmd} run \"<hypothesis>\" [--mode auto|confirm] [--eval-cmd \"...\"] [--json]` "
             "(code-level self-evolution in isolated worktree; `/veto-code` reverts)",
             f"- `{rsi_cli_cmd} list|show|verify|promote|reject|veto|status ... [--json]`",
-            f"- `{p_cli_cmd} detect|list|add|test|use|remove ... [--json]` "
-            "(use `--api-key-stdin`; hot-switches live session)",
-            f"- `{g_cli_cmd} add-channel|remove-channel|reload ... [--json]` "
-            "(use `--secret-stdin`; live hot-reload without restart)",
+            f"- `{p_cli_cmd} detect|list|add|test|use|remove|fallback ... [--json]` "
+            "(use `--api-key-stdin`; hot-switches live session; fallback chain auto-recovers)",
+            f"- `{g_cli_cmd} add-channel|remove-channel|reload|secret-card ... [--json]` "
+            "(use `--secret-stdin` or Feishu `secret-card`; never ask for plaintext keys in chat)",
         ]
         for label, path, limit in (
             ("SELF.md", self.self_path, max_file_chars),

@@ -415,15 +415,21 @@ def run_reflection(
     if provider:
         overrides["provider"] = str(provider).strip()
     probe_cfg = session.new_config(home.root, interactive=False, overrides=overrides or None)
-    default_turns = min(DEFAULT_REFLECTION_MAX_TURNS, int(acq["remaining_turns"]))
+    rem_turns = acq["remaining_turns"]
+    default_turns = (
+        DEFAULT_REFLECTION_MAX_TURNS
+        if rem_turns is None
+        else min(DEFAULT_REFLECTION_MAX_TURNS, int(rem_turns))
+    )
     eff_turns, eff_cost = budget_mod.per_run_limits(
-        float(acq["remaining_cost_usd"]),
-        int(acq["remaining_turns"]),
+        acq["remaining_cost_usd"],
+        rem_turns,
         requested_max_turns=max_turns if max_turns is not None else default_turns,
         requested_max_cost_usd=max_cost_usd,
         session_cfg=probe_cfg,
     )
-    overrides["max_turns"] = eff_turns
+    if eff_turns is not None:
+        overrides["max_turns"] = eff_turns
     if eff_cost is not None:
         overrides["max_cost_usd"] = eff_cost
 

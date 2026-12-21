@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, session, ui
+from freehand.assistant import home as assistant_home
 from freehand.assistant import lifecycle as assistant_lifecycle
+from freehand.assistant import providers as asst_providers
 from freehand.runtime import imagefiles
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -304,8 +306,20 @@ said_item = ui.said_item
 
 
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path) -> None:
+    def __init__(
+        self,
+        session_dir: Path,
+        cwd: Path,
+        *,
+        fallback_state: asst_providers.FallbackState | None = None,
+        provider_store: asst_providers.ProviderStore | None = None,
+        bridge_info_fn: Callable[[], tuple[str, str]] | None = None,
+    ) -> None:
         self.dir, self.cwd = session_dir, cwd
+        self._fallback_state = fallback_state or asst_providers.FallbackState()
+        self._provider_store_ref = provider_store
+        self._bridge_info_fn = bridge_info_fn
+        self._pre_turn_failover_notice: str = ""
         self.history_index = HistoryIndex()
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -629,6 +643,77 @@ class Controller:
         decoder_pos = [0]
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
+    @property
+    def _primary_degraded_until(self) -> float:
+        return self._fallback_state.primary_degraded_until
+
+    @_primary_degraded_until.setter
+    def _primary_degraded_until(self, value: float) -> None:
+        self._fallback_state.primary_degraded_until = value
+
+    @property
+    def _active_fallback_name(self) -> str:
+        return self._fallback_state.active_fallback_name
+
+    @_active_fallback_name.setter
+    def _active_fallback_name(self, value: str) -> None:
+        self._fallback_state.active_fallback_name = value
+
+    @property
+    def _last_failover_reason(self) -> str:
+        return self._fallback_state.last_failover_reason
+
+    @_last_failover_reason.setter
+    def _last_failover_reason(self, value: str) -> None:
+        self._fallback_state.last_failover_reason = value
+
+    def clear_fallback_state(self) -> None:
+        self._fallback_state.clear()
+        self._pre_turn_failover_notice = ""
+
+    def _provider_store(self) -> asst_providers.ProviderStore:
+        return self._provider_store_ref or asst_providers.ProviderStore()
+
+    def _bridge_credentials(self) -> tuple[str, str]:
+        if self._bridge_info_fn is not None:
+            return self._bridge_info_fn()
+        return "", ""
+
+    def _failover_plan(self) -> tuple[str, list[str], float, bool] | None:
+        if os.environ.get("FREEHAND_API_BASE"):
+            return None
+        try:
+            fb_cfg = self._provider_store().get_fallback_config()
+        except Exception:  # noqa: BLE001
+            return None
+        primary = str(fb_cfg.get("active") or "").strip()
+        fallbacks = [p for p in (fb_cfg.get("fallbacks") or []) if p and p != primary]
+        if not primary or not fallbacks:
+            return None
+        cur_prof = str(self.agent.cfg.get("profile_name") or "").strip()
+        if cur_prof not in {primary, *fallbacks}:
+            if cur_prof or not assistant_home.is_canonical_session(self.dir):
+                return None
+        cooldown_s = float(fb_cfg.get("fallback_cooldown_seconds", asst_providers.DEFAULT_FALLBACK_COOLDOWN_SECONDS))
+        was_degraded = self._fallback_state.was_primary_degraded(primary)
+        return primary, fallbacks, cooldown_s, was_degraded
+
+    def _ordered_candidates(self, primary: str, fallbacks: list[str], now: float) -> tuple[list[str], bool]:
+        if self._fallback_state.is_primary_degraded(primary, now=now):
+            healthy = [p for p in fallbacks if not self._fallback_state.is_degraded(p, now=now)]
+            degraded = [p for p in fallbacks if p not in healthy]
+            return healthy + degraded, False
+        return [primary, *fallbacks], self._fallback_state.was_primary_degraded(primary)
+
+    def _apply_profile_by_name(self, name: str) -> None:
+        bridge_url, bridge_token = self._bridge_credentials()
+        overrides = self._provider_store().profile_overrides_by_name(
+            name,
+            bridge_url=bridge_url,
+            bridge_token=bridge_token,
+        )
+        self._apply_provider_profile_now(overrides)
+
     # ---- turns ---------------------------------------------------------------------------------------------------- #
     def active_origin(self) -> dict[str, str] | None:
         """Return the gateway origin metadata for the currently running turn, if any."""
@@ -667,6 +752,52 @@ class Controller:
                 raise ControlError("The model is working on this session in another Freehand window or terminal. "
                                    "Your message stays in the input: send it once that turn is done.")
             problem = session.credentials_problem(self.agent.cfg)
+            plan = self._failover_plan()
+            if plan is not None:
+                primary, fallbacks, cooldown_s, _was_deg = plan
+                candidates, _probing = self._ordered_candidates(primary, fallbacks, time.time())
+                first_cand = candidates[0] if candidates else primary
+                if problem or first_cand != str(self.agent.cfg.get("profile_name") or ""):
+                    if problem and first_cand == primary:
+                        self._fallback_state.mark_failed(
+                            primary,
+                            primary_name=primary,
+                            cooldown_s=cooldown_s,
+                            reason=problem,
+                        )
+                        candidates = [p for p in fallbacks if p != primary]
+                    last_prob = problem
+                    for cand in candidates:
+                        try:
+                            if str(self.agent.cfg.get("profile_name") or "") != cand:
+                                self._apply_profile_by_name(cand)
+                        except Exception as exc:  # noqa: BLE001
+                            last_prob = asst_providers.redact_error_text(str(exc))
+                            self._fallback_state.mark_failed(
+                                cand,
+                                primary_name=primary,
+                                cooldown_s=cooldown_s,
+                                reason=last_prob,
+                            )
+                            continue
+                        last_prob = session.credentials_problem(self.agent.cfg)
+                        if not last_prob:
+                            if cand != primary:
+                                self._fallback_state.active_fallback_name = cand
+                                if problem:
+                                    self._pre_turn_failover_notice = (
+                                        f"⚠️ 主模型 {primary} 暂不可用，已自动降级到备用模型 {cand} 完成本次回复"
+                                    )
+                            problem = None
+                            break
+                        self._fallback_state.mark_failed(
+                            cand,
+                            primary_name=primary,
+                            cooldown_s=cooldown_s,
+                            reason=last_prob,
+                        )
+                    if problem and last_prob:
+                        problem = last_prob
             if problem:
                 raise ControlError(problem)
             self.invalidate_suggestion()
@@ -863,8 +994,96 @@ class Controller:
                 self.agent.save_transcript()
                 self.agent.save_meta()
 
+        plan = self._failover_plan()
+        failover_notice = self._pre_turn_failover_notice
+        self._pre_turn_failover_notice = ""
+        pre_items_len = len(self.agent.items)
+
+        def _exec_attempt(img_parts: list[dict[str, Any]]) -> tuple[str, str]:
+            if len(self.agent.items) == pre_items_len:
+                return self.agent.submit(text, img_parts, clear_cancel=False, on_cancel=stopped)
+            # User message is already in transcript.json; rerun run_turn() in place to avoid duplicating it.
+            with self.agent._session_lock():
+                try:
+                    self.agent._check_cancel()
+                    self.agent.meta["status"] = "running"
+                    self.agent.meta["finish_summary"] = None
+                    st_val, sum_val = self.agent.run_turn(interactive=True)
+                    if st_val == "done":
+                        st_val = "replied"
+                except (Cancelled, KeyboardInterrupt):
+                    stopped()
+                    raise
+                self.agent.meta["status"] = "idle" if st_val in ("replied", "done") else st_val
+                self.agent.meta["finish_summary"] = None if st_val in ("replied", "done") else sum_val
+                if st_val == "error":
+                    self.agent.journal("turn_end", status=st_val, summary=sum_val)
+                self.agent.save_meta()
+                return st_val, sum_val
+
+        img_parts = [p for p in parts if p]
+        status = "error"
+        summary = ""
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            if plan is None:
+                status, summary = self.agent.submit(text, img_parts, clear_cancel=False, on_cancel=stopped)
+            else:
+                primary, fallbacks, cooldown_s, _was_deg = plan
+                candidates, probing_primary = self._ordered_candidates(primary, fallbacks, time.time())
+                prev_active_fb = self._active_fallback_name
+                if not candidates:
+                    candidates = [primary]
+                for idx, cand in enumerate(candidates):
+                    if self.stopping or self.agent._cancel.is_set():
+                        raise Cancelled("stopped")
+                    last_exc: BaseException | None = None
+                    try:
+                        if str(self.agent.cfg.get("profile_name") or "") != cand:
+                            self._apply_profile_by_name(cand)
+                        status, summary = _exec_attempt(img_parts)
+                    except (Cancelled, KeyboardInterrupt, SessionBusy):
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        status, summary, last_exc = "error", repr(exc), exc
+                    if status in ("replied", "done"):
+                        if cand == primary and probing_primary:
+                            self._fallback_state.mark_recovered(primary)
+                            failover_notice = f"✅ 主模型 {primary} 已恢复"
+                            self.emit({
+                                "type": "model_recovered",
+                                "primary": primary,
+                                "notice": failover_notice,
+                            })
+                        elif cand != primary and (idx > 0 or (prev_active_fb and cand != prev_active_fb)
+                                                  or failover_notice):
+                            failover_notice = (
+                                f"⚠️ 主模型 {primary} 暂不可用，已自动降级到备用模型 {cand} 完成本次回复"
+                            )
+                            self.emit({
+                                "type": "model_failover",
+                                "primary": primary,
+                                "fallback": cand,
+                                "reason": self._last_failover_reason,
+                                "notice": failover_notice,
+                            })
+                        break
+                    eligible, short_reason = asst_providers.classify_failover_error(status, summary, last_exc)
+                    if (
+                        not eligible
+                        or idx + 1 >= len(candidates)
+                        or self.stopping
+                        or self.agent._cancel.is_set()
+                    ):
+                        break
+                    next_cand = candidates[idx + 1]
+                    self._fallback_state.mark_failed(
+                        cand,
+                        primary_name=primary,
+                        cooldown_s=cooldown_s,
+                        reason=short_reason,
+                        next_fallback=next_cand,
+                    )
+                    self._said = ""
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
             pending = self.agent.take_pending()
@@ -910,7 +1129,9 @@ class Controller:
         except Exception:  # noqa: BLE001  (memory/git bookkeeping must never break a completed turn)
             pass
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s, **({"source": turn_source} if turn_source else {})})
+                   "elapsed_s": elapsed_s,
+                   **({"failover_notice": failover_notice} if failover_notice else {}),
+                   **({"source": turn_source} if turn_source else {})})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if status in ("replied", "done") and not self.titling and session.auto_titles():
@@ -1306,17 +1527,15 @@ class Controller:
         if key == "progress_updates":
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled
+        if key == "model":
+            self.clear_fallback_state()
         if key in ("model", "reasoning_effort"):
             session.save_session_setting(self.agent.cfg, key, value)
         else:
             session.save_setting(key, value)
 
-    def apply_provider_profile(self, overrides: dict[str, Any]) -> dict[str, Any]:
-        """Hot-switch this session's provider protocol, endpoint, key env, and model without restarting."""
-        with self.lock:
-            if self.busy:
-                self._pending_profile = dict(overrides)
-                return {"deferred": True}
+    def _apply_provider_profile_now(self, overrides: dict[str, Any]) -> dict[str, Any]:
+        """Apply provider overrides immediately (used by both user switches and internal failover)."""
         self.suggestions.cancel()
         new_proto = str(overrides.get("provider") or self.agent.cfg.get("provider") or "openai-responses")
         prov = session.providers.get(new_proto)
@@ -1355,3 +1574,12 @@ class Controller:
         self.mine()
         self.emit({"type": "state", "state": self.state()})
         return {"deferred": False, "state": self.state()}
+
+    def apply_provider_profile(self, overrides: dict[str, Any]) -> dict[str, Any]:
+        """Hot-switch this session's provider protocol, endpoint, key env, and model without restarting."""
+        with self.lock:
+            if self.busy:
+                self._pending_profile = dict(overrides)
+                return {"deferred": True}
+        self.clear_fallback_state()
+        return self._apply_provider_profile_now(overrides)

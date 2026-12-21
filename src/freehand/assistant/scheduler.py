@@ -1475,8 +1475,8 @@ class SchedulerManager:
             overrides["provider"] = sched["provider"]
         session_cfg = session.new_config(cwd_path, interactive=True, overrides=overrides or None)
         eff_turns, eff_cost = budget_mod.per_run_limits(
-            float(acq["remaining_cost_usd"]),
-            int(acq["remaining_turns"]),
+            acq["remaining_cost_usd"],
+            acq["remaining_turns"],
             requested_max_turns=sched.get("max_turns"),
             requested_max_cost_usd=sched.get("max_cost_usd"),
             session_cfg=session_cfg,

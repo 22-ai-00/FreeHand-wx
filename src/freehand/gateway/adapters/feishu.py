@@ -14,6 +14,7 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import threading
@@ -38,6 +39,31 @@ MAX_NATIVE_TABLES = 5
 MAX_TABLE_COLUMNS = 50
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_IMAGES = 12
+SECRET_NONCE_MAX = 64
+SECRET_NONCE_TTL_S = 15 * 60.0
+SECRET_CARD_KINDS = ("provider", "provider_key", "channel")
+CHANNEL_SECRET_FIELDS: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
+    "telegram": (("bot_token", "Bot Token", True, "输入 Telegram Bot Token"),),
+    "discord": (("bot_token", "Bot Token", True, "输入 Discord Bot Token"),),
+    "feishu": (
+        ("app_id", "App ID", False, "cli_..."),
+        ("app_secret", "App Secret", True, "输入 Feishu App Secret"),
+    ),
+    "slack": (
+        ("app_token", "App Token (xapp-)", True, "xapp-..."),
+        ("bot_token", "Bot Token (xoxb-)", True, "xoxb-..."),
+    ),
+    "dingtalk": (
+        ("client_id", "Client ID", False, "输入 Client ID"),
+        ("client_secret", "Client Secret", True, "输入 Client Secret"),
+    ),
+    "email": (
+        ("imap_host", "IMAP Host", False, "imap.example.com"),
+        ("smtp_host", "SMTP Host", False, "smtp.example.com"),
+        ("address", "Email Address", False, "bot@example.com"),
+        ("password", "Email Password", True, "输入邮箱密码/授权码"),
+    ),
+}
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _MENTION_RE = re.compile(r"@_user_\d+\s*")
 _WS_LOOP_LOCK = threading.Lock()
@@ -575,6 +601,192 @@ def build_markdown_card(
     }
 
 
+def normalize_secret_kind(raw: str) -> str:
+    """Normalize secret card scope aliases to provider | provider_key | channel."""
+    key = str(raw or "").strip().lower().replace("-", "_")
+    if key == "provider":
+        return "provider"
+    if key in ("provider_key", "key"):
+        return "provider_key"
+    if key == "channel":
+        return "channel"
+    raise ValueError(f"Unsupported secret card kind {raw!r}; expected provider, provider-key, or channel.")
+
+
+def _input_element(
+    *,
+    name: str,
+    label: str,
+    placeholder: str,
+    input_type: str = "text",
+    required: bool = False,
+    default_value: str = "",
+) -> dict[str, Any]:
+    elem: dict[str, Any] = {
+        "tag": "input",
+        "name": name,
+        "input_type": input_type,
+        "required": bool(required),
+        "width": "fill",
+        "label": {"tag": "plain_text", "content": label},
+        "placeholder": {"tag": "plain_text", "content": placeholder},
+    }
+    if input_type == "password":
+        elem["show_icon"] = True
+    elif default_value:
+        elem["default_value"] = default_value
+    return elem
+
+
+def build_secret_input_card(
+    *,
+    nonce: str,
+    kind: str,
+    target: str = "",
+    defaults: dict[str, str] | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Build a Feishu Card JSON 2.0 password-masked form for secure credential entry."""
+    norm_kind = normalize_secret_kind(kind)
+    prefill = {str(k): str(v) for k, v in (defaults or {}).items() if v is not None}
+    form_elements: list[dict[str, Any]] = []
+
+    if norm_kind == "provider":
+        title = f"安全配置模型：{target}" if target else "安全配置模型 / Provider"
+        subtitle = "密文直写 ~/.ray-fh/providers.json (0600)"
+        form_elements.extend([
+            _input_element(
+                name="profile_name",
+                label="Profile 名称",
+                placeholder="例如 deepseek-flash",
+                required=True,
+                default_value=target or prefill.get("profile_name", ""),
+            ),
+            _input_element(
+                name="base_url",
+                label="API Base URL（更新已有配置可留空）",
+                placeholder="https://api.example.com/v1",
+                required=False,
+                default_value=prefill.get("base_url", ""),
+            ),
+            _input_element(
+                name="model",
+                label="默认模型名（可选）",
+                placeholder="deepseek-chat",
+                required=False,
+                default_value=prefill.get("model", ""),
+            ),
+            _input_element(
+                name="api_key",
+                label="API Key（密文）",
+                placeholder="sk-...",
+                input_type="password",
+                required=True,
+            ),
+            {
+                "tag": "select_static",
+                "name": "activate",
+                "placeholder": {"tag": "plain_text", "content": "保存后设为当前主模型"},
+                "initial_option": "true",
+                "options": [
+                    {"text": {"tag": "plain_text", "content": "保存并立即设为当前主模型"}, "value": "true"},
+                    {"text": {"tag": "plain_text", "content": "仅保存，暂不切换主模型"}, "value": "false"},
+                ],
+                "width": "fill",
+            },
+        ])
+    elif norm_kind == "provider_key":
+        title = f"更新密钥：{target}"
+        subtitle = "仅轮换 API Key，直写 0600 providers.json"
+        form_elements.append(
+            _input_element(
+                name="api_key",
+                label="新 API Key（密文）",
+                placeholder="sk-...",
+                input_type="password",
+                required=True,
+            )
+        )
+    else:
+        chan = str(target or "").strip().lower()
+        if chan not in CHANNEL_SECRET_FIELDS:
+            choices = ", ".join(sorted(CHANNEL_SECRET_FIELDS))
+            raise ValueError(f"Unsupported channel {target!r}; expected one of: {choices}.")
+        title = f"安全配置通道：{chan}"
+        subtitle = "密文直写 ~/.ray-fh/channels.json (0600) 并热重载"
+        fields = CHANNEL_SECRET_FIELDS[chan]
+        single_secret = sum(1 for _n, _l, is_sec, _p in fields if is_sec) == 1
+        for fname, label, is_sec, placeholder in fields:
+            form_elements.append(
+                _input_element(
+                    name=fname,
+                    label=label,
+                    placeholder=placeholder,
+                    input_type="password" if is_sec else "text",
+                    required=bool(is_sec and single_secret),
+                    default_value="" if is_sec else prefill.get(fname, ""),
+                )
+            )
+
+    submit_val = {"ray_action": "secret_submit", "nonce": nonce, "kind": norm_kind, "target": target}
+    cancel_val = {"ray_action": "secret_cancel", "nonce": nonce, "kind": norm_kind, "target": target}
+    form_elements.append({
+        "tag": "button",
+        "name": "secret_submit_btn",
+        "text": {"tag": "plain_text", "content": "🔒 安全保存"},
+        "type": "primary",
+        "action_type": "form_submit",
+        "form_action_type": "submit",
+        "value": submit_val,
+        "behaviors": [{"type": "callback", "value": submit_val}],
+    })
+
+    intro_lines = []
+    if note.strip():
+        intro_lines.append(note.strip())
+    intro_lines.append("🔒 密文输入直写本机 `0600` 配置，不进入聊天记录、记忆库与模型上下文；卡片 15 分钟内单次有效。")
+
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {
+            "template": "blue",
+            "title": {"tag": "plain_text", "content": title},
+            "subtitle": {"tag": "plain_text", "content": subtitle},
+        },
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": "\n".join(intro_lines)},
+                {"tag": "form", "name": "ray_secret_form", "elements": form_elements},
+                {
+                    "tag": "button",
+                    "name": "secret_cancel_btn",
+                    "text": {"tag": "plain_text", "content": "取消"},
+                    "type": "default",
+                    "value": cancel_val,
+                    "behaviors": [{"type": "callback", "value": cancel_val}],
+                },
+            ]
+        },
+    }
+
+
+def build_secret_result_card(title: str, lines: Sequence[str], *, template: str = "green") -> dict[str, Any]:
+    """Build a form-free Card JSON 2.0 replacement payload so submitted inputs are destroyed."""
+    body_text = "\n".join(str(ln) for ln in lines if str(ln).strip())
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {
+            "template": template,
+            "title": {"tag": "plain_text", "content": title},
+        },
+        "body": {
+            "elements": [{"tag": "markdown", "content": body_text}],
+        },
+    }
+
+
 class FeishuApiError(RuntimeError):
     """Raised when a Feishu Open Platform HTTP or WebSocket negotiation call fails."""
 
@@ -798,6 +1010,11 @@ class FeishuAdapter(PlatformAdapter):
         client: Any = None,
         lark_module: Any = None,
         opener: Any = None,
+        owner_checker: Callable[[str], bool] | None = None,
+        provider_store: Any = None,
+        channel_store: Any = None,
+        on_provider_activate: Callable[[str], Any] | None = None,
+        on_channel_reload: Callable[[], Any] | None = None,
     ) -> None:
         self.config = dict(config or {})
         self.app_id = resolve_secret(self.config, "app_id", "app_id_env")
@@ -809,6 +1026,12 @@ class FeishuAdapter(PlatformAdapter):
         self._client = client
         self._lark = lark_module
         self._opener = opener or net.urlopen
+        self._owner_checker = owner_checker
+        self._provider_store = provider_store
+        self._channel_store = channel_store
+        self._on_provider_activate = on_provider_activate
+        self._on_channel_reload = on_channel_reload
+        self._secret_nonces: dict[str, dict[str, Any]] = {}
         self._tenant_token: str = ""
         self._tenant_token_expires_at: float = 0.0
         self._bot_info: dict[str, Any] = {}
@@ -819,6 +1042,347 @@ class FeishuAdapter(PlatformAdapter):
         self._progress_ids: dict[str, list[str]] = {}
         self._deleted_ids: list[str] = []
         self._lock = threading.Lock()
+
+    def bind_secret_context(
+        self,
+        *,
+        owner_checker: Callable[[str], bool] | None = None,
+        provider_store: Any = None,
+        channel_store: Any = None,
+        on_provider_activate: Callable[[str], Any] | None = None,
+        on_channel_reload: Callable[[], Any] | None = None,
+    ) -> None:
+        """Attach owner-gate, secret stores, and hot-reload callbacks for card actions."""
+        if owner_checker is not None and self._owner_checker is None:
+            self._owner_checker = owner_checker
+        if provider_store is not None and self._provider_store is None:
+            self._provider_store = provider_store
+        if channel_store is not None and self._channel_store is None:
+            self._channel_store = channel_store
+        if on_provider_activate is not None and self._on_provider_activate is None:
+            self._on_provider_activate = on_provider_activate
+        if on_channel_reload is not None and self._on_channel_reload is None:
+            self._on_channel_reload = on_channel_reload
+
+    def _prune_secret_nonces_locked(self, now: float) -> None:
+        expired = [k for k, v in self._secret_nonces.items() if float(v.get("expires_at") or 0.0) <= now]
+        for k in expired:
+            self._secret_nonces.pop(k, None)
+
+    def _is_authorized_owner(self, open_id: str) -> bool:
+        clean = str(open_id or "").strip()
+        if not clean:
+            return False
+        if self._owner_checker is not None:
+            return bool(self._owner_checker(clean))
+        if self._channel_store is not None:
+            return bool(self._channel_store.is_owner("feishu", clean))
+        return False
+
+    def _prefill_defaults(self, kind: str, target: str) -> dict[str, str]:
+        defaults: dict[str, str] = {}
+        if kind == "provider" and target and self._provider_store is not None:
+            try:
+                prof = self._provider_store.get_profile(target, include_secret=False)
+                defaults["profile_name"] = str(prof.get("name") or target)
+                defaults["base_url"] = str(prof.get("api_base") or "")
+                defaults["model"] = str(prof.get("model") or "")
+            except Exception:  # noqa: BLE001
+                defaults["profile_name"] = target
+        elif kind == "channel" and target and self._channel_store is not None:
+            cfg = self._channel_store.adapter_config(target)
+            for fname, _label, is_sec, _ph in CHANNEL_SECRET_FIELDS.get(target, ()):
+                if not is_sec and cfg.get(fname):
+                    defaults[fname] = str(cfg[fname])
+        return defaults
+
+    def send_secret_card(
+        self,
+        *,
+        chat_id: str,
+        owner_open_id: str = "",
+        kind: str = "provider",
+        target: str = "",
+        note: str = "",
+        reply_to: str | None = None,
+        ttl_s: float = SECRET_NONCE_TTL_S,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Register a single-use nonce and send a password-masked Card JSON 2.0 form."""
+        norm_kind = normalize_secret_kind(kind)
+        clean_chat = str(chat_id or "").strip()
+        if not clean_chat:
+            raise ValueError("Feishu secret card requires a target chat_id.")
+        clean_target = str(target or "").strip()
+        if norm_kind == "provider_key":
+            if self._provider_store is None:
+                from freehand.assistant.providers import ProviderStore
+                pstore = ProviderStore()
+            else:
+                pstore = self._provider_store
+            if not clean_target:
+                clean_target = str(pstore.readonly_summary().get("active") or "").strip()
+            if not clean_target:
+                raise ValueError("Specify a provider profile name for provider-key secret card.")
+            pstore.get_profile(clean_target, include_secret=False)
+        elif norm_kind == "channel":
+            clean_target = clean_target.lower()
+            if clean_target not in CHANNEL_SECRET_FIELDS:
+                choices = ", ".join(sorted(CHANNEL_SECRET_FIELDS))
+                raise ValueError(f"Unsupported channel {target!r}; expected one of: {choices}.")
+
+        ts = time.time() if now is None else float(now)
+        nonce = secrets.token_urlsafe(24)
+        defaults = self._prefill_defaults(norm_kind, clean_target)
+        card = build_secret_input_card(
+            nonce=nonce,
+            kind=norm_kind,
+            target=clean_target,
+            defaults=defaults,
+            note=note,
+        )
+        with self._lock:
+            self._prune_secret_nonces_locked(ts)
+            while len(self._secret_nonces) >= SECRET_NONCE_MAX:
+                oldest = min(self._secret_nonces.items(), key=lambda kv: float(kv[1].get("created_at") or 0.0))[0]
+                self._secret_nonces.pop(oldest, None)
+            self._secret_nonces[nonce] = {
+                "owner_open_id": str(owner_open_id or "").strip(),
+                "chat_id": clean_chat,
+                "kind": norm_kind,
+                "target": clean_target,
+                "created_at": ts,
+                "expires_at": ts + max(1.0, float(ttl_s)),
+            }
+        mid = self._deliver_raw(clean_chat, "interactive", card, reply_to)
+        if not mid:
+            with self._lock:
+                self._secret_nonces.pop(nonce, None)
+            raise FeishuApiError("Failed to deliver Feishu secret-input card.")
+        return {
+            "ok": True,
+            "platform": "feishu",
+            "chat_id": clean_chat,
+            "kind": norm_kind,
+            "target": clean_target,
+            "message_id": mid,
+            "expires_in_s": int(max(1.0, float(ttl_s))),
+        }
+
+    def _trigger_bg(self, fn: Callable[..., Any] | None, *args: Any) -> None:
+        if fn is None:
+            return
+        threading.Thread(
+            target=self._run_bg_safe,
+            args=(fn, args),
+            name="freehand-feishu-secret-hook",
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _run_bg_safe(fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
+        try:
+            fn(*args)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu secret card post-save hook failed: %s", type(exc).__name__)
+
+    def handle_card_action_dict(self, event_dict: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
+        """Handle Feishu card.action.trigger payload with owner-only gate and zero secret logging."""
+        inner = event_dict.get("event") if isinstance(event_dict.get("event"), dict) else event_dict
+        operator = inner.get("operator") if isinstance(inner.get("operator"), dict) else {}
+        context = inner.get("context") if isinstance(inner.get("context"), dict) else {}
+        action = inner.get("action") if isinstance(inner.get("action"), dict) else {}
+        operator_id = str(operator.get("open_id") or "").strip()
+        open_chat_id = str(context.get("open_chat_id") or "").strip()
+
+        # Owner-only gate MUST run before inspecting or consuming any nonce.
+        if not self._is_authorized_owner(operator_id):
+            return {"toast": {"type": "error", "content": "仅已配对的主人可操作此安全录入卡片"}}
+
+        value = action.get("value") if isinstance(action.get("value"), dict) else {}
+        ray_action = str(value.get("ray_action") or "").strip()
+        nonce = str(value.get("nonce") or "").strip()
+        if ray_action not in ("secret_submit", "secret_cancel") or not nonce:
+            return {"toast": {"type": "error", "content": "无效的安全卡片操作"}}
+
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_secret_nonces_locked(ts)
+            entry = self._secret_nonces.get(nonce)
+            if entry is None:
+                return {"toast": {"type": "error", "content": "卡片已过期或已使用，请重新发送 /secret"}}
+            bound_owner = str(entry.get("owner_open_id") or "").strip()
+            bound_chat = str(entry.get("chat_id") or "").strip()
+            if bound_owner and operator_id != bound_owner:
+                return {"toast": {"type": "error", "content": "仅卡片发起人可提交此安全录入卡片"}}
+            if open_chat_id and bound_chat and open_chat_id != bound_chat:
+                return {"toast": {"type": "error", "content": "卡片会话不匹配，操作已拒绝"}}
+            if ray_action == "secret_cancel":
+                self._secret_nonces.pop(nonce, None)
+                return {
+                    "toast": {"type": "info", "content": "已取消本次安全录入"},
+                    "card": {
+                        "type": "raw",
+                        "data": build_secret_result_card(
+                            "已取消安全录入",
+                            ["已取消本次安全录入"],
+                            template="grey",
+                        ),
+                    },
+                }
+            kind = str(entry.get("kind") or "")
+            target = str(entry.get("target") or "")
+
+        form_raw = action.get("form_value")
+        form = form_raw if isinstance(form_raw, dict) else {}
+        if kind == "provider":
+            prof_name = str(form.get("profile_name") or target).strip().lower()
+            api_key = str(form.get("api_key") or "").strip()
+            if not prof_name:
+                return {"toast": {"type": "warning", "content": "请填写 Profile 名称"}}
+            if not api_key:
+                return {"toast": {"type": "warning", "content": "请填写 API Key"}}
+        elif kind == "provider_key":
+            api_key = str(form.get("api_key") or "").strip()
+            if not api_key:
+                return {"toast": {"type": "warning", "content": "请填写新的 API Key"}}
+        elif kind == "channel":
+            fields = CHANNEL_SECRET_FIELDS.get(target, ())
+            has_any = any(str(form.get(fname) or "").strip() for fname, _lbl, _is_sec, _ph in fields)
+            has_secret = any(str(form.get(fname) or "").strip() for fname, _lbl, is_sec, _ph in fields if is_sec)
+            if not has_any or not has_secret:
+                return {"toast": {"type": "warning", "content": "请至少填写一项密钥/Token"}}
+        else:
+            return {"toast": {"type": "error", "content": "不支持的录入类型"}}
+
+        with self._lock:
+            self._prune_secret_nonces_locked(ts)
+            consumed = self._secret_nonces.pop(nonce, None)
+            if consumed is None:
+                return {"toast": {"type": "error", "content": "卡片已过期或已使用，请重新发送 /secret"}}
+
+        try:
+            saved_label, masked_label = self._persist_secret_submission(kind, target, form)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu secret card save failed: kind=%s err=%s", kind, type(exc).__name__)
+            return {
+                "toast": {"type": "error", "content": f"保存失败 ({type(exc).__name__})"},
+                "card": {
+                    "type": "raw",
+                    "data": build_secret_result_card(
+                        "安全保存失败",
+                        ["未能写入本机配置，请检查输入格式后重新发送 `/secret`。"],
+                        template="red",
+                    ),
+                },
+            }
+
+        card = build_secret_result_card(
+            "安全保存成功",
+            [
+                f"✅ 已安全保存：{saved_label} ({masked_label})",
+                "密钥未进入聊天记录与记忆库",
+            ],
+            template="green",
+        )
+        return {
+            "toast": {"type": "success", "content": f"已安全保存 {saved_label}"},
+            "card": {"type": "raw", "data": card},
+        }
+
+    def _persist_secret_submission(self, kind: str, target: str, form: dict[str, Any]) -> tuple[str, str]:
+        from freehand.assistant import providers as asst_providers
+        from freehand.gateway.security import ChannelStore
+
+        if kind in ("provider", "provider_key"):
+            pstore = self._provider_store or asst_providers.ProviderStore()
+            if kind == "provider_key":
+                api_key = str(form.get("api_key") or "").strip()
+                prev = pstore.get_profile(target, include_secret=True)
+                saved = pstore.add_profile(
+                    prev["name"],
+                    preset=str(prev.get("preset") or ""),
+                    protocol=str(prev.get("protocol") or ""),
+                    api_base=str(prev.get("api_base") or ""),
+                    model=str(prev.get("model") or ""),
+                    models=list(prev.get("models") or []),
+                    api_key=api_key,
+                    api_key_env=str(prev.get("api_key_env") or ""),
+                    auth=str(prev.get("auth") or ""),
+                    effort=str(prev.get("effort") or ""),
+                    engine=str(prev.get("engine") or ""),
+                    activate=bool(prev.get("active")),
+                )
+                if saved.get("active"):
+                    self._trigger_bg(self._on_provider_activate, saved["name"])
+                return saved["name"], str(saved.get("api_key_masked") or asst_providers.mask_secret(api_key))
+
+            prof_name = str(form.get("profile_name") or target).strip().lower()
+            api_key = str(form.get("api_key") or "").strip()
+            base_url = str(form.get("base_url") or "").strip()
+            model = str(form.get("model") or "").strip()
+            activate_raw = str(form.get("activate") if form.get("activate") is not None else "true").strip().lower()
+            activate = activate_raw not in ("false", "0", "no", "off")
+            prev_raw: dict[str, Any] = {}
+            try:
+                prev_raw = pstore.get_profile(prof_name, include_secret=True)
+            except Exception:  # noqa: BLE001
+                prev_raw = {}
+            eff_proto = str(prev_raw.get("protocol") or "openai-chat")
+            eff_base = base_url or str(prev_raw.get("api_base") or "")
+            eff_model = model or str(prev_raw.get("model") or "")
+            saved = pstore.add_profile(
+                prof_name,
+                preset=str(prev_raw.get("preset") or ""),
+                protocol=eff_proto,
+                api_base=eff_base,
+                model=eff_model,
+                models=list(prev_raw.get("models") or []) or None,
+                api_key=api_key,
+                api_key_env=str(prev_raw.get("api_key_env") or ""),
+                auth=str(prev_raw.get("auth") or "api_key"),
+                effort=str(prev_raw.get("effort") or ""),
+                engine=str(prev_raw.get("engine") or ""),
+                activate=activate,
+            )
+            if activate:
+                self._trigger_bg(self._on_provider_activate, saved["name"])
+            return saved["name"], str(saved.get("api_key_masked") or asst_providers.mask_secret(api_key))
+
+        cstore = self._channel_store or ChannelStore()
+        cfg = cstore.adapter_config(target)
+        cfg["enabled"] = True
+        masked_parts: list[str] = []
+        for fname, _label, is_sec, _ph in CHANNEL_SECRET_FIELDS[target]:
+            val = str(form.get(fname) or "").strip()
+            if not val:
+                continue
+            cfg[fname] = val
+            if is_sec:
+                masked_parts.append(f"{fname}={asst_providers.mask_secret(val)}")
+        cstore.set_adapter_config(target, cfg)
+        self._trigger_bg(self._on_channel_reload)
+        return target, ", ".join(masked_parts) or "****"
+
+    def _on_card_action(self, raw_data: Any) -> Any:
+        try:
+            if isinstance(raw_data, dict):
+                payload = raw_data
+            else:
+                lark = self._load_lark()
+                payload = json.loads(lark.JSON.marshal(raw_data))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu card action parse failed: %s", type(exc).__name__)
+            resp_dict: dict[str, Any] = {"toast": {"type": "error", "content": "卡片回调解析失败"}}
+        else:
+            resp_dict = self.handle_card_action_dict(payload)
+        try:
+            from lark_oapi.event.callback.model.p2_card_action_trigger import (  # type: ignore[import-not-found]
+                P2CardActionTriggerResponse,
+            )
+            return P2CardActionTriggerResponse(resp_dict)
+        except ImportError:
+            return resp_dict
 
     def _base_url(self) -> str:
         if self._lark is not None:
@@ -1072,6 +1636,8 @@ class FeishuAdapter(PlatformAdapter):
             builder = builder.register_p2_im_message_reaction_created_v1(lambda _data: None)
         if hasattr(builder, "register_p2_im_message_reaction_deleted_v1"):
             builder = builder.register_p2_im_message_reaction_deleted_v1(lambda _data: None)
+        if hasattr(builder, "register_p2_card_action_trigger"):
+            builder = builder.register_p2_card_action_trigger(self._on_card_action)
         handler = builder.build()
         ws_mod = getattr(getattr(lark, "ws", None), "client", None)
         ws_probe = lark.ws.Client

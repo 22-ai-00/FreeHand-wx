@@ -732,8 +732,8 @@ class RsiManager:
                     )
                 raise RsiError(f"Autonomous budget exceeded: {acq['reason']}")
             budget_run_id = str(acq["run_id"])
-            rem_turns = int(acq["remaining_turns"])
-            rem_cost = float(acq["remaining_cost_usd"])
+            rem_turns: int | None = acq["remaining_turns"]
+            rem_cost: float | None = acq["remaining_cost_usd"]
         else:
             rem_turns = max_turns or 20
             rem_cost = max_cost_usd or 0.0
@@ -780,10 +780,15 @@ class RsiManager:
             interactive=(self.hub is not None),
             overrides={k: v for k, v in (("model", model), ("provider", provider)) if v} or None,
         )
+        req_turns = (
+            max_turns
+            if max_turns is not None
+            else (20 if rem_turns is None else min(20, int(rem_turns)))
+        )
         eff_turns, eff_cost = budget_mod.per_run_limits(
             rem_cost,
             rem_turns,
-            requested_max_turns=max_turns if max_turns is not None else min(20, rem_turns),
+            requested_max_turns=req_turns,
             requested_max_cost_usd=max_cost_usd,
             session_cfg=probe_cfg,
         )

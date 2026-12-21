@@ -35,8 +35,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from freehand import (__version__, attachments, connections, export, mcp, modelicons, session, ui, usercommands,
-                      workbench)
+from freehand import (RAY_VERSION, __version__, attachments, connections, export, mcp, modelicons, session, ui,
+                      usercommands, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, providers
@@ -249,13 +249,14 @@ class Hub:
         self.gateway: Any = None
         from freehand.assistant.budget import BudgetTracker
         from freehand.assistant.ideas import IdeaStore
-        from freehand.assistant.providers import ProviderStore
+        from freehand.assistant.providers import FallbackState, ProviderStore
         from freehand.assistant.rsi import RsiManager
         from freehand.assistant.scheduler import SchedulerManager
         from freehand.assistant.workers import WorkerManager
         self.budget = BudgetTracker()
         self.ideas = IdeaStore()
         self.providers = ProviderStore()
+        self.fallback_state = FallbackState()
         self.workers = WorkerManager(self)
         self.scheduler = SchedulerManager(self, budget=self.budget)
         self.rsi = RsiManager(self, budget=self.budget)
@@ -339,13 +340,22 @@ class Hub:
             return None
         return self.folder(data.get("cwd"))
 
+    def _bridge_info(self) -> tuple[str, str]:
+        return (f"{self.url}/api/bridge/v1", self.token) if self.url else ("", "")
+
     def controller(self, sid: str) -> Controller:
         with self.lock:
             if sid not in self.controllers:
                 d = session.sessions_dir() / sid
                 if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
-                self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
+                self.controllers[sid] = Controller(
+                    d,
+                    Path(session.info(d).get("cwd") or self.cwd),
+                    fallback_state=self.fallback_state,
+                    provider_store=self.providers,
+                    bridge_info_fn=self._bridge_info,
+                )
             return self.controllers[sid]
 
     def listed_sessions(self) -> list[dict[str, Any]]:
@@ -985,6 +995,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "status": "ok",
                 "version": __version__,
+                "ray_version": RAY_VERSION,
                 "build": hub.build,
                 "pid": os.getpid(),
                 "persistent": hub.persistent,
@@ -1046,6 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
             from freehand.assistant import providers as asst_providers
             summary = hub.providers.readonly_summary()
             payload: dict[str, Any] = dict(summary)
+            payload["fallback_state"] = hub.fallback_state.status()
             if query.get("detect") == "1":
                 payload["detected"] = asst_providers.detect_host_providers(probe_local=query.get("probe", "1") != "0")
             self.json(payload)
@@ -1581,6 +1593,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, str(exc)) from None
             hot_switched = False
             deferred = False
+            hub.fallback_state.clear()
             from freehand.assistant import home as assistant_home
             sid = assistant_home.get_canonical_session_id()
             ctrl = hub.controllers.get(sid) if sid else None
@@ -1592,6 +1605,26 @@ class Handler(BaseHTTPRequestHandler):
                 except ControlError as exc:
                     raise ApiError(409, str(exc)) from None
             return {"ok": True, "profile": profile, "hot_switched": hot_switched, "deferred": deferred}
+        if parts == ["api", "assistant", "providers", "fallbacks"]:
+            from freehand.assistant.providers import ProviderError, ProviderNotFoundError
+            try:
+                if data.get("clear") is True:
+                    res = hub.providers.clear_fallbacks()
+                    hub.fallback_state.clear()
+                else:
+                    raw_fb = data.get("fallbacks")
+                    if not isinstance(raw_fb, list):
+                        raise ProviderError("fallbacks must be a list of profile names.")
+                    cooldown = data.get("cooldown_seconds")
+                    res = hub.providers.set_fallbacks(
+                        [str(x) for x in raw_fb],
+                        cooldown_seconds=float(cooldown) if cooldown is not None else None,
+                    )
+            except ProviderNotFoundError as exc:
+                raise ApiError(404, str(exc), code="not_found") from None
+            except (ProviderError, ValueError, TypeError) as exc:
+                raise ApiError(400, str(exc)) from None
+            return {"ok": True, **res, "fallback_state": hub.fallback_state.status()}
         if parts == ["api", "assistant", "providers", "test"]:
             from freehand.assistant import providers as asst_providers
             from freehand.assistant.providers import ProviderError, ProviderNotFoundError
@@ -1673,6 +1706,21 @@ class Handler(BaseHTTPRequestHandler):
                 if hub.gateway is None:
                     raise ApiError(409, "Gateway is not active.", code="gateway_inactive")
                 return hub.gateway.reload()
+            if action == "secret-card" and len(parts) == 3:
+                if hub.gateway is None:
+                    raise ApiError(409, "Gateway is not active.", code="gateway_inactive")
+                try:
+                    return hub.gateway.send_secret_card(
+                        kind=str(data.get("kind") or "provider"),
+                        target=str(data.get("target") or ""),
+                        chat_id=str(data.get("chat_id") or data.get("chat") or ""),
+                        owner_open_id=str(data.get("owner_open_id") or ""),
+                        note=str(data.get("note") or ""),
+                    )
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from None
+                except Exception as exc:  # noqa: BLE001
+                    raise ApiError(409, str(exc), code="secret_card_failed") from None
             if parts[2:] == ["local", "inbound"]:
                 local = hub.gateway.local_adapter() if hub.gateway is not None else None
                 if local is None:

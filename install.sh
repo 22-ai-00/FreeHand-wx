@@ -5,13 +5,17 @@
 #   curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 #   wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 #
+# Install a pinned release tag or upgrade cleanly (never touches ~/.ray-fh):
+#   curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.0
+#   curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
+#
 # Local checkout:
 #   ./install.sh                  # installs with all channel extras ([all]: lark-oapi + websockets) by default
 #   ./install.sh --feishu         # Feishu WS only ([feishu])
 #   ./install.sh --no-channels    # core + Telegram + Email only (no extra deps)
 #   ./install.sh --editable       # editable install for local development
 #
-# Override the package source with FREEHAND_INSTALL_SPEC=<path-or-git-url>.
+# Override the package source with FREEHAND_INSTALL_SPEC=<path-or-git-url> or RAY_VERSION=<vX.Y.Z>.
 set -eu
 
 REPO_URL="git+https://github.com/22-ai-00/ray.git"
@@ -25,6 +29,8 @@ DRY_RUN=0
 RUN_SETUP=0
 NO_SETUP=0
 NO_AUTO_UV=0
+UPGRADE=0
+REQ_VERSION="${RAY_VERSION:-}"
 FROM_BACKUP=""
 
 usage() {
@@ -38,6 +44,8 @@ Options:
   --no-feishu           Alias for --no-channels
   --editable            Install a local checkout in editable mode
   --github              Install from GitHub instead of the current checkout
+  --version <vX.Y.Z>    Install a specific release tag (or set RAY_VERSION=<vX.Y.Z>)
+  --upgrade             Upgrade an existing uv tool install cleanly without touching ~/.ray-fh
   --setup               Run `ray setup` automatically after install
   --no-setup            Skip the post-install `ray setup` prompt/handoff
   --no-auto-uv          Fail instead of auto-installing uv when uv is missing
@@ -65,8 +73,28 @@ prepend_path() {
     esac
 }
 
+normalize_tag() {
+    raw="$1"
+    case "$raw" in
+        *[!A-Za-z0-9._+-]*|"")
+            echo "error: invalid version tag: $raw" >&2
+            exit 2
+            ;;
+        v*) printf '%s\n' "$raw" ;;
+        [0-9]*) printf 'v%s\n' "$raw" ;;
+        *) printf '%s\n' "$raw" ;;
+    esac
+}
+
 resolve_github_spec() {
-    if command -v git >/dev/null 2>&1; then
+    tag="${1:-}"
+    if [ -n "$tag" ]; then
+        if command -v git >/dev/null 2>&1; then
+            printf '%s@%s\n' "$REPO_URL" "$tag"
+        else
+            printf 'https://github.com/22-ai-00/ray/archive/refs/tags/%s.tar.gz\n' "$tag"
+        fi
+    elif command -v git >/dev/null 2>&1; then
         printf '%s\n' "$REPO_URL"
     else
         printf '%s\n' "$TARBALL_URL"
@@ -80,6 +108,24 @@ while [ "$#" -gt 0 ]; do
         --no-channels|--no-feishu) EXTRA="" ;;
         --editable) EDITABLE=1 ;;
         --github) FORCE_GITHUB=1 ;;
+        --upgrade) UPGRADE=1 ;;
+        --version)
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "error: --version requires a release tag (e.g. v0.2.0)" >&2
+                exit 2
+            fi
+            REQ_VERSION="$2"
+            FORCE_GITHUB=1
+            shift
+            ;;
+        --version=*)
+            REQ_VERSION="${1#--version=}"
+            if [ -z "$REQ_VERSION" ]; then
+                echo "error: --version requires a release tag (e.g. v0.2.0)" >&2
+                exit 2
+            fi
+            FORCE_GITHUB=1
+            ;;
         --setup) RUN_SETUP=1; NO_SETUP=0 ;;
         --no-setup) NO_SETUP=1; RUN_SETUP=0 ;;
         --no-auto-uv) NO_AUTO_UV=1 ;;
@@ -113,20 +159,26 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
+version_tag=""
+if [ -n "$REQ_VERSION" ]; then
+    version_tag="$(normalize_tag "$REQ_VERSION")"
+    FORCE_GITHUB=1
+fi
+
 caller_path="${PATH:-}"
 spec="${FREEHAND_INSTALL_SPEC:-}"
 if [ -z "$spec" ]; then
     if [ "$FORCE_GITHUB" -eq 1 ]; then
-        spec="$(resolve_github_spec)"
+        spec="$(resolve_github_spec "$version_tag")"
     elif [ -f "$0" ]; then
         script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
         if [ -f "$script_dir/pyproject.toml" ] && [ -f "$script_dir/src/freehand/__init__.py" ]; then
             spec="$script_dir"
         else
-            spec="$(resolve_github_spec)"
+            spec="$(resolve_github_spec "$version_tag")"
         fi
     else
-        spec="$(resolve_github_spec)"
+        spec="$(resolve_github_spec "$version_tag")"
     fi
 fi
 
@@ -180,10 +232,19 @@ if [ "$DRY_RUN" -eq 1 ]; then
         fi
     fi
     if [ "$EDITABLE" -eq 1 ]; then
-        echo "uv tool install --force --python \"$PYTHON_SPEC\" --editable \"$install_spec\""
+        if [ "$UPGRADE" -eq 1 ]; then
+            echo "uv tool install --force --reinstall --upgrade --python \"$PYTHON_SPEC\" --editable \"$install_spec\""
+        else
+            echo "uv tool install --force --python \"$PYTHON_SPEC\" --editable \"$install_spec\""
+        fi
     else
-        echo "uv tool install --force --python \"$PYTHON_SPEC\" \"$install_spec\""
+        if [ "$UPGRADE" -eq 1 ]; then
+            echo "uv tool install --force --reinstall --upgrade --python \"$PYTHON_SPEC\" \"$install_spec\""
+        else
+            echo "uv tool install --force --python \"$PYTHON_SPEC\" \"$install_spec\""
+        fi
     fi
+    echo "ray --version"
     if [ "$NO_SETUP" -eq 0 ]; then
         if [ -n "$FROM_BACKUP" ]; then
             echo "ray setup --from-backup \"$FROM_BACKUP\""
@@ -233,9 +294,17 @@ if [ "$has_uv" -eq 0 ]; then
 fi
 
 if [ "$EDITABLE" -eq 1 ]; then
-    uv tool install --force --python "$PYTHON_SPEC" --editable "$install_spec"
+    if [ "$UPGRADE" -eq 1 ]; then
+        uv tool install --force --reinstall --upgrade --python "$PYTHON_SPEC" --editable "$install_spec"
+    else
+        uv tool install --force --python "$PYTHON_SPEC" --editable "$install_spec"
+    fi
 else
-    uv tool install --force --python "$PYTHON_SPEC" "$install_spec"
+    if [ "$UPGRADE" -eq 1 ]; then
+        uv tool install --force --reinstall --upgrade --python "$PYTHON_SPEC" "$install_spec"
+    else
+        uv tool install --force --python "$PYTHON_SPEC" "$install_spec"
+    fi
 fi
 
 bin_dir="$(uv tool dir --bin 2>/dev/null || true)"
@@ -243,7 +312,11 @@ if [ -z "$bin_dir" ]; then
     bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
 fi
 echo
-echo "Ray（文鳐）installed into $bin_dir."
+if [ "$UPGRADE" -eq 1 ]; then
+    echo "Ray（文鳐）upgraded in $bin_dir (existing ~/.ray-fh preserved)."
+else
+    echo "Ray（文鳐）installed into $bin_dir."
+fi
 
 if [ -x "$bin_dir/ray" ]; then
     "$bin_dir/ray" --version || true
@@ -369,7 +442,7 @@ if [ "$NO_SETUP" -eq 0 ] && [ "$is_ci" -eq 0 ]; then
             else
                 "$ray_bin" setup
             fi
-        elif [ "$has_tty" -eq 1 ]; then
+        elif [ "$UPGRADE" -eq 0 ] && [ "$has_tty" -eq 1 ]; then
             echo
             printf 'Run interactive setup now? [Y/n] ' >/dev/tty
             reply=""
