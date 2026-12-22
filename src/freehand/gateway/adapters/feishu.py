@@ -67,6 +67,9 @@ SECRET_NONCE_MAX = 64
 SECRET_NONCE_TTL_S = 15 * 60.0
 SECRET_CARD_KINDS = ("provider", "provider_key", "channel", "env")
 _MENTION_RE = re.compile(r"@_user_\d+\s*")
+_FEISHU_MENTION_ID_RE = re.compile(r"^(?:ou_|on_)[A-Za-z0-9_-]+$")
+_FEISHU_AT_TAG_RE = re.compile(r'<at\s+[^>]*\buser_id\s*=\s*["\']([^"\']+)["\'][^>]*>.*?</at>', re.DOTALL | re.IGNORECASE)
+_FEISHU_AT_NAME_UNSAFE_RE = re.compile(r'[<>"\r\n]+')
 _REACTION_CACHE_MAX = 512
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CARDKIT_PERMISSION_CODES = frozenset({99991672, 99991679, 99991680, 99991681, 230003, 230010})
@@ -84,6 +87,151 @@ _CARDKIT_PERMISSION_TOKENS = (
     "access denied",
     "forbidden",
 )
+
+
+def is_valid_feishu_mention_id(user_id: str | None) -> bool:
+    """Return True when `user_id` is a valid Feishu `<at user_id="...">` target.
+
+    Accepts `ou_...` (open_id), `on_...` (union_id), and the `"all"` sentinel;
+    rejects app IDs (`cli_...`), markup, whitespace, and empty values.
+    """
+    uid = str(user_id or "").strip()
+    if not uid:
+        return False
+    if uid == "all":
+        return True
+    return bool(_FEISHU_MENTION_ID_RE.match(uid))
+
+
+def sanitize_feishu_at_name(name: str | None) -> str:
+    """Strip markup/quote characters from a Feishu `<at>` display name.
+
+    Feishu renders plain-text `<at>` tag bodies literally without HTML-unescaping,
+    so stripping `<`, `>`, `"`, and newlines prevents tag injection without
+    leaking HTML entities into the rendered message.
+    """
+    return _FEISHU_AT_NAME_UNSAFE_RE.sub("", str(name or "")).strip()
+
+
+def parse_feishu_mention_spec(spec: Any) -> tuple[str, str]:
+    """Normalize a mention entry into `(user_id, display_name)`.
+
+    Accepted forms:
+      - `"ou_xxx"` or `"ou_xxx:Display Name"` or `"all"` or `"all:Everyone"`
+      - `("ou_xxx", "Display Name")`
+      - `{"open_id": "ou_xxx", "name": "Display Name"}` (also `user_id`/`id`, `display_name`)
+    """
+    uid = ""
+    name = ""
+    if isinstance(spec, dict):
+        uid = str(spec.get("open_id") or spec.get("user_id") or spec.get("id") or "").strip()
+        name = str(spec.get("name") or spec.get("display_name") or "").strip()
+    elif isinstance(spec, (tuple, list)) and len(spec) == 2:
+        uid = str(spec[0] or "").strip()
+        name = str(spec[1] or "").strip()
+    elif isinstance(spec, str):
+        raw = spec.strip()
+        if ":" in raw:
+            left, right = raw.split(":", 1)
+            uid = left.strip()
+            name = right.strip()
+        else:
+            uid = raw
+    else:
+        raise ValueError(f"Unsupported Feishu mention specification: {type(spec).__name__}")
+
+    if not is_valid_feishu_mention_id(uid):
+        raise ValueError(
+            f"Invalid Feishu mention user_id {uid!r}: expected 'ou_...', 'on_...', or 'all'."
+        )
+    safe_name = sanitize_feishu_at_name(name) or ("All" if uid == "all" else uid)
+    return uid, safe_name
+
+
+def format_feishu_at_tag(user_id: str, display_name: str = "") -> str:
+    """Format a safe Feishu standard-text `<at user_id="...">Name</at>` tag."""
+    uid = str(user_id or "").strip()
+    if not is_valid_feishu_mention_id(uid):
+        raise ValueError(
+            f"Invalid Feishu mention user_id {uid!r}: expected 'ou_...', 'on_...', or 'all'."
+        )
+    safe_name = sanitize_feishu_at_name(display_name) or ("All" if uid == "all" else uid)
+    return f'<at user_id="{uid}">{safe_name}</at>'
+
+
+def _normalize_mention_specs(raw: Any) -> list[Any]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    if isinstance(raw, dict):
+        return [raw]
+    if isinstance(raw, (list, tuple, set)):
+        out: list[Any] = []
+        for item in raw:
+            if isinstance(item, str):
+                out.extend(part.strip() for part in item.split(",") if part.strip())
+            elif item is not None:
+                out.append(item)
+        return out
+    raise ValueError(f"Unsupported Feishu mentions container: {type(raw).__name__}")
+
+
+def build_feishu_mention_text(
+    text: str,
+    mentions: Any = (),
+    *,
+    self_open_ids: Sequence[str] = (),
+    allow_self_mention: bool = False,
+) -> tuple[str, list[dict[str, str]]]:
+    """Validate mentions, enforce self-mention loop guards, and prepend missing `<at>` tags.
+
+    Existing inline `<at user_id="...">...</at>` tags in `text` are preserved and
+    also checked against `self_open_ids` when `allow_self_mention` is False.
+    """
+    body = str(text or "")
+    blocked_self = {str(oid).strip() for oid in self_open_ids if str(oid or "").strip()}
+
+    existing_ids: list[str] = []
+    seen_existing: set[str] = set()
+    for uid in _FEISHU_AT_TAG_RE.findall(body):
+        clean_uid = uid.strip()
+        if not allow_self_mention and clean_uid in blocked_self:
+            raise ValueError(
+                f"Refused Feishu self-mention for bot open_id {clean_uid!r} in message text "
+                "to prevent mention loops (pass allow_self_mention=True to override)."
+            )
+        if clean_uid and clean_uid not in seen_existing:
+            seen_existing.add(clean_uid)
+            existing_ids.append(clean_uid)
+
+    resolved: list[dict[str, str]] = [
+        {"open_id": uid, "name": uid} for uid in existing_ids
+    ]
+    seen_all = set(seen_existing)
+    prefix_tags: list[str] = []
+    prepended: set[str] = set()
+
+    for spec in _normalize_mention_specs(mentions):
+        uid, display_name = parse_feishu_mention_spec(spec)
+        if not allow_self_mention and uid in blocked_self:
+            raise ValueError(
+                f"Refused Feishu self-mention for bot open_id {uid!r} "
+                "to prevent mention loops (pass allow_self_mention=True to override)."
+            )
+        if uid not in seen_all:
+            seen_all.add(uid)
+            resolved.append({"open_id": uid, "name": display_name})
+        if uid not in seen_existing and uid not in prepended:
+            prefix_tags.append(format_feishu_at_tag(uid, display_name))
+            prepended.add(uid)
+
+    if prefix_tags:
+        prefix = " ".join(prefix_tags)
+        full_text = f"{prefix} {body}" if body else prefix
+    else:
+        full_text = body
+    return full_text, resolved
 
 
 def build_safe_markdown_card(text: str) -> dict[str, Any]:
@@ -482,6 +630,15 @@ class FeishuAdapter(PlatformAdapter):
         self.require_mention_in_groups = self.config.get("require_mention_in_groups", True) is not False
         self.max_age_s = float(self.config.get("max_age_s", 300.0))
         self.bot_open_id = str(self.config.get("bot_open_id") or "")
+        raw_self_ids = self.config.get("self_open_ids")
+        if isinstance(raw_self_ids, str):
+            self.self_open_ids: frozenset[str] = frozenset(
+                part.strip() for part in raw_self_ids.split(",") if part.strip()
+            )
+        elif isinstance(raw_self_ids, (list, tuple, set, frozenset)):
+            self.self_open_ids = frozenset(str(x).strip() for x in raw_self_ids if str(x or "").strip())
+        else:
+            self.self_open_ids = frozenset()
         self._injected_channel = channel
         self._channel = channel
         self._channel_factory = channel_factory
@@ -1655,12 +1812,48 @@ class FeishuAdapter(PlatformAdapter):
                 return None
         return None
 
+    def _effective_self_open_ids(self) -> frozenset[str]:
+        with self._lock:
+            ids = set(self.self_open_ids)
+            if self.bot_open_id:
+                ids.add(self.bot_open_id)
+            info_oid = str(self._bot_info.get("open_id") or "").strip()
+            if info_oid:
+                ids.add(info_oid)
+            return frozenset(ids)
+
+    def _prepare_outbound_text(self, message: OutboundMessage) -> tuple[str, bool, bool | None]:
+        meta = message.metadata if isinstance(message.metadata, dict) else {}
+        msg_type_override = str(meta.get("msg_type") or "").strip().lower()
+        as_text = bool(meta.get("as_text")) or msg_type_override == "text"
+        raw_mentions = meta.get("mentions")
+        has_mentions = bool(_normalize_mention_specs(raw_mentions))
+        force_text = bool(as_text or has_mentions)
+        allow_self = bool(meta.get("allow_self_mention"))
+        raw_in_thread = meta.get("reply_in_thread")
+        reply_in_thread: bool | None = bool(raw_in_thread) if raw_in_thread is not None else None
+        effective_text = message.text or ""
+        if force_text and (effective_text or has_mentions):
+            effective_text, _ = build_feishu_mention_text(
+                effective_text,
+                raw_mentions,
+                self_open_ids=self._effective_self_open_ids(),
+                allow_self_mention=allow_self,
+            )
+        return effective_text, force_text, reply_in_thread
+
+    def validate_outbound(self, message: OutboundMessage) -> None:
+        """Pre-validate opt-in text/@mention options (fail-closed before sending any chunk)."""
+        self._prepare_outbound_text(message)
+
     async def _async_deliver_raw(
         self,
         chat_id: str,
         msg_type: str,
         content: dict[str, Any],
         reply_to: str | None,
+        *,
+        reply_in_thread: bool | None = None,
     ) -> str | None:
         channel = self._ensure_channel()
         if msg_type == "interactive":
@@ -1673,7 +1866,14 @@ class FeishuAdapter(PlatformAdapter):
             payload = {"file": {"source": str(content.get("file_key") or "")}}
         else:
             payload = {"text": json.dumps(content, ensure_ascii=False)}
-        opts = {"reply_to": reply_to} if reply_to else {"receive_id_type": "chat_id"}
+        if reply_to:
+            opts: dict[str, Any] = {"reply_to": reply_to}
+            if reply_in_thread is not None:
+                opts["reply_in_thread"] = bool(reply_in_thread)
+            if not chat_id:
+                opts["reply_target_gone"] = "fail"
+        else:
+            opts = {"receive_id_type": "chat_id"}
         res = await channel.send(chat_id, payload, opts)
         if getattr(res, "success", False):
             mid = str(getattr(res, "message_id", "") or "").strip()
@@ -1683,8 +1883,39 @@ class FeishuAdapter(PlatformAdapter):
         logger.warning("Feishu %s failed (msg_type=%s): code=%s msg=%s", action, msg_type, code, msg)
         return None
 
-    def _deliver_raw(self, chat_id: str, msg_type: str, content: dict[str, Any], reply_to: str | None) -> str | None:
-        return self.run_async(self._async_deliver_raw(chat_id, msg_type, content, reply_to))
+    def _deliver_raw(
+        self,
+        chat_id: str,
+        msg_type: str,
+        content: dict[str, Any],
+        reply_to: str | None,
+        *,
+        reply_in_thread: bool | None = None,
+    ) -> str | None:
+        return self.run_async(
+            self._async_deliver_raw(
+                chat_id,
+                msg_type,
+                content,
+                reply_to,
+                reply_in_thread=reply_in_thread,
+            )
+        )
+
+    def _call_deliver_raw(
+        self,
+        chat_id: str,
+        msg_type: str,
+        content: dict[str, Any],
+        reply_to: str | None,
+        *,
+        reply_in_thread: bool | None = None,
+    ) -> str | None:
+        # Keep the 4-positional-argument call shape when reply_in_thread is unset
+        # so legacy monkeypatches in tests remain compatible.
+        if reply_in_thread is None:
+            return self._deliver_raw(chat_id, msg_type, content, reply_to)
+        return self._deliver_raw(chat_id, msg_type, content, reply_to, reply_in_thread=reply_in_thread)
 
     def _default_resolve_dirs(self) -> list[Path]:
         dirs: list[Path] = []
@@ -1709,6 +1940,7 @@ class FeishuAdapter(PlatformAdapter):
         reply_to: str | None,
         *,
         prefer_card: bool,
+        reply_in_thread: bool | None = None,
         image_uploader: Callable[[bytes], str | None] | None = None,
         resolve_dirs: Sequence[Path | str] | None = None,
         delivered_image_keys: set[str] | None = None,
@@ -1720,7 +1952,9 @@ class FeishuAdapter(PlatformAdapter):
                     image_uploader=image_uploader,
                     resolve_dirs=resolve_dirs,
                 )
-                mid = self._deliver_raw(chat_id, "interactive", card, reply_to)
+                mid = self._call_deliver_raw(
+                    chat_id, "interactive", card, reply_to, reply_in_thread=reply_in_thread
+                )
                 if mid:
                     if delivered_image_keys is not None:
                         for elem in card.get("body", {}).get("elements", []):
@@ -1731,14 +1965,19 @@ class FeishuAdapter(PlatformAdapter):
                 logger.warning("Feishu rich card delivery failed: %s", type(exc).__name__)
             try:
                 safe_card = build_safe_markdown_card(chunk)
-                mid = self._deliver_raw(chat_id, "interactive", safe_card, reply_to)
+                mid = self._call_deliver_raw(
+                    chat_id, "interactive", safe_card, reply_to, reply_in_thread=reply_in_thread
+                )
                 if mid:
                     return mid
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Feishu safe card fallback failed: %s", type(exc).__name__)
-        return self._deliver_raw(chat_id, "text", {"text": chunk}, reply_to)
+        return self._call_deliver_raw(
+            chat_id, "text", {"text": chunk}, reply_to, reply_in_thread=reply_in_thread
+        )
 
     def send(self, message: OutboundMessage) -> str | None:
+        effective_text, force_text, reply_in_thread = self._prepare_outbound_text(message)
         upload_cache: dict[bytes, str | None] = {}
         delivered_image_keys: set[str] = set()
 
@@ -1756,20 +1995,29 @@ class FeishuAdapter(PlatformAdapter):
 
         resolve_dirs = self._default_resolve_dirs()
         last_id: str | None = None
-        if message.text:
-            for idx, chunk in enumerate(chunk_markdown(message.text, self.max_message_chars)):
-                prefer_card = bool(message.progress or has_markdown_formatting(chunk))
+        if effective_text:
+            for idx, chunk in enumerate(chunk_markdown(effective_text, self.max_message_chars)):
+                prefer_card = False if force_text else bool(message.progress or has_markdown_formatting(chunk))
+                chunk_reply_to = (
+                    message.reply_to
+                    if (message.reply_to and (idx == 0 or reply_in_thread is True))
+                    else None
+                )
+                chunk_in_thread = reply_in_thread if chunk_reply_to else None
                 mid = self._deliver_text_chunk(
                     message.chat_id,
                     chunk,
-                    message.reply_to if idx == 0 else None,
+                    chunk_reply_to,
                     prefer_card=prefer_card,
+                    reply_in_thread=chunk_in_thread,
                     image_uploader=_upload_cached,
                     resolve_dirs=resolve_dirs,
                     delivered_image_keys=delivered_image_keys,
                 )
                 if mid:
                     last_id = mid
+        att_reply_to = message.reply_to if (message.reply_to and reply_in_thread is True) else None
+        att_in_thread = True if att_reply_to else None
         for att in message.attachments:
             if not att.data:
                 continue
@@ -1779,14 +2027,32 @@ class FeishuAdapter(PlatformAdapter):
                     continue
                 key = _upload_cached(att.data)
                 if key:
-                    last_id = self._deliver_raw(message.chat_id, "image", {"image_key": key}, None) or last_id
+                    last_id = (
+                        self._call_deliver_raw(
+                            message.chat_id,
+                            "image",
+                            {"image_key": key},
+                            att_reply_to,
+                            reply_in_thread=att_in_thread,
+                        )
+                        or last_id
+                    )
             else:
                 try:
                     key = self.run_async(self._async_upload_file(att.name, att.data))
                 except Exception:  # noqa: BLE001
                     key = None
                 if key:
-                    last_id = self._deliver_raw(message.chat_id, "file", {"file_key": key}, None) or last_id
+                    last_id = (
+                        self._call_deliver_raw(
+                            message.chat_id,
+                            "file",
+                            {"file_key": key},
+                            att_reply_to,
+                            reply_in_thread=att_in_thread,
+                        )
+                        or last_id
+                    )
         return last_id
 
     def _mark_cardkit_fallback(self, exc: BaseException) -> None:

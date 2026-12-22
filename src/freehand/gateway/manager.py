@@ -1696,14 +1696,64 @@ class GatewayManager:
         channel: str = "",
         chat_id: str = "",
         subject: str = "",
+        reply_to: str = "",
+        reply_in_thread: bool | None = None,
+        as_text: bool = False,
+        mentions: Any = (),
+        allow_self_mention: bool = False,
         controller: Controller | None = None,
     ) -> dict[str, Any]:
         """Deliver a proactive message using auto-fallback, broadcast ('all'), or an explicit channel."""
         body = str(text or "").strip()
         if not body:
-            return {"delivered": False, "platform": platform, "chat_id": chat_id, "error": "Message is empty."}
+            return {
+                "delivered": False,
+                "platform": platform,
+                "chat_id": chat_id,
+                "error": "Message is empty.",
+                "error_code": "invalid_request",
+            }
         mode = str(channel or platform or "auto").strip().lower()
         explicit_chat = str(chat_id or "").strip()
+        explicit_reply_to = str(reply_to or "").strip()
+        if reply_in_thread is not None and not explicit_reply_to:
+            return {
+                "delivered": False,
+                "channel": mode,
+                "platform": platform,
+                "chat_id": explicit_chat,
+                "error": "reply_in_thread requires reply_to.",
+                "error_code": "invalid_request",
+            }
+        has_mentions = bool(mentions)
+        if mode == "all" and (explicit_reply_to or has_mentions):
+            return {
+                "delivered": False,
+                "channel": "all",
+                "platform": "",
+                "chat_id": "",
+                "error": "reply_to and mentions require a single target platform and cannot be combined with channel='all'.",
+                "error_code": "invalid_request",
+            }
+        if mode == "auto" and explicit_reply_to and not explicit_chat:
+            return {
+                "delivered": False,
+                "channel": "auto",
+                "platform": "",
+                "chat_id": "",
+                "error": "reply_to requires an explicit platform (e.g. --platform feishu).",
+                "error_code": "invalid_request",
+            }
+
+        delivery_kwargs: dict[str, Any] = {
+            "reply_to": explicit_reply_to or None,
+            "reply_in_thread": reply_in_thread,
+            "as_text": bool(as_text),
+            "mentions": mentions,
+            "allow_self_mention": bool(allow_self_mention),
+            "subject": subject,
+            "controller": controller,
+        }
 
         if mode == "all":
             candidates = self._owner_dm_candidates()
@@ -1718,9 +1768,17 @@ class GatewayManager:
             results: list[dict[str, Any]] = []
             first_ok: tuple[str, str] | None = None
             for t_plat, t_chat, _conn in targets:
-                ok = self.deliver_proactive(
-                    t_plat, t_chat, body, subject=subject, controller=controller
-                )
+                try:
+                    ok = self.deliver_proactive(t_plat, t_chat, body, **delivery_kwargs)
+                except ValueError as exc:
+                    return {
+                        "delivered": False,
+                        "channel": "all",
+                        "platform": t_plat,
+                        "chat_id": t_chat,
+                        "error": str(exc),
+                        "error_code": "invalid_request",
+                    }
                 results.append({"platform": t_plat, "chat_id": t_chat, "delivered": ok})
                 if ok and first_ok is None:
                     first_ok = (t_plat, t_chat)
@@ -1745,9 +1803,17 @@ class GatewayManager:
                 }
             attempts: list[dict[str, Any]] = []
             for t_plat, t_chat, is_conn in candidates:
-                ok = self.deliver_proactive(
-                    t_plat, t_chat, body, subject=subject, controller=controller
-                )
+                try:
+                    ok = self.deliver_proactive(t_plat, t_chat, body, **delivery_kwargs)
+                except ValueError as exc:
+                    return {
+                        "delivered": False,
+                        "channel": "auto",
+                        "platform": t_plat,
+                        "chat_id": t_chat,
+                        "error": str(exc),
+                        "error_code": "invalid_request",
+                    }
                 attempts.append({"platform": t_plat, "chat_id": t_chat, "connected": is_conn, "delivered": ok})
                 if ok:
                     return {
@@ -1768,7 +1834,10 @@ class GatewayManager:
             }
 
         target_req = "" if mode == "auto" else mode
-        target = self.resolve_owner_dm(target_req, explicit_chat)
+        if target_req and explicit_reply_to and not explicit_chat:
+            target = (target_req, "") if target_req in self.adapters else None
+        else:
+            target = self.resolve_owner_dm(target_req, explicit_chat)
         if target is None:
             return {
                 "delivered": False,
@@ -1778,8 +1847,29 @@ class GatewayManager:
                 "error": "No paired owner DM available. Send a DM first or pass --platform and --chat.",
             }
         target_plat, target_chat = target
-        ok = self.deliver_proactive(target_plat, target_chat, body, subject=subject, controller=controller)
-        return {"delivered": ok, "channel": target_plat, "platform": target_plat, "chat_id": target_chat}
+        try:
+            ok = self.deliver_proactive(target_plat, target_chat, body, **delivery_kwargs)
+        except ValueError as exc:
+            return {
+                "delivered": False,
+                "channel": target_plat,
+                "platform": target_plat,
+                "chat_id": target_chat,
+                "reply_to": explicit_reply_to,
+                "error": str(exc),
+                "error_code": "invalid_request",
+            }
+        res: dict[str, Any] = {
+            "delivered": ok,
+            "channel": target_plat,
+            "platform": target_plat,
+            "chat_id": target_chat,
+        }
+        if explicit_reply_to:
+            res["reply_to"] = explicit_reply_to
+        if reply_in_thread is not None:
+            res["reply_in_thread"] = bool(reply_in_thread)
+        return res
 
     def deliver_proactive(
         self,
@@ -1788,29 +1878,63 @@ class GatewayManager:
         text: str,
         *,
         reply_to: str | None = None,
+        reply_in_thread: bool | None = None,
+        as_text: bool = False,
+        mentions: Any = (),
+        allow_self_mention: bool = False,
         subject: str = "",
         controller: Controller | None = None,
     ) -> bool:
         """Send a proactive message (such as a background worker handback) to an origin gateway chat."""
         adapter = self.adapters.get(platform)
-        if adapter is None or not chat_id or not (text or "").strip():
+        body = (text or "").strip()
+        if adapter is None or (not chat_id and not reply_to) or not body:
             return False
         attachments = _extract_controller_images(controller, text)
-        chunks = chunk_markdown(text.strip(), adapter.max_message_chars)
-        meta = {"subject": subject} if subject else {}
+        base_meta: dict[str, Any] = {}
+        if as_text or mentions:
+            base_meta["msg_type"] = "text"
+        if reply_in_thread is not None:
+            base_meta["reply_in_thread"] = bool(reply_in_thread)
+        if allow_self_mention:
+            base_meta["allow_self_mention"] = True
+        first_meta = dict(base_meta)
+        if subject:
+            first_meta["subject"] = subject
+        if mentions:
+            first_meta["mentions"] = list(mentions) if isinstance(mentions, (list, tuple, set)) else mentions
+
+        validator = getattr(adapter, "validate_outbound", None)
+        if callable(validator):
+            validator(
+                OutboundMessage(
+                    chat_id=chat_id,
+                    text=body,
+                    reply_to=reply_to,
+                    metadata=dict(first_meta),
+                )
+            )
+
+        chunks = chunk_markdown(body, adapter.max_message_chars)
         sent = False
         for idx, chunk in enumerate(chunks):
+            chunk_reply_to = reply_to if (reply_to and (idx == 0 or reply_in_thread is True)) else None
+            chunk_meta = dict(first_meta if idx == 0 else base_meta)
+            if not chunk_reply_to:
+                chunk_meta.pop("reply_in_thread", None)
             try:
                 adapter.send(
                     OutboundMessage(
                         chat_id=chat_id,
                         text=chunk,
                         attachments=attachments if idx == len(chunks) - 1 else [],
-                        reply_to=reply_to if idx == 0 and reply_to else None,
-                        metadata=meta if idx == 0 else {},
+                        reply_to=chunk_reply_to,
+                        metadata=chunk_meta,
                     )
                 )
                 sent = True
+            except ValueError:
+                raise
             except Exception:  # noqa: BLE001
                 continue
         if isinstance(adapter, LocalAdapter) and sent:
