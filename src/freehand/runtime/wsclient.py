@@ -16,8 +16,10 @@ import urllib.request
 from typing import Any, Callable
 
 try:
+    from .auth import proxy_bypass_cidr
     from .tcp import connect_tcp
 except ImportError:  # standalone runtime
+    from auth import proxy_bypass_cidr
     from tcp import connect_tcp
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -35,9 +37,12 @@ class Closed(Exception):
     """The connection ended (a close frame, or the socket went away)."""
 
 
-def _proxy_for(scheme: str, host: str) -> str | None:
+def _proxy_for(scheme: str, host: str, port: int | None = None) -> str | None:
     """Return an HTTP(S) proxy URL for *host* when configured and not bypassed by NO_PROXY."""
-    if not host or host in ("127.0.0.1", "localhost", "::1") or urllib.request.proxy_bypass(host):
+    if not host:
+        return None
+    eff_port = port if port is not None else (443 if scheme in ("wss", "https") else 80)
+    if proxy_bypass_cidr(host, eff_port):
         return None
     proxies = urllib.request.getproxies()
     http_scheme = "https" if scheme in ("wss", "https") else "http"
@@ -48,7 +53,10 @@ def _proxy_for(scheme: str, host: str) -> str | None:
 def _connect(host: str, port: int, scheme: str, timeout: float,
              on_socket: Callable[[socket.socket], Any] | None = None,
              check_cancel: Callable[[], None] | None = None) -> socket.socket:
-    proxy_url = _proxy_for(scheme, host)
+    try:
+        proxy_url = _proxy_for(scheme, host, port)
+    except TypeError:
+        proxy_url = _proxy_for(scheme, host)
     if not proxy_url:
         raw = connect_tcp((host, port), timeout, check_cancel=check_cancel)
         if on_socket is not None:

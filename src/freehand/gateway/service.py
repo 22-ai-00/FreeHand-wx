@@ -258,6 +258,12 @@ def build_service_path(
         if xdg_bin:
             raw_candidates.append(xdg_bin)
     raw_candidates.append(str(Path.home() / ".local" / "bin"))
+    if not is_win:
+        raw_candidates.append(str(Path.home() / ".npm-global" / "bin"))
+        raw_candidates.append(str(Path.home() / ".ray-fh" / "bin"))
+        asst_bin = str(assistant_home._resolve_home_path() / "bin")
+        if asst_bin not in raw_candidates:
+            raw_candidates.append(asst_bin)
     if is_win:
         win_root = os.environ.get("SystemRoot", "").strip() or os.environ.get("WINDIR", "").strip()
         std_dirs: tuple[str, ...] = (

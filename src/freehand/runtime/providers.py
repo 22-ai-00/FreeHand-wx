@@ -1215,9 +1215,21 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
         raise ValueError(f"{base_url} is not a Vertex AI address like "
                          "https://aiplatform.googleapis.com/v1/projects/<project>/locations/global")
     # The SDK normally follows redirects. Match the endpoint policy of the standard-library transport.
-    mounts = {}
-    if urllib.parse.urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1"):
-        mounts = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
+    mounts: dict[str, Any] = {}
+    parsed = urllib.parse.urlsplit(base_url)
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if parsed.scheme.lower() == "https" else (80 if parsed.scheme.lower() == "http" else None)
+    if host and _auth.proxy_bypass_cidr(host, port):
+        if host in ("127.0.0.1", "localhost", "::1"):
+            mounts = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
+        else:
+            host_pat = f"[{host}]" if ":" in host else host
+            mounts = {f"all://{host_pat}": None}
     kwargs["http_client"] = anthropic.DefaultHttpxClient(follow_redirects=False, mounts=mounts)
     if vertex:
         return anthropic.AnthropicVertex(access_token=api_key, project_id=vertex["project"],

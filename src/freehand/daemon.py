@@ -26,6 +26,21 @@ from freehand.runtime import auth, osutil, pylaunch
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
 IDLE_S = float(os.environ.get("FREEHAND_WEB_IDLE_S") or 600)
 START_TIMEOUT_S = 45.0
+_PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+
+
+def _daemon_env(persistent: bool, start_gateway: bool) -> dict[str, str]:
+    """Return child env for daemon spawn, stripping proxies and sanitizing PATH for persistent/gateway runs."""
+    env = pylaunch.child_env()
+    if not persistent and not start_gateway:
+        return env
+    keep_proxy = os.environ.get("FREEHAND_DAEMON_KEEP_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
+    if not keep_proxy:
+        for var in _PROXY_ENV_VARS:
+            env.pop(var, None)
+    from freehand.gateway import service as gw_service
+    env["PATH"] = gw_service.build_service_path(env.get("PATH"), platform=gw_service.resolve_platform("auto"))
+    return env
 
 
 def state_path() -> Path:
@@ -124,7 +139,8 @@ def ensure(
     with os.fdopen(log_fd, "ab") as log:
         command = ([sys.executable, "web", "--daemon", *extra_args] if getattr(sys, "frozen", False)
                    else pylaunch.module_command("freehand", "web", "--daemon", *extra_args))
-        osutil.popen_detached(command, cwd=str(cwd), stdin=subprocess.DEVNULL, env=pylaunch.child_env(),
+        osutil.popen_detached(command, cwd=str(cwd), stdin=subprocess.DEVNULL,
+                              env=_daemon_env(persistent=persistent, start_gateway=start_gateway),
                               stdout=log, stderr=log)
     end = time.time() + START_TIMEOUT_S
     while time.time() < end:

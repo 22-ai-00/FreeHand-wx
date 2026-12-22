@@ -379,7 +379,8 @@ _NON_FAILOVER_STATUSES = frozenset({
 _FAILOVER_HTTP_RE = re.compile(r"\bHTTP\s*(?:401|402|403|404|408|429|5\d\d)\b", re.IGNORECASE)
 _FAILOVER_ERROR_RE = re.compile(
     r"(?i)(no answer from|connection (?:refused|reset|aborted|closed|error|failed)|"
-    r"timed? ?out|timeout|network|unreachable|name or service not known|dns|ssl|tls|"
+    r"timed? ?out|timeout|stream idle timeout|did not answer in time|network|unreachable|"
+    r"name or service not known|dns|ssl|tls|urlerror|brokenpipeerror|errno\s*32|"
     r"eof occurred|broken pipe|remote end closed|proxy|socks|tunnel|"
     r"rate[- ]?limit|too many requests|overloaded|insufficient_quota|quota|no credit|"
     r"unauthorized|forbidden|authentication|not signed in|sign in|login required|"

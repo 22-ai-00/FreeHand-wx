@@ -56,8 +56,28 @@ Local checkouts also work via `./install.sh` (with `--version <vX.Y.Z>`, `--upgr
 `--no-auto-uv`, `--feishu`, `--no-channels`, `--editable`, and `--dry-run`; `RAY_VERSION=<vX.Y.Z>` is also
 supported), installing `ray` as the primary command alongside compatibility aliases `freehand` and `freehand-wx`
 and printing the exact installed `ray --version`.
-Loopback HTTP calls (`127.0.0.1`, `localhost`, `::1`) always bypass proxy environment variables while remote calls
-continue respecting host proxy settings (including SOCKS proxies via `socksio`).
+Loopback HTTP calls (`127.0.0.1`, `localhost`, `::1`, `*.localhost`) always bypass proxy environment variables,
+and `v0.2.7` adds pure-stdlib CIDR-aware `NO_PROXY` / `no_proxy` matching (IPv4/IPv6 CIDR ranges, exact IPs,
+port-qualified entries such as `10.20.30.40:8317` or `[fd00::/8]:8317`, `*`, and domain suffixes) across runtime
+HTTP/WebSocket requests and non-runtime HTTP helpers, while remote non-bypassed calls continue respecting host
+proxy settings (including SOCKS proxies via `socksio`).
+
+### Resilience, Failover Caps & Daemon Env Hygiene (`v0.2.7`)
+
+- **Bounded failover & gateway retries**: when a model failover chain has another candidate, Ray caps the
+  non-final candidate's connection retries (`unbounded_connection_retries=False`, `stream_max_retries<=2`, and
+  wait budget `FREEHAND_FAILOVER_RETRY_BUDGET_S`, default `25.0`s, min `1.0`s) so `BrokenPipeError`/connection
+  errors fail over promptly without duplicating user messages. For sole/final gateway turns (`gateway:*`), Ray
+  caps waits via `FREEHAND_GATEWAY_RETRY_BUDGET_S` or `assistant.json["gateway_retry_budget_s"]` (default
+  `90.0`s, `stream_max_retries<=4`; set `unlimited`, `none`, or `0` to explicitly opt out).
+- **Gateway retry & queued feedback**: `_DeliveryStream` emits redacted, throttled bilingual retry and
+  transport-fallback progress stubs (edited in place and deleted on `turn_end`), always delivers error text on
+  failed turns, and `GatewayManager` reacts with `THINKING` on queued messages plus sends a throttled `/stop`
+  notice when the active turn is retrying or has been running for `>= 20`s.
+- **Standalone daemon env hygiene**: `ray daemon start` / `restart` strips `HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY` (and lowercase variants) by default to match service managers, and sanitizes `PATH` while keeping
+  `~/.local/bin`, `~/.npm-global/bin`, and `~/.ray-fh/bin`. Set `FREEHAND_DAEMON_KEEP_PROXY=1` to opt into
+  preserving host proxy environment variables for the standalone daemon.
 
 ## Quick Overview
 

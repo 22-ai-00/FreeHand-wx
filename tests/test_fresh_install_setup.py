@@ -718,6 +718,8 @@ def test_linux_systemd_user_system_and_container_fallback(tmp_path, monkeypatch,
     assert demo_path == [
         "/opt/freehand/bin",
         "/home/demo/.local/bin",
+        "/home/demo/.npm-global/bin",
+        "/home/demo/.ray-fh/bin",
         "/usr/local/bin",
         "/usr/bin",
         "/bin",

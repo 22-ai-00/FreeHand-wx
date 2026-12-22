@@ -15,6 +15,7 @@ from typing import Any
 from freehand import session
 from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
+from freehand.assistant import providers as asst_providers
 from freehand.control import IMAGES_MAX, ControlError, Controller
 from freehand.gateway import commands
 from freehand.gateway.adapters.dingtalk import DingTalkAdapter
@@ -38,8 +39,20 @@ _QUIET_PHRASE_RE = re.compile(
     r"(?i)(别打扰|少推送|不要推送|太频繁|别老发|少发点|quiet down|stop nudging|fewer notifications)"
 )
 PROGRESS_INTERVAL_S = 3.0
+_RETRY_NOTICE_MIN_INTERVAL_S = 15.0
+_QUEUED_NOTICE_BUSY_S = 20.0
+_QUEUED_NOTICE_INTERVAL_S = 15.0
+_GENERIC_URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+:[^/@\s]+@")
 _PROACTIVE_SOURCES = ("worker-handback:", "schedule:", "reflection:", "secret-card:")
 FEISHU_INBOUND_TAG = "[channel: feishu | secret-card: ray gateway secret-card]"
+
+
+def _sanitize_retry_reason(raw: Any, *, limit: int = 100) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    cleaned = _GENERIC_URL_CREDS_RE.sub(r"\1<redacted>@", text)
+    return asst_providers.redact_error_text(cleaned, limit=limit)
 
 
 def _resolve_failover_notice(ev: dict[str, Any]) -> str:
@@ -106,7 +119,53 @@ class _DeliveryStream:
         self.progress_interval_s = progress_interval_s
         self.inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.thread: threading.Thread | None = None
+        self.started_at: float = time.monotonic()
+        self._retrying: bool = False
+        self._last_retry_notice_at: float = 0.0
+        self._last_queued_notice_at: float = 0.0
+        self._notice_lock = threading.Lock()
+        self._progress_id: str | None = None
+        self._progress_ids: list[str] = []
         self._closed = False
+
+    @property
+    def is_retrying(self) -> bool:
+        return self._retrying
+
+    def claim_queued_notice(self, now: float | None = None, *, interval_s: float = _QUEUED_NOTICE_INTERVAL_S) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        with self._notice_lock:
+            if self._last_queued_notice_at == 0.0 or (ts - self._last_queued_notice_at) >= interval_s:
+                self._last_queued_notice_at = ts
+                return True
+            return False
+
+    def _update_progress(self, progress_text: str) -> None:
+        if self.adapter.supports_edit and self._progress_id:
+            try:
+                if not self.adapter.edit(self.chat_id, self._progress_id, progress_text):
+                    self._progress_id = self._safe_send(
+                        OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
+                    )
+                    if self._progress_id and self._progress_id not in self._progress_ids:
+                        self._progress_ids.append(self._progress_id)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            self._progress_id = self._safe_send(
+                OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
+            )
+            if self._progress_id and self._progress_id not in self._progress_ids:
+                self._progress_ids.append(self._progress_id)
+
+    def _clear_progress(self) -> None:
+        for pid in self._progress_ids:
+            try:
+                self.adapter.delete(self.chat_id, pid)
+            except Exception:  # noqa: BLE001
+                pass
+        self._progress_ids.clear()
+        self._progress_id = None
 
     def start(self) -> None:
         with self.controller.lock:
@@ -137,8 +196,6 @@ class _DeliveryStream:
     def _run(self) -> None:
         step_text = ""
         last_text = ""
-        progress_id: str | None = None
-        progress_ids: list[str] = []
         last_progress_at = 0.0
         reacted_thinking = False
         in_handback = False
@@ -159,12 +216,15 @@ class _DeliveryStream:
                         in_handback = True
                         step_text = ""
                         last_text = ""
-                        progress_id = None
-                        progress_ids.clear()
+                        self._progress_id = None
+                        self._progress_ids.clear()
                         last_progress_at = 0.0
                         reacted_thinking = False
                     elif not ev.get("queued"):
                         in_handback = False
+                        self.started_at = time.monotonic()
+                        self._retrying = False
+                        self._last_retry_notice_at = 0.0
                 elif kind == "model_call":
                     if in_handback:
                         continue
@@ -178,9 +238,63 @@ class _DeliveryStream:
                         except Exception:  # noqa: BLE001
                             pass
                 elif kind == "text":
+                    self._retrying = False
                     if not in_handback:
                         step_text += str(ev.get("delta") or "")
+                elif kind == "retry":
+                    if in_handback:
+                        continue
+                    self._retrying = True
+                    try:
+                        attempt = max(1, int(ev.get("attempt") or 1))
+                    except (TypeError, ValueError):
+                        attempt = 1
+                    waiting_for_net = bool(ev.get("waiting_for_network"))
+                    raw_delay = ev.get("delay_s")
+                    if raw_delay is None:
+                        raw_delay = ev.get("wait_s")
+                    try:
+                        delay_s = float(raw_delay or 0.0)
+                    except (TypeError, ValueError):
+                        delay_s = 0.0
+                    clean_reason = _sanitize_retry_reason(
+                        ev.get("reason") or ev.get("error") or ev.get("detail") or "",
+                        limit=100,
+                    )
+                    should_show = attempt >= 2 or waiting_for_net or delay_s >= 4.0
+                    now = time.monotonic()
+                    retry_interval = max(self.progress_interval_s, _RETRY_NOTICE_MIN_INTERVAL_S)
+                    if should_show and (
+                        self._last_retry_notice_at == 0.0 or now - self._last_retry_notice_at >= retry_interval
+                    ):
+                        self._last_retry_notice_at = now
+                        last_progress_at = now
+                        reason_zh = f"：{clean_reason}" if clean_reason else ""
+                        reason_en = f": {clean_reason}" if clean_reason else ""
+                        progress_text = i18n.tr(
+                            f"⏳ 模型连接重试中（第 {attempt} 次{reason_zh}），如需取消可发送 /stop。",
+                            f"⏳ Retrying model connection (attempt {attempt}{reason_en}). Send /stop to cancel.",
+                        )
+                        self._update_progress(progress_text)
+                elif kind == "transport_fallback":
+                    if in_handback:
+                        continue
+                    now = time.monotonic()
+                    fb_interval = max(self.progress_interval_s, _RETRY_NOTICE_MIN_INTERVAL_S)
+                    if self._last_retry_notice_at == 0.0 or now - self._last_retry_notice_at >= fb_interval:
+                        self._last_retry_notice_at = now
+                        last_progress_at = now
+                        self._update_progress(
+                            i18n.tr(
+                                "⏳ 连接方式已自动切换，继续尝试中…",
+                                "⏳ Switching transport and retrying…",
+                            )
+                        )
+                elif kind == "retry_end":
+                    self._retrying = False
                 elif kind in ("tool_start", "tool_end"):
+                    if kind == "tool_start":
+                        self._retrying = False
                     if in_handback:
                         continue
                     now = time.monotonic()
@@ -197,32 +311,22 @@ class _DeliveryStream:
                             desc = str(ev["args"].get("description") or ev["args"].get("command") or "").strip()
                             if desc:
                                 progress_text = f"{label} `{name}`: {desc.splitlines()[0][:100]}"
-                        if self.adapter.supports_edit and progress_id:
-                            try:
-                                if not self.adapter.edit(self.chat_id, progress_id, progress_text):
-                                    progress_id = self._safe_send(
-                                        OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
-                                    )
-                                    if progress_id and progress_id not in progress_ids:
-                                        progress_ids.append(progress_id)
-                            except Exception:  # noqa: BLE001
-                                pass
-                        else:
-                            progress_id = self._safe_send(
-                                OutboundMessage(chat_id=self.chat_id, text=progress_text, progress=True)
-                            )
-                            if progress_id and progress_id not in progress_ids:
-                                progress_ids.append(progress_id)
+                        self._update_progress(progress_text)
                 elif kind == "turn_end":
+                    self._retrying = False
                     if in_handback or ev_source.startswith(_PROACTIVE_SOURCES):
                         # Proactive sources deliver their own replies to avoid duplicate messages.
                         in_handback = False
                         step_text = ""
                         last_text = ""
-                        progress_id = None
-                        progress_ids.clear()
+                        self._progress_id = None
+                        self._progress_ids.clear()
                         last_progress_at = 0.0
                         reacted_thinking = False
+                        self._last_retry_notice_at = 0.0
+                        with self._notice_lock:
+                            self._last_queued_notice_at = 0.0
+                        self.started_at = time.monotonic()
                         continue
                     final = step_text.strip() or last_text.strip()
                     status = str(ev.get("status") or "")
@@ -250,12 +354,7 @@ class _DeliveryStream:
                             reply_to=self.reply_to,
                         )
                     )
-                    for pid in progress_ids:
-                        try:
-                            self.adapter.delete(self.chat_id, pid)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    progress_ids.clear()
+                    self._clear_progress()
                     if self.reply_to and status in ("replied", "done"):
                         try:
                             self.adapter.react(self.chat_id, self.reply_to, "OK")
@@ -265,12 +364,17 @@ class _DeliveryStream:
                         self.adapter.notify_done(self.chat_id)
                     step_text = ""
                     last_text = ""
-                    progress_id = None
                     last_progress_at = 0.0
                     reacted_thinking = False
+                    self._last_retry_notice_at = 0.0
+                    with self._notice_lock:
+                        self._last_queued_notice_at = 0.0
+                    self.started_at = time.monotonic()
                 elif kind == "idle":
+                    self._retrying = False
                     break
         finally:
+            self._retrying = False
             with self.controller.lock:
                 if self.inbox.put in self.controller.listeners:
                     self.controller.listeners.remove(self.inbox.put)
@@ -864,6 +968,7 @@ class GatewayManager:
             return {"status": "empty", "async": False}
 
         created_stream: _DeliveryStream | None = None
+        active_stream: _DeliveryStream | None = None
         if adapter is not None:
             key = (controller.dir.name, msg.platform, msg.chat_id)
             with self._lock:
@@ -880,6 +985,7 @@ class GatewayManager:
                     )
                     self._deliveries[key] = stream
                     created_stream = stream
+                active_stream = stream
             if created_stream is not None:
                 created_stream.start()
 
@@ -902,6 +1008,40 @@ class GatewayManager:
                 self._drop_delivery((controller.dir.name, msg.platform, msg.chat_id), created_stream)
             self._send_reply(adapter, msg, i18n.tr(f"已拒绝：{exc}", f"Refused: {exc}"))
             return {"status": "error", "error": str(exc), "async": False}
+
+        if outcome == "queued" and adapter is not None:
+            if msg.message_id:
+                try:
+                    adapter.react(msg.chat_id, msg.message_id, "THINKING")
+                except Exception:  # noqa: BLE001
+                    pass
+            retrying = bool(
+                (active_stream is not None and active_stream.is_retrying)
+                or getattr(controller, "retry", None)
+            )
+            now = time.monotonic()
+            asked_at = float(getattr(controller, "asked_at", 0.0) or 0.0)
+            running_for = max(
+                (now - active_stream.started_at) if active_stream is not None else 0.0,
+                (time.time() - asked_at) if asked_at > 0 else 0.0,
+            )
+            if (
+                (retrying or running_for >= _QUEUED_NOTICE_BUSY_S)
+                and active_stream is not None
+                and active_stream.claim_queued_notice(now, interval_s=_QUEUED_NOTICE_INTERVAL_S)
+            ):
+                if retrying:
+                    q_notice = i18n.tr(
+                        "⏳ 上一条消息正在重试模型连接，已将这条加入队列；如需立刻中断请发送 /stop。",
+                        "⏳ The previous turn is retrying the model connection; "
+                        "this message is queued. Send /stop to cancel.",
+                    )
+                else:
+                    q_notice = i18n.tr(
+                        "⏳ 上一条消息仍在处理中，已将这条加入队列；如需中断请发送 /stop。",
+                        "⏳ The previous turn is still running; this message is queued. Send /stop to cancel.",
+                    )
+                self._send_reply(adapter, msg, q_notice)
 
         return {
             "status": outcome,

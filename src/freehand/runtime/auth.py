@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import http.client
 import importlib.util
+import ipaddress
 import json
 import os
 import secrets
@@ -117,7 +118,154 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def api_opener(*, track: Callable[[Any], Any] | None = None,
+def _default_port(scheme: str) -> int | None:
+    s = str(scheme or "").lower()
+    if s in ("https", "wss"):
+        return 443
+    if s in ("http", "ws"):
+        return 80
+    return None
+
+
+def _parse_no_proxy_entry(entry: str) -> tuple[str, int | None] | None:
+    """Parse one NO_PROXY entry into (pattern, port), keeping IPv6 literals and CIDRs intact."""
+    raw = str(entry or "").strip()
+    if not raw:
+        return None
+    if raw == "*":
+        return "*", None
+    if "://" in raw:
+        raw = raw.split("://", 1)[1]
+    raw = raw.rstrip("/").strip()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        rb = raw.find("]")
+        if rb < 0:
+            return None
+        pat = raw[1:rb].strip()
+        rest = raw[rb + 1:].strip()
+        if not rest:
+            return pat, None
+        if rest.startswith(":"):
+            port_s = rest[1:].strip()
+            if not port_s.isdigit():
+                return None
+            return pat, int(port_s)
+        return None
+    colons = raw.count(":")
+    if colons >= 2:
+        return raw, None
+    if colons == 1:
+        left, right = raw.rsplit(":", 1)
+        if not right.isdigit():
+            return None
+        return left.strip(), int(right)
+    return raw, None
+
+
+def proxy_bypass_cidr(host: str, port: int | None = None) -> bool:
+    """Return True if *host* (and optional *port*) should bypass HTTP/HTTPS/WS proxies.
+
+    Always bypasses loopback addresses. Honors CIDR ranges (IPv4/IPv6), exact IPs,
+    port-qualified entries, wildcard '*', and domain suffixes in no_proxy/NO_PROXY.
+    Falls back to OS proxy bypass only when neither env var is present.
+    """
+    raw_host = str(host or "").strip()
+    if not raw_host:
+        return False
+    if raw_host.startswith("[") and raw_host.endswith("]"):
+        raw_host = raw_host[1:-1].strip()
+    raw_host = raw_host.rstrip(".")
+    if not raw_host:
+        return False
+    host_l = raw_host.lower()
+    ip_str = host_l.split("%", 1)[0]
+    try:
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(ip_str)
+    except ValueError:
+        ip_obj = None
+
+    if host_l == "localhost" or host_l.endswith(".localhost"):
+        return True
+    if ip_obj is not None and (
+        ip_obj.is_loopback
+        or (isinstance(ip_obj, ipaddress.IPv6Address)
+            and ip_obj.ipv4_mapped is not None
+            and ip_obj.ipv4_mapped.is_loopback)
+    ):
+        return True
+
+    has_lower = "no_proxy" in os.environ
+    has_upper = "NO_PROXY" in os.environ
+    if not has_lower and not has_upper:
+        try:
+            return bool(urllib.request.proxy_bypass(raw_host))
+        except (ValueError, OSError):
+            return False
+
+    try:
+        target_port = int(port) if port is not None else None
+    except (TypeError, ValueError):
+        target_port = None
+
+    combined: list[str] = []
+    if has_lower:
+        combined.extend(os.environ.get("no_proxy", "").split(","))
+    if has_upper:
+        combined.extend(os.environ.get("NO_PROXY", "").split(","))
+
+    for raw_entry in combined:
+        parsed = _parse_no_proxy_entry(raw_entry)
+        if parsed is None:
+            continue
+        pat, entry_port = parsed
+        if not pat:
+            continue
+        if entry_port is not None and (target_port is None or target_port != entry_port):
+            continue
+        if pat == "*":
+            return True
+        if "/" in pat:
+            if ip_obj is not None:
+                try:
+                    net = ipaddress.ip_network(pat, strict=False)
+                except ValueError:
+                    continue
+                if ip_obj.version == net.version and ip_obj in net:
+                    return True
+            continue
+        try:
+            pat_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(pat.split("%", 1)[0])
+        except ValueError:
+            pat_ip = None
+        if pat_ip is not None:
+            if ip_obj is not None and ip_obj == pat_ip:
+                return True
+            continue
+        pat_l = pat.strip().lstrip(".").rstrip(".").lower()
+        if pat_l and (host_l == pat_l or host_l.endswith("." + pat_l)):
+            return True
+    return False
+
+
+class CIDRProxyHandler(urllib.request.ProxyHandler):
+    """ProxyHandler that honors loopback and CIDR-aware NO_PROXY rules."""
+
+    def proxy_open(self, req: urllib.request.Request, proxy: str, type: str) -> Any:
+        parsed = urllib.parse.urlsplit(req.full_url)
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is None:
+            port = _default_port(parsed.scheme)
+        if proxy_bypass_cidr(parsed.hostname or "", port):
+            return None
+        return super().proxy_open(req, proxy, type)
+
+
+def api_opener(*handlers: Any, track: Callable[[Any], Any] | None = None,
                check_cancel: Callable[[], None] | None = None) -> urllib.request.OpenerDirector:
     """Only the configured endpoint may receive an API request, including its headers and body."""
     def create(*args: Any, **kwargs: Any) -> Any:
@@ -146,7 +294,17 @@ def api_opener(*, track: Callable[[Any], Any] | None = None,
             # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
             return self.do_open(_HTTPSConn, req, context=self._context)
 
-    return urllib.request.build_opener(_NoRedirect, _HTTPHandler(), _HTTPSHandler())
+    has_proxy = any(
+        isinstance(h, urllib.request.ProxyHandler)
+        or (isinstance(h, type) and issubclass(h, urllib.request.ProxyHandler))
+        for h in handlers
+    )
+    base: list[Any] = [_NoRedirect]
+    if not has_proxy:
+        base.append(CIDRProxyHandler())
+    base.extend([_HTTPHandler(), _HTTPSHandler()])
+    base.extend(handlers)
+    return urllib.request.build_opener(*base)
 
 
 def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:

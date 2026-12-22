@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import base64
 import codecs
+import contextlib
 import json
+import math
 import os
 import shutil
 import threading
@@ -17,7 +19,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, session, ui
 from freehand.assistant import home as assistant_home
@@ -33,6 +35,63 @@ OUTPUT_MAX = 20000            # characters of a command's output sent to an inte
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
 IMAGES_MAX = attachments.IMAGES_MAX
+_DEFAULT_FAILOVER_RETRY_BUDGET_S = 25.0
+_DEFAULT_GATEWAY_RETRY_BUDGET_S = 90.0
+_RETRY_CFG_KEYS = ("unbounded_connection_retries", "retry_budget_s", "stream_max_retries")
+_DISABLE_BUDGET_TOKENS = frozenset({"unlimited", "none", "off", "false", "inf", "infinity"})
+_MISSING = object()
+
+
+def _failover_retry_budget_s() -> float:
+    raw = os.environ.get("FREEHAND_FAILOVER_RETRY_BUDGET_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            return _DEFAULT_FAILOVER_RETRY_BUDGET_S
+        if math.isfinite(val):
+            return max(1.0, val)
+    return _DEFAULT_FAILOVER_RETRY_BUDGET_S
+
+
+def _parse_optional_budget(raw: Any) -> float | None:
+    if raw is None or raw is False:
+        return None
+    if isinstance(raw, bool):
+        return _DEFAULT_GATEWAY_RETRY_BUDGET_S
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if not text:
+            return _DEFAULT_GATEWAY_RETRY_BUDGET_S
+        if text in _DISABLE_BUDGET_TOKENS:
+            return None
+        try:
+            val = float(text)
+        except ValueError:
+            return _DEFAULT_GATEWAY_RETRY_BUDGET_S
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return _DEFAULT_GATEWAY_RETRY_BUDGET_S
+    if not math.isfinite(val):
+        return _DEFAULT_GATEWAY_RETRY_BUDGET_S
+    if val <= 0.0:
+        return None
+    return val
+
+
+def _gateway_retry_budget_s() -> float | None:
+    env_raw = os.environ.get("FREEHAND_GATEWAY_RETRY_BUDGET_S")
+    if env_raw is not None and env_raw.strip():
+        return _parse_optional_budget(env_raw)
+    try:
+        data = assistant_home._read_json(assistant_home._resolve_home_path() / "assistant.json")
+    except Exception:  # noqa: BLE001
+        return _DEFAULT_GATEWAY_RETRY_BUDGET_S
+    if not isinstance(data, dict) or "gateway_retry_budget_s" not in data:
+        return _DEFAULT_GATEWAY_RETRY_BUDGET_S
+    return _parse_optional_budget(data.get("gateway_retry_budget_s"))
 
 
 
@@ -748,6 +807,41 @@ class Controller:
         )
         self._apply_provider_profile_now(overrides)
 
+    @contextlib.contextmanager
+    def _scoped_retry_policy(self, *, is_gateway: bool, has_next_candidate: bool) -> Iterator[None]:
+        if not has_next_candidate and not is_gateway:
+            yield
+            return
+        cfg = self.agent.cfg
+        saved = {key: cfg.get(key, _MISSING) for key in _RETRY_CFG_KEYS}
+        raw_max = cfg.get("stream_max_retries")
+        orig_max = int(5 if raw_max is None else raw_max)
+        raw_budget = cfg.get("retry_budget_s")
+        orig_budget = float(raw_budget) if raw_budget is not None else None
+        try:
+            if has_next_candidate:
+                failover_budget = _failover_retry_budget_s()
+                cfg["unbounded_connection_retries"] = False
+                cfg["stream_max_retries"] = min(orig_max, 2)
+                cfg["retry_budget_s"] = (
+                    min(orig_budget, failover_budget) if orig_budget is not None else failover_budget
+                )
+            elif is_gateway:
+                gw_budget = _gateway_retry_budget_s()
+                if gw_budget is not None:
+                    cfg["unbounded_connection_retries"] = False
+                    cfg["stream_max_retries"] = min(orig_max, 4)
+                    cfg["retry_budget_s"] = (
+                        min(orig_budget, gw_budget) if orig_budget is not None else gw_budget
+                    )
+            yield
+        finally:
+            for key, value in saved.items():
+                if value is _MISSING:
+                    cfg.pop(key, None)
+                else:
+                    cfg[key] = value
+
     # ---- turns ---------------------------------------------------------------------------------------------------- #
     def active_origin(self) -> dict[str, str] | None:
         """Return the gateway origin metadata for the currently running turn, if any."""
@@ -1086,11 +1180,13 @@ class Controller:
                 return st_val, sum_val
 
         img_parts = [p for p in parts if p]
+        is_gateway = bool(turn_source and str(turn_source).startswith("gateway:"))
         status = "error"
         summary = ""
         try:
             if plan is None:
-                status, summary = self.agent.submit(text, img_parts, clear_cancel=False, on_cancel=stopped)
+                with self._scoped_retry_policy(is_gateway=is_gateway, has_next_candidate=False):
+                    status, summary = self.agent.submit(text, img_parts, clear_cancel=False, on_cancel=stopped)
             else:
                 primary, fallbacks, cooldown_s, _was_deg = plan
                 candidates, probing_primary = self._ordered_candidates(primary, fallbacks, time.time())
@@ -1104,7 +1200,12 @@ class Controller:
                     try:
                         if str(self.agent.cfg.get("profile_name") or "") != cand:
                             self._apply_profile_by_name(cand)
-                        status, summary = _exec_attempt(img_parts)
+                        has_next_candidate = (idx + 1) < len(candidates)
+                        with self._scoped_retry_policy(
+                            is_gateway=is_gateway,
+                            has_next_candidate=has_next_candidate,
+                        ):
+                            status, summary = _exec_attempt(img_parts)
                     except (Cancelled, KeyboardInterrupt, SessionBusy):
                         raise
                     except Exception as exc:  # noqa: BLE001
