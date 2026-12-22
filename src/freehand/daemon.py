@@ -207,6 +207,61 @@ def status() -> dict[str, Any]:
     }
 
 
+def restart(
+    cwd: Path,
+    *,
+    port: int | None = None,
+    start_gateway: bool = True,
+    timeout: float = START_TIMEOUT_S,
+    use_systemd: bool = True,
+    service_label: str = "",
+    scope: str = "auto",
+    wait_idle: float = 0.0,
+    delay: float = 1.0,
+) -> dict[str, Any]:
+    """Restart the persistent daemon, preserving Linux systemd service ownership.
+
+    When managed by a Linux systemd service, delegates to `systemctl [--user] restart`.
+    If called from inside that service's own cgroup (where `KillMode=control-group` would
+    kill an in-cgroup restart mid-flight), automatically detaches via `systemd-run [--user]`.
+    """
+    if use_systemd:
+        from freehand.gateway import service as gw_service
+
+        if gw_service.resolve_platform("auto") == "linux":
+            current = status()
+            old_pid = current.get("pid") if current.get("running") else None
+            current_url = current.get("url") if current.get("running") else None
+            managed = gw_service.detect_managed_systemd_service(
+                daemon_pid=old_pid,
+                label=service_label,
+                scope=scope,
+            )
+            if managed is not None:
+                if port is not None or not start_gateway:
+                    flag = "--port" if port is not None else "--no-gateway"
+                    raise RuntimeError(
+                        f"Daemon is managed by systemd service {managed['unit']} ({managed['scope']} scope); "
+                        f"cannot apply {flag} via `daemon restart`. "
+                        "Update the service unit with `ray gateway service-config --install` "
+                        "or stop the service from outside its cgroup first."
+                    )
+                return gw_service.restart_systemd_service(
+                    managed["unit"],
+                    scope=managed["scope"],
+                    detach=bool(managed.get("in_same_cgroup")),
+                    delay_s=delay,
+                    wait_idle_s=wait_idle,
+                    timeout_s=timeout,
+                    old_pid=old_pid,
+                    current_url=current_url,
+                    status_fn=status,
+                )
+
+    stop(force=True)
+    return ensure(cwd, persistent=True, port=port, start_gateway=start_gateway)
+
+
 def _remove_own_state(path: Path, tmp: Path) -> None:
     for attempt in range(40):
         current = read_state()

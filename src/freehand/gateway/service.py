@@ -7,6 +7,7 @@ import ntpath
 import os
 import plistlib
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -26,6 +27,43 @@ _SYSTEMD_SYSTEM_DIR = Path("/etc/systemd/system")
 _RUN_USER_DIR = Path("/run/user")
 _WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _WIN_TASK_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_USER_MANAGER_SERVICE_RE = re.compile(r"^user@\d+\.service$")
+_SYSTEMD_SHOW_PROPS: tuple[str, ...] = (
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "UnitFileState",
+    "MainPID",
+    "KillMode",
+    "Restart",
+    "FragmentPath",
+    "Environment",
+)
+_SYSTEMD_IDLE_RESTART_SCRIPT = (
+    "import json, os, subprocess, sys, time, urllib.request\n"
+    "home, wait_s, delay_s, ctl = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4:]\n"
+    "if delay_s > 0:\n"
+    "    time.sleep(delay_s)\n"
+    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+    "deadline = time.monotonic() + max(0.0, wait_s)\n"
+    "while wait_s > 0 and time.monotonic() < deadline:\n"
+    "    try:\n"
+    "        with open(os.path.join(home, 'web.json'), encoding='utf-8') as f:\n"
+    "            st = json.load(f)\n"
+    "        base = str(st.get('url', '')).split('/?', 1)[0]\n"
+    "        tok = str(st.get('token', ''))\n"
+    "        if not base or not tok:\n"
+    "            break\n"
+    "        req = urllib.request.Request(base + '/api/ping', headers={'Authorization': 'Bearer ' + tok})\n"
+    "        with opener.open(req, timeout=2.0) as r:\n"
+    "            ans = json.loads(r.read() or b'{}')\n"
+    "        if not ans.get('busy'):\n"
+    "            break\n"
+    "    except Exception:\n"
+    "        break\n"
+    "    time.sleep(0.5)\n"
+    "raise SystemExit(subprocess.call(ctl))\n"
+)
 
 _BLOCKED_ENV_NAMES = frozenset({
     "ALL_PROXY",
@@ -1013,3 +1051,374 @@ def uninstall_service(
     if remove_error:
         out_dict["error"] = remove_error
     return out_dict
+
+
+def read_proc_cgroup(pid: int | str = "self", *, proc_root: Path = Path("/proc")) -> str:
+    """Return raw `/proc/<pid>/cgroup` contents, or an empty string if unavailable."""
+    try:
+        return (proc_root / str(pid) / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def parse_systemd_cgroup(cgroup_text: str) -> tuple[str, str] | None:
+    """Extract `(unit_name, scope)` for a `.service` unit from `/proc/<pid>/cgroup` text.
+
+    Supports cgroup v2 (`0::/...`), cgroup v1 (`N:name=systemd:/...`), and hybrid layouts.
+    Distinguishes user services under `user@<uid>.service/.../<unit>.service` (`scope='user'`)
+    from system services (`scope='system'`), ignoring `user@<uid>.service` itself and `.scope` units.
+    """
+    for line in str(cgroup_text or "").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _hier, controllers, raw_path = parts
+        ctrl_tokens = [tok.strip() for tok in controllers.split(",") if tok.strip()]
+        if controllers != "" and "name=systemd" not in ctrl_tokens and "systemd" not in ctrl_tokens:
+            continue
+        segments = [seg for seg in raw_path.strip().split("/") if seg]
+        if not segments:
+            continue
+        user_mgr_idx = next(
+            (idx for idx, seg in enumerate(segments) if _USER_MANAGER_SERVICE_RE.match(seg)),
+            None,
+        )
+        if user_mgr_idx is not None:
+            for seg in reversed(segments[user_mgr_idx + 1:]):
+                if seg.endswith(".service"):
+                    return seg, "user"
+            continue
+        for seg in reversed(segments):
+            if seg.endswith(".service"):
+                return seg, "system"
+    return None
+
+
+def is_same_systemd_cgroup(
+    unit_name: str,
+    *,
+    scope: str | None = None,
+    cgroup_text: str | None = None,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Return True if the current process runs inside `unit_name`'s systemd cgroup."""
+    _base, normalized_unit = _normalize_systemd_unit_name(unit_name)
+    text = read_proc_cgroup("self", proc_root=proc_root) if cgroup_text is None else cgroup_text
+    parsed = parse_systemd_cgroup(text)
+    if parsed is None:
+        return False
+    self_unit, self_scope = parsed
+    if self_unit != normalized_unit:
+        return False
+    if scope is not None and self_scope != scope:
+        return False
+    return True
+
+
+def _parse_systemd_show(stdout: str) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for line in str(stdout or "").splitlines():
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        props[key.strip()] = val.strip()
+    return props
+
+
+def _parse_systemd_environment(raw_env: str) -> dict[str, str]:
+    env_map: dict[str, str] = {}
+    text = str(raw_env or "").strip()
+    if not text:
+        return env_map
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    for token in tokens:
+        if "=" not in token:
+            continue
+        key, val = token.split("=", 1)
+        if key:
+            env_map[key] = val
+    return env_map
+
+
+def _systemd_unit_matches_home(props: dict[str, str]) -> bool:
+    """Verify a systemd unit's Environment targets the active FREEHAND_HOME / FREEHAND_ASSISTANT_HOME."""
+    unit_env = _parse_systemd_environment(props.get("Environment", ""))
+    cur_fh = auth.home().expanduser().resolve()
+    cur_ah = assistant_home.assistant_home().expanduser().resolve()
+    unit_fh = unit_env.get("FREEHAND_HOME")
+    unit_ah = unit_env.get("FREEHAND_ASSISTANT_HOME")
+    if unit_fh:
+        if Path(unit_fh).expanduser().resolve() != cur_fh:
+            return False
+    if unit_ah:
+        if Path(unit_ah).expanduser().resolve() != cur_ah:
+            return False
+    if unit_fh or unit_ah:
+        return True
+    default_fh = (Path.home() / ".freehand").expanduser().resolve()
+    return cur_fh == default_fh
+
+
+def _resolve_linux_binary(name: str, env: dict[str, str], *, runner: CommandRunner | None) -> str | None:
+    if runner is not None:
+        return name
+    found = shutil.which(name, path=env.get("PATH"))
+    if found:
+        return found
+    for candidate in (f"/usr/bin/{name}", f"/bin/{name}"):
+        p = Path(candidate)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+def detect_managed_systemd_service(
+    *,
+    daemon_pid: int | None = None,
+    label: str = "",
+    scope: str = "auto",
+    runner: CommandRunner | None = None,
+    proc_root: Path = Path("/proc"),
+    platform: str = "auto",
+) -> dict[str, Any] | None:
+    """Detect whether the persistent daemon is managed by a Linux systemd service.
+
+    When `daemon_pid` is running, checks `/proc/<daemon_pid>/cgroup` first so custom unit
+    labels are recognized, and verifies ownership via `systemctl show` (`MainPID == daemon_pid`,
+    or active unit in the same cgroup matching `FREEHAND_HOME`). When stopped, matches the
+    installed unit only if its `Environment` matches the active `FREEHAND_HOME` / assistant home.
+    """
+    if resolve_platform(platform) != "linux":
+        return None
+    if runner is None and not _has_system_systemd():
+        return None
+
+    candidates: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    explicit_unit = _normalize_systemd_unit_name(label)[1] if str(label or "").strip() else ""
+    if daemon_pid is not None and int(daemon_pid) > 0:
+        pid_cg = parse_systemd_cgroup(read_proc_cgroup(int(daemon_pid), proc_root=proc_root))
+        if pid_cg is not None:
+            cg_unit, cg_scope = pid_cg
+            if (not explicit_unit or cg_unit == explicit_unit) and (scope == "auto" or cg_scope == scope):
+                seen.add((cg_unit, cg_scope))
+                candidates.append((cg_unit, cg_scope, "pid_cgroup"))
+
+    resolved_scope = resolve_linux_scope(scope)
+    _unit_base, default_unit = _normalize_systemd_unit_name(label)
+    if (default_unit, resolved_scope) not in seen:
+        seen.add((default_unit, resolved_scope))
+        candidates.append((default_unit, resolved_scope, "unit_file"))
+
+    for unit_name, cand_scope, source in candidates:
+        sub_env = _build_systemd_env(cand_scope)
+        ctl = _resolve_linux_binary("systemctl", sub_env, runner=runner)
+        if not ctl:
+            return None
+        prefix = [ctl] if cand_scope == "system" else [ctl, "--user"]
+        show_cmd = [
+            *prefix,
+            "show",
+            unit_name,
+            *(f"--property={prop}" for prop in _SYSTEMD_SHOW_PROPS),
+        ]
+        rc, out, _err = _invoke_runner(runner, show_cmd, env=sub_env)
+        if rc != 0:
+            continue
+        props = _parse_systemd_show(out)
+        if props.get("LoadState") != "loaded":
+            continue
+        try:
+            main_pid = int(props.get("MainPID") or 0)
+        except ValueError:
+            main_pid = 0
+
+        if daemon_pid is not None and int(daemon_pid) > 0:
+            pid_matches = (main_pid == int(daemon_pid)) or (
+                source == "pid_cgroup"
+                and props.get("ActiveState") == "active"
+                and _systemd_unit_matches_home(props)
+            )
+            if not pid_matches:
+                continue
+        else:
+            active_state = props.get("ActiveState", "").lower()
+            unit_file_state = props.get("UnitFileState", "").lower()
+            if active_state == "inactive" and unit_file_state in ("disabled", "masked", "masked-runtime"):
+                continue
+            if not _systemd_unit_matches_home(props):
+                continue
+
+        return {
+            "managed_by": "systemd",
+            "unit": unit_name,
+            "scope": cand_scope,
+            "load_state": props.get("LoadState", ""),
+            "active_state": props.get("ActiveState", ""),
+            "sub_state": props.get("SubState", ""),
+            "main_pid": main_pid,
+            "kill_mode": props.get("KillMode", ""),
+            "restart_policy": props.get("Restart", ""),
+            "fragment_path": props.get("FragmentPath", ""),
+            "in_same_cgroup": is_same_systemd_cgroup(
+                unit_name,
+                scope=cand_scope,
+                proc_root=proc_root,
+            ),
+        }
+    return None
+
+
+def restart_systemd_service(
+    unit_name: str,
+    *,
+    scope: str = "user",
+    detach: bool = False,
+    delay_s: float = 1.0,
+    wait_idle_s: float = 0.0,
+    timeout_s: float = 30.0,
+    old_pid: int | None = None,
+    current_url: str | None = None,
+    runner: CommandRunner | None = None,
+    status_fn: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Restart a managed Linux systemd daemon service.
+
+    When `detach=True` (used when the caller runs inside `unit_name`'s own cgroup), schedules
+    the `systemctl [--user] restart` in a separate transient unit via `systemd-run [--user]`
+    so `KillMode=control-group` does not kill the restart command before the new service starts.
+    """
+    _base, normalized_unit = _normalize_systemd_unit_name(unit_name)
+    resolved_scope = resolve_linux_scope(scope)
+    sub_env = _build_systemd_env(resolved_scope)
+    ctl = _resolve_linux_binary("systemctl", sub_env, runner=runner)
+    if not ctl:
+        raise RuntimeError(f"Cannot restart systemd service {normalized_unit}: systemctl not found on PATH.")
+    restart_cmd = [ctl, "restart", normalized_unit] if resolved_scope == "system" else [ctl, "--user", "restart", normalized_unit]
+    manual_restart = " ".join(shlex.quote(part) for part in restart_cmd)
+
+    delay_val = max(0.0, float(delay_s))
+    wait_idle_val = max(0.0, float(wait_idle_s))
+
+    if detach:
+        srun = _resolve_linux_binary("systemd-run", sub_env, runner=runner)
+        if not srun:
+            srun_hint = (
+                f"systemd-run --collect {manual_restart}"
+                if resolved_scope == "system"
+                else f"systemd-run --user --collect {manual_restart}"
+            )
+            raise RuntimeError(
+                f"Caller is inside {normalized_unit}'s cgroup and `systemd-run` was not found; "
+                "refusing in-cgroup stop/start because systemd KillMode=control-group would terminate "
+                f"the restart mid-flight. Run `{srun_hint}` or `{manual_restart}` from outside the service cgroup."
+            )
+        transient_unit = f"freehand-daemon-restart-{int(time.time())}-{os.getpid()}-{secrets.token_hex(3)}.service"
+        if wait_idle_val > 0.0 and not getattr(sys, "frozen", False):
+            payload_cmd = [
+                sys.executable,
+                "-c",
+                _SYSTEMD_IDLE_RESTART_SCRIPT,
+                str(auth.home()),
+                f"{wait_idle_val:.3f}",
+                f"{delay_val:.3f}",
+                *restart_cmd,
+            ]
+        elif delay_val > 0.0:
+            sh_bin = "/bin/sh" if (runner is not None or Path("/bin/sh").exists()) else (shutil.which("sh") or "sh")
+            payload_cmd = [sh_bin, "-c", f"sleep {delay_val:.3f} && exec {manual_restart}"]
+        else:
+            payload_cmd = list(restart_cmd)
+
+        run_cmd = [srun]
+        if resolved_scope == "user":
+            run_cmd.append("--user")
+        run_cmd.extend([
+            f"--unit={transient_unit}",
+            "--collect",
+            f"--description=Restart {normalized_unit} outside its cgroup",
+        ])
+        if resolved_scope == "user":
+            for env_key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                env_val = sub_env.get(env_key)
+                if env_val:
+                    run_cmd.append(f"--setenv={env_key}={env_val}")
+        run_cmd.append("--")
+        run_cmd.extend(payload_cmd)
+
+        rc, out, err = _invoke_runner(runner, run_cmd, env=sub_env)
+        if rc != 0:
+            detail = (err or out or f"exit {rc}").strip()
+            raise RuntimeError(
+                f"Failed to schedule detached systemd restart for {normalized_unit} via systemd-run ({detail}); "
+                "refusing in-cgroup stop/start to avoid KillMode=control-group termination. "
+                f"Run `{manual_restart}` from outside the service cgroup."
+            )
+        result: dict[str, Any] = {
+            "managed_by": "systemd",
+            "unit": normalized_unit,
+            "scope": resolved_scope,
+            "detached": True,
+            "scheduled": True,
+            "in_same_cgroup": True,
+            "transient_unit": transient_unit,
+            "delay_s": delay_val,
+            "wait_idle_s": wait_idle_val,
+            "commands": [run_cmd],
+        }
+        if current_url:
+            result["url"] = current_url
+        return result
+
+    rc, out, err = _invoke_runner(runner, restart_cmd, env=sub_env)
+    if rc != 0:
+        detail = (err or out or f"exit {rc}").strip()
+        raise RuntimeError(f"Failed to restart systemd service {normalized_unit} ({resolved_scope}): {detail}")
+
+    if status_fn is None:
+        from freehand import daemon
+        probe = daemon.status
+    else:
+        probe = status_fn
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    last: dict[str, Any] = {}
+    while True:
+        try:
+            raw = probe()
+            last = raw if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001
+            last = {}
+        new_pid = last.get("pid")
+        pid_ready = old_pid is None or new_pid is None or new_pid != old_pid
+        if last.get("running") and pid_ready:
+            return {
+                "url": last.get("url") or current_url or "",
+                "pid": new_pid,
+                "version": last.get("version"),
+                "build": last.get("build"),
+                "persistent": bool(last.get("persistent", True)),
+                "reused": False,
+                "stale": False,
+                "managed_by": "systemd",
+                "unit": normalized_unit,
+                "scope": resolved_scope,
+                "detached": False,
+                "in_same_cgroup": False,
+                "commands": [restart_cmd],
+            }
+        if time.monotonic() >= deadline:
+            journal_hint = (
+                f"journalctl -u {shlex.quote(normalized_unit)}"
+                if resolved_scope == "system"
+                else f"journalctl --user -u {shlex.quote(normalized_unit)}"
+            )
+            raise RuntimeError(
+                f"Systemd service {normalized_unit} restarted, but daemon did not become ready "
+                f"within {float(timeout_s):.0f}s; check `{journal_hint}`."
+            )
+        time.sleep(0.25)
