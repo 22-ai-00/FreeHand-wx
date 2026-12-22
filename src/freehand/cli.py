@@ -1772,16 +1772,41 @@ def cmd_notify(args: argparse.Namespace) -> int:
         else:
             print(f"Queued pending mention {entry['id']}: {entry['text']}")
         return 0
+    reply_to = str(getattr(args, "reply_to", "") or "").strip()
+    in_thread = bool(getattr(args, "in_thread", False))
+    if in_thread and not reply_to:
+        err = "--in-thread requires --reply-to <message_id>."
+        print(json.dumps({"delivered": False, "error": err}) if as_json else err, file=sys.stderr)
+        return 2
+    mentions: list[str] = []
+    for raw_at in (getattr(args, "at", None) or []):
+        for part in str(raw_at).split(","):
+            part = part.strip()
+            if part:
+                mentions.append(part)
+    as_text = bool(getattr(args, "as_text", False))
+    allow_self_at = bool(getattr(args, "allow_self_at", False))
     channel = str(getattr(args, "channel", "") or getattr(args, "platform", "") or "auto")
+    payload: dict[str, Any] = {
+        "message": args.message,
+        "channel": channel,
+        "platform": args.platform or "",
+        "chat_id": args.chat or "",
+        "subject": getattr(args, "subject", "") or "",
+    }
+    if reply_to:
+        payload["reply_to"] = reply_to
+    if in_thread:
+        payload["reply_in_thread"] = True
+    if as_text:
+        payload["as_text"] = True
+    if mentions:
+        payload["mentions"] = mentions
+    if allow_self_at:
+        payload["allow_self_mention"] = True
     try:
         client = discover_hub()
-        res = client.request("/api/assistant/notify", {
-            "message": args.message,
-            "channel": channel,
-            "platform": args.platform or "",
-            "chat_id": args.chat or "",
-            "subject": getattr(args, "subject", "") or "",
-        })
+        res = client.request("/api/assistant/notify", payload)
     except AttachError as exc:
         print(json.dumps({"delivered": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
         return 1
@@ -1792,7 +1817,15 @@ def cmd_notify(args: argparse.Namespace) -> int:
         print(f"Broadcast delivered to: {', '.join(ok_plats) or '(none)'}.")
     else:
         fb = " (fallback)" if res.get("fallback_used") else ""
-        print(f"Delivered to {res.get('platform')}:{res.get('chat_id')}{fb}.")
+        target_chat = res.get("chat_id") or ""
+        target_reply = res.get("reply_to") or ""
+        if target_chat:
+            suffix = f" (reply_to={target_reply})" if target_reply else ""
+            print(f"Delivered to {res.get('platform')}:{target_chat}{suffix}{fb}.")
+        elif target_reply:
+            print(f"Delivered to {res.get('platform')} (reply_to={target_reply}){fb}.")
+        else:
+            print(f"Delivered to {res.get('platform')}:{target_chat}{fb}.")
     return 0 if res.get("delivered") else 1
 
 
@@ -3857,6 +3890,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--platform", default="")
     p.add_argument("--chat", default="")
     p.add_argument("--subject", default="", help=t("可选邮件主题", "optional email subject"))
+    p.add_argument("--reply-to", default="",
+                   help=t("可选回复的目标消息 ID（如飞书 om_...）",
+                          "optional message ID to reply to (e.g. Feishu om_...)"))
+    p.add_argument("--in-thread", action="store_true",
+                   help=t("配合 --reply-to 在飞书话题内回复",
+                          "reply inside the Feishu topic thread when used with --reply-to"))
+    p.add_argument("--as-text", action="store_true",
+                   help=t("强制按标准纯文本消息发送（跳过飞书富文本卡片自动升级，便于机器人互 @）",
+                          "send as a standard plain text message (bypasses Feishu Card upgrade for bot @mentions)"))
+    p.add_argument("--at", action="append", default=[],
+                   help=t("飞书 @提及 目标（open_id 或 open_id:显示名，可重复或逗号分隔；自动走纯文本并启用防自 @ 护栏）",
+                          "Feishu @mention target (open_id or open_id:Name; repeatable/comma-separated; implies text & self-mention guard)"))
+    p.add_argument("--allow-self-at", action="store_true",
+                   help=t("显式允许 @机器人自身 open_id（默认阻止以防死循环）",
+                          "explicitly allow mentioning the bot's own open_id (blocked by default to prevent loops)"))
     p.add_argument("--mention", action="store_true",
                    help=t("作为单面“顺口提”记入 assistant.json，而非立即推送",
                           "queue as a single-surface '顺口提' note in assistant.json instead of pushing"))

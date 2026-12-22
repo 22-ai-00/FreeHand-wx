@@ -1578,14 +1578,31 @@ class Handler(BaseHTTPRequestHandler):
             gateway = getattr(hub, "gateway", None)
             if gateway is None:
                 raise ApiError(409, "Gateway is not active.", code="gateway_inactive")
+            raw_in_thread = data.get("reply_in_thread")
+            reply_in_thread = bool(raw_in_thread) if raw_in_thread is not None else None
+            raw_mentions = data.get("mentions")
+            if raw_mentions is not None and not isinstance(raw_mentions, (list, tuple, str, dict)):
+                raise ApiError(400, "mentions must be a list, string, or object.")
+            as_text = bool(data.get("as_text")) or str(data.get("msg_type") or "").strip().lower() == "text"
             res = gateway.notify_owner(
                 msg_text,
                 platform=str(data.get("platform") or ""),
                 channel=str(data.get("channel") or ""),
                 chat_id=str(data.get("chat_id") or data.get("chat") or ""),
                 subject=str(data.get("subject") or ""),
+                reply_to=str(data.get("reply_to") or ""),
+                reply_in_thread=reply_in_thread,
+                as_text=as_text,
+                mentions=raw_mentions or (),
+                allow_self_mention=bool(data.get("allow_self_mention")),
             )
             if not res.get("delivered"):
+                if res.get("error_code") == "invalid_request":
+                    raise ApiError(
+                        400,
+                        str(res.get("error") or "Invalid notification request."),
+                        code="invalid_request",
+                    )
                 raise ApiError(
                     409,
                     str(res.get("error") or "Notification could not be delivered."),

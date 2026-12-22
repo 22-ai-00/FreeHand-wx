@@ -333,6 +333,9 @@ specific platform:
 ray notify "Build finished" --channel auto
 ray notify "Important alert" --channel all
 ray notify "Detailed report" --channel email --subject "Daily Digest"
+# Feishu bot-to-bot @mention: forces standard text delivery (reliable peer webhook trigger)
+# with a fail-closed self-mention loop guard and optional topic-thread reply
+ray notify "Please verify this checkpoint." --platform feishu --reply-to om_xxx --in-thread --at ou_peer:PeerBot
 ```
 
 ---
