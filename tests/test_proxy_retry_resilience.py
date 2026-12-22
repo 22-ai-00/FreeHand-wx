@@ -538,6 +538,65 @@ def test_gateway_handle_inbound_queued_reaction_and_throttled_notices(tmp_path, 
     assert len(adapter.sent) == 2 and "still running" in adapter.sent[1].text and "/stop" in adapter.sent[1].text
 
 
+def test_feishu_typing_reaction_clears_initial_and_queued_on_turn_end(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from freehand.gateway.adapters.feishu import FeishuAdapter
+
+    monkeypatch.setenv("RAY_LANG", "zh")
+    typing_added: list[str] = []
+    typing_removed: list[tuple[str, str]] = []
+    seq = [0]
+
+    class _TypingChannel:
+        async def add_typing_reaction(self, message_id: str) -> str:
+            seq[0] += 1
+            typing_added.append(message_id)
+            return f"typ_{seq[0]}"
+
+        async def remove_typing_reaction(self, message_id: str, reaction_id: str) -> bool:
+            typing_removed.append((message_id, reaction_id))
+            return True
+
+        async def send(self, _to: str, _payload: dict[str, Any], _opts: dict[str, Any] | None = None):
+            return SimpleNamespace(success=True, message_id="om_live", error=None, raw={"code": 0})
+
+        async def update_card(self, message_id: str, _card: dict[str, Any]):
+            return SimpleNamespace(success=True, message_id=message_id, error=None, raw={"code": 0})
+
+        async def add_reaction(self, _message_id: str, _emoji_type: str):
+            return SimpleNamespace(success=True, raw={"code": 0, "data": {"reaction_id": "ok_1"}})
+
+    sdir = tmp_path / "sess_typ"
+    sdir.mkdir()
+    ctrl = _DummyController(sdir)
+    store = ChannelStore(tmp_path / "channels.json")
+    store.allow_owner("feishu", "owner-1")
+    adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=_TypingChannel(), home_root=tmp_path)
+    mgr = GatewayManager(_DummyHub(ctrl), store=store, adapters={"feishu": adapter})
+    key = (sdir.name, "feishu", "oc_typ")
+    stream = _DeliveryStream(mgr, key, ctrl, adapter, "oc_typ", "om_init")
+    mgr._deliveries[key] = stream
+    stream.start()
+    try:
+        stream.inbox.put({"type": "model_call", "turn": 1})
+        _wait_for(lambda: "om_init" in typing_added)
+        res = mgr.handle_inbound(InboundMessage(
+            platform="feishu", chat_id="oc_typ", sender_id="owner-1",
+            message_id="om_queued_1", is_dm=True, text="follow up",
+        ))
+        assert res["status"] == "queued"
+        assert typing_added == ["om_init", "om_queued_1"]
+        stream.inbox.put({"type": "text", "delta": "Done!"})
+        stream.inbox.put({"type": "turn_end", "status": "replied"})
+        _wait_for(lambda: len(typing_removed) == 2)
+        assert set(typing_removed) == {("om_init", "typ_1"), ("om_queued_1", "typ_2")}
+    finally:
+        stream.inbox.put({"type": "idle"})
+        if stream.thread:
+            stream.thread.join(2.0)
+        adapter.stop()
+
+
 # ---- 5. Standalone daemon env hygiene ---------------------------------------------------------------------------- #
 def test_daemon_env_strips_proxies_and_preserves_tool_bins(monkeypatch):
     fake_home = Path("/home/demo")

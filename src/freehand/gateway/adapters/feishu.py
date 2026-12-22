@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import mimetypes
@@ -30,11 +31,15 @@ from freehand.gateway.feishu_card import (
     MAX_MESSAGE_CHARS,
     MAX_NATIVE_TABLES,
     MAX_TABLE_COLUMNS,
+    PROCESS_ELEMENT_ID,
+    STATUS_ELEMENT_ID,
     STREAM_ELEMENT_ID,
     build_collapsible_process_panel,
     build_final_turn_card,
     build_live_patch_card,
+    build_live_process_markdown,
     build_live_progress_markdown,
+    build_live_turn_card_spec,
     build_markdown_card as _card_build_markdown_card,
     build_safe_markdown_card as _card_build_safe_markdown_card,
     build_secret_input_card,
@@ -43,6 +48,7 @@ from freehand.gateway.feishu_card import (
     clean_card_summary,
     collect_local_image_paths,
     format_elapsed,
+    format_live_status_markdown,
     format_turn_footer,
     has_markdown_formatting,
     normalize_secret_kind,
@@ -61,6 +67,7 @@ _MENTION_RE = re.compile(r"@_user_\d+\s*")
 _REACTION_CACHE_MAX = 512
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CARDKIT_PERMISSION_CODES = frozenset({99991672, 99991679, 99991680, 99991681, 230003, 230010})
+_CARDKIT_SCHEMA_CODES = frozenset({230001, 200610})
 _CARDKIT_AUTH_URL_RE = re.compile(r"https://open\.(?:feishu\.cn|larksuite\.com)/app/[^\s\"'<>)\]}]+")
 _CARDKIT_SCOPES_QUERY = "cardkit:card:write,cardkit:card"
 _CARDKIT_PERMISSION_TOKENS = (
@@ -179,6 +186,21 @@ def _is_cardkit_permission_error(exc: BaseException) -> bool:
             pass
     msg = str(exc).lower()
     return any(tok in msg for tok in _CARDKIT_PERMISSION_TOKENS)
+
+
+def _is_cardkit_schema_error(exc: BaseException) -> bool:
+    """Detect Feishu CardKit schema/validation rejections (e.g. unsupported streaming element)."""
+    raw_code = getattr(exc, "raw_code", None)
+    code = getattr(exc, "code", None)
+    ctx = getattr(exc, "context", None)
+    for candidate in (code, raw_code, ctx.get("code") if isinstance(ctx, dict) else None):
+        try:
+            if candidate is not None and int(candidate) in _CARDKIT_SCHEMA_CODES:
+                return True
+        except (TypeError, ValueError):
+            pass
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("230001", "200610", "invalid message content", "card schema"))
 
 
 def _resolve_cardkit_auth_url(exc: BaseException, *, app_id: str, domain: str) -> str:
@@ -387,6 +409,7 @@ def parse_feishu_event(
 
 def _emoji_type(emoji: str) -> str:
     mapping = {
+        "TYPING": "Typing",
         "THINKING": "THINKING",
         "OK": "OK",
         "DONE": "DONE",
@@ -431,6 +454,7 @@ class FeishuAdapter(PlatformAdapter):
     max_message_chars = MAX_MESSAGE_CHARS
     supports_edit = True
     supports_live_turn_card = True
+    thinking_emoji: str = "Typing"
 
     def __init__(
         self,
@@ -445,6 +469,7 @@ class FeishuAdapter(PlatformAdapter):
         on_provider_activate: Callable[[str], Any] | None = None,
         on_channel_reload: Callable[[], Any] | None = None,
         on_secret_saved: Callable[[dict[str, Any]], Any] | None = None,
+        on_stop_turn: Callable[..., Any] | None = None,
         home_root: Path | None = None,
     ) -> None:
         self.config = dict(config or {})
@@ -464,6 +489,7 @@ class FeishuAdapter(PlatformAdapter):
         self._on_provider_activate = on_provider_activate
         self._on_channel_reload = on_channel_reload
         self._on_secret_saved = on_secret_saved
+        self._on_stop_turn = on_stop_turn
         self._home_root = Path(home_root).expanduser() if home_root is not None else None
         self._secret_nonces: dict[str, dict[str, Any]] = {}
         self._bot_info: dict[str, Any] = {}
@@ -480,6 +506,8 @@ class FeishuAdapter(PlatformAdapter):
         self._reconnects = 0
         self._reaction_ids: dict[tuple[str, str], str] = {}
         self._cardkit_available: bool | None = None
+        self._cardkit_structured_supported: bool | None = None
+        self._cardkit_schema_fallback_logged = False
         self._cardkit_auth_url: str = ""
         self._cardkit_fallback_logged = False
         self._lock = threading.RLock()
@@ -1018,8 +1046,11 @@ class FeishuAdapter(PlatformAdapter):
         chat_id = str(getattr(event, "chat_id", None) or raw_ctx.get("open_chat_id") or "").strip()
         message_id = str(getattr(event, "message_id", None) or raw_ctx.get("open_message_id") or "").strip()
         value = getattr(action, "value", None)
+        if isinstance(value, str) and value.strip():
+            value = _as_dict(value)
         if not isinstance(value, dict):
-            value = raw_action.get("value") if isinstance(raw_action.get("value"), dict) else {}
+            raw_v = raw_action.get("value")
+            value = _as_dict(raw_v) if isinstance(raw_v, str) else (raw_v if isinstance(raw_v, dict) else {})
         form_value = getattr(action, "form_value", None)
         if not isinstance(form_value, dict):
             form_value = raw_action.get("form_value") if isinstance(raw_action.get("form_value"), dict) else {}
@@ -1049,6 +1080,7 @@ class FeishuAdapter(PlatformAdapter):
         on_provider_activate: Callable[[str], Any] | None = None,
         on_channel_reload: Callable[[], Any] | None = None,
         on_secret_saved: Callable[[dict[str, Any]], Any] | None = None,
+        on_stop_turn: Callable[..., Any] | None = None,
         home_root: Path | None = None,
     ) -> None:
         """Attach owner-gate, secret stores, and hot-reload callbacks for card actions."""
@@ -1064,6 +1096,8 @@ class FeishuAdapter(PlatformAdapter):
             self._on_channel_reload = on_channel_reload
         if on_secret_saved is not None and self._on_secret_saved is None:
             self._on_secret_saved = on_secret_saved
+        if on_stop_turn is not None and self._on_stop_turn is None:
+            self._on_stop_turn = on_stop_turn
         if home_root is not None and self._home_root is None:
             self._home_root = Path(home_root).expanduser()
 
@@ -1209,6 +1243,62 @@ class FeishuAdapter(PlatformAdapter):
         action = inner.get("action") if isinstance(inner.get("action"), dict) else {}
         operator_id = str(operator.get("open_id") or "").strip()
         open_chat_id = str(context.get("open_chat_id") or "").strip()
+        open_message_id = str(context.get("open_message_id") or "").strip()
+
+        raw_val = action.get("value")
+        if isinstance(raw_val, str) and raw_val.strip():
+            raw_val = _as_dict(raw_val)
+        value = raw_val if isinstance(raw_val, dict) else {}
+        ray_action = str(value.get("ray_action") or "").strip()
+
+        # Route interactive Stop button callbacks before secret-card nonce handling.
+        if ray_action == "stop_turn":
+            stop_chat = open_chat_id or str(value.get("chat_id") or "").strip()
+            turn_token = str(value.get("turn_token") or "").strip()
+            if not self._is_authorized_owner(operator_id):
+                logger.warning("Feishu stop_turn rejected: unauthorized operator")
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t(
+                            "仅已配对的主人可停止当前任务",
+                            "Only a paired owner may stop the active turn.",
+                        ),
+                    }
+                }
+            if self._on_stop_turn is None:
+                return {"toast": {"type": "info", "content": t("当前任务已结束", "Turn already finished.")}}
+            try:
+                sig = inspect.signature(self._on_stop_turn)
+                accepts_token = "turn_token" in sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_token = False
+            stop_kwargs: dict[str, Any] = {
+                "platform": "feishu",
+                "chat_id": stop_chat,
+                "sender_id": operator_id,
+                "message_id": open_message_id,
+            }
+            if accepts_token:
+                stop_kwargs["turn_token"] = turn_token
+            result = self._on_stop_turn(**stop_kwargs)
+            if isinstance(result, dict) and result.get("authorized") is False:
+                logger.warning("Feishu stop_turn rejected: unauthorized operator")
+                return {
+                    "toast": {
+                        "type": "error",
+                        "content": t(
+                            "仅已配对的主人可停止当前任务",
+                            "Only a paired owner may stop the active turn.",
+                        ),
+                    }
+                }
+            stopped = bool(result.get("stopped")) if isinstance(result, dict) else bool(result)
+            if stopped:
+                return {"toast": {"type": "info", "content": t("正在停止当前任务…", "Stopping current turn…")}}
+            return {"toast": {"type": "info", "content": t("当前任务已结束", "Turn already finished.")}}
 
         # Owner-only gate MUST run before inspecting or consuming any nonce.
         if not self._is_authorized_owner(operator_id):
@@ -1220,8 +1310,6 @@ class FeishuAdapter(PlatformAdapter):
                 }
             }
 
-        value = action.get("value") if isinstance(action.get("value"), dict) else {}
-        ray_action = str(value.get("ray_action") or "").strip()
         nonce = str(value.get("nonce") or "").strip()
         if ray_action not in ("secret_submit", "secret_cancel") or not nonce:
             return {"toast": {"type": "error", "content": t("无效的安全卡片操作", "Invalid secret card action.")}}
@@ -1719,81 +1807,234 @@ class FeishuAdapter(PlatformAdapter):
     async def create_turn_card(
         self,
         chat_id: str,
-        initial_text: str,
+        initial_text: str = "",
         *,
         reply_to: str = "",
         summary: str = "",
+        status_md: str = "",
+        process_md: str = "",
+        answer_md: str | None = None,
+        stop_value: dict[str, Any] | None = None,
+        lang: str = "",
     ) -> dict[str, Any] | None:
-        """Create a single live card via CardKit v1 streaming, auto-falling back to PATCH."""
+        """Create a compact live execution card via CardKit v1, falling back cleanly on schema or scope errors."""
         channel = self._ensure_channel()
+        eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(self._home_root)
+        eff_status = status_md or format_live_status_markdown(tool_count=0, lang=eff_lang)
+        eff_process = process_md or build_live_process_markdown(lang=eff_lang)
+        eff_answer = initial_text if answer_md is None else answer_md
+        eff_stop = dict(stop_value) if isinstance(stop_value, dict) and stop_value else None
+        protected_ans = protect_markdown_urls(eff_answer) if str(eff_answer or "").strip() else "\u200b"
+        base_elements = {
+            STATUS_ELEMENT_ID: protect_markdown_urls(eff_status),
+            PROCESS_ELEMENT_ID: protect_markdown_urls(eff_process),
+            STREAM_ELEMENT_ID: protected_ans,
+        }
         with self._lock:
             try_cardkit = self._cardkit_available is not False
+            try_structured = self._cardkit_structured_supported is not False
         if (
             try_cardkit
             and hasattr(channel, "create_card_instance")
             and hasattr(channel, "send_card_by_reference")
         ):
-            try:
-                spec = build_streaming_card_spec(initial_text, summary=summary)
-                card_id = await channel.create_card_instance(spec)
-                res = await channel.send_card_by_reference(
-                    chat_id,
-                    card_id,
-                    receive_id_type="chat_id",
-                    reply_to=reply_to or None,
-                )
-                mid = str(getattr(res, "message_id", "") or "").strip()
-                if getattr(res, "success", False) and mid:
-                    with self._lock:
-                        self._cardkit_available = True
-                    return {
-                        "mode": "cardkit",
-                        "card_id": str(card_id),
-                        "message_id": mid,
-                        "sequence": 0,
-                        "chat_id": chat_id,
-                    }
-                code, msg = _extract_result_code_msg(res)
-                err = FeishuApiError(msg or "send_card_by_reference failed", code=code)
-                if _is_cardkit_permission_error(err):
-                    self._mark_cardkit_fallback(err)
-                else:
-                    logger.warning("CardKit send_card_by_reference failed; falling back to PATCH: %s", err)
-            except Exception as exc:  # noqa: BLE001
-                if _is_cardkit_permission_error(exc):
-                    self._mark_cardkit_fallback(exc)
-                else:
-                    logger.warning("CardKit create_card_instance failed; falling back to PATCH: %s", exc)
+            if try_structured:
+                try:
+                    spec = build_live_turn_card_spec(
+                        streaming=True,
+                        status_text=eff_status,
+                        process_md=eff_process,
+                        answer_md=eff_answer,
+                        stop_value=eff_stop,
+                        summary=summary,
+                        lang=eff_lang,
+                    )
+                    card_id = await channel.create_card_instance(spec)
+                    res = await channel.send_card_by_reference(
+                        chat_id,
+                        card_id,
+                        receive_id_type="chat_id",
+                        reply_to=reply_to or None,
+                    )
+                    mid = str(getattr(res, "message_id", "") or "").strip()
+                    if getattr(res, "success", False) and mid:
+                        with self._lock:
+                            self._cardkit_available = True
+                            self._cardkit_structured_supported = True
+                        return {
+                            "mode": "cardkit",
+                            "structured": True,
+                            "card_id": str(card_id),
+                            "message_id": mid,
+                            "sequence": 0,
+                            "chat_id": chat_id,
+                            "stop_value": eff_stop,
+                            "lang": eff_lang,
+                            "_elements": dict(base_elements),
+                        }
+                    code, msg = _extract_result_code_msg(res)
+                    err = FeishuApiError(msg or "send_card_by_reference failed", code=code)
+                    if _is_cardkit_permission_error(err):
+                        self._mark_cardkit_fallback(err)
+                        try_cardkit = False
+                    elif _is_cardkit_schema_error(err):
+                        with self._lock:
+                            self._cardkit_structured_supported = False
+                            should_log = not self._cardkit_schema_fallback_logged
+                            self._cardkit_schema_fallback_logged = True
+                        if should_log:
+                            logger.warning(
+                                "CardKit rejected structured live card; falling back to single-element stream: %s",
+                                err,
+                            )
+                        try_structured = False
+                    else:
+                        logger.warning("CardKit send_card_by_reference failed; falling back to PATCH: %s", err)
+                        try_cardkit = False
+                except Exception as exc:  # noqa: BLE001
+                    if _is_cardkit_permission_error(exc):
+                        self._mark_cardkit_fallback(exc)
+                        try_cardkit = False
+                    elif _is_cardkit_schema_error(exc):
+                        with self._lock:
+                            self._cardkit_structured_supported = False
+                            should_log = not self._cardkit_schema_fallback_logged
+                            self._cardkit_schema_fallback_logged = True
+                        if should_log:
+                            logger.warning(
+                                "CardKit rejected structured live card; falling back to single-element stream: %s",
+                                exc,
+                            )
+                        try_structured = False
+                    else:
+                        logger.warning("CardKit create_card_instance failed; falling back to PATCH: %s", exc)
+                        try_cardkit = False
 
-        patch_card = build_live_patch_card(initial_text, summary=summary)
+            if try_cardkit and not try_structured:
+                try:
+                    simple_spec = build_streaming_card_spec(initial_text or eff_answer or eff_status, summary=summary)
+                    card_id = await channel.create_card_instance(simple_spec)
+                    res = await channel.send_card_by_reference(
+                        chat_id,
+                        card_id,
+                        receive_id_type="chat_id",
+                        reply_to=reply_to or None,
+                    )
+                    mid = str(getattr(res, "message_id", "") or "").strip()
+                    if getattr(res, "success", False) and mid:
+                        with self._lock:
+                            self._cardkit_available = True
+                        return {
+                            "mode": "cardkit",
+                            "structured": False,
+                            "card_id": str(card_id),
+                            "message_id": mid,
+                            "sequence": 0,
+                            "chat_id": chat_id,
+                            "stop_value": eff_stop,
+                            "lang": eff_lang,
+                            "_elements": {STREAM_ELEMENT_ID: simple_spec["body"]["elements"][0]["content"]},
+                        }
+                    code, msg = _extract_result_code_msg(res)
+                    err = FeishuApiError(msg or "send_card_by_reference failed", code=code)
+                    if _is_cardkit_permission_error(err):
+                        self._mark_cardkit_fallback(err)
+                    else:
+                        logger.warning("CardKit send_card_by_reference failed; falling back to PATCH: %s", err)
+                except Exception as exc:  # noqa: BLE001
+                    if _is_cardkit_permission_error(exc):
+                        self._mark_cardkit_fallback(exc)
+                    else:
+                        logger.warning("CardKit create_card_instance failed; falling back to PATCH: %s", exc)
+
+        structured_patch = build_live_turn_card_spec(
+            streaming=False,
+            status_text=eff_status,
+            process_md=eff_process,
+            answer_md=eff_answer,
+            stop_value=eff_stop,
+            summary=summary,
+            lang=eff_lang,
+        )
+        mid = await self._async_deliver_raw(chat_id, "interactive", structured_patch, reply_to or None)
+        if mid:
+            return {
+                "mode": "patch",
+                "structured": True,
+                "card_id": None,
+                "message_id": mid,
+                "sequence": 0,
+                "chat_id": chat_id,
+                "stop_value": eff_stop,
+                "lang": eff_lang,
+                "_elements": dict(base_elements),
+            }
+        patch_card = build_live_patch_card(initial_text or eff_answer, summary=summary)
         mid = await self._async_deliver_raw(chat_id, "interactive", patch_card, reply_to or None)
         if not mid:
             return None
         return {
             "mode": "patch",
+            "structured": False,
             "card_id": None,
             "message_id": mid,
             "sequence": 0,
             "chat_id": chat_id,
+            "stop_value": eff_stop,
+            "lang": eff_lang,
+            "_elements": {STREAM_ELEMENT_ID: patch_card["body"]["elements"][0]["content"]},
         }
 
-    async def update_turn_card(self, handle: dict[str, Any], live_markdown: str) -> None:
-        """Stream live markdown into the existing turn card (CardKit element or PATCH fallback)."""
+    async def update_turn_card(
+        self,
+        handle: dict[str, Any],
+        live_markdown: str,
+        *,
+        status_md: str | None = None,
+        process_md: str | None = None,
+        answer_md: str | None = None,
+    ) -> None:
+        """Stream live markdown (or structured elements) into the existing turn card."""
         if not isinstance(handle, dict):
             return
         channel = self._ensure_channel()
         message_id = str(handle.get("message_id") or "").strip()
-        protected_markdown = protect_markdown_urls(live_markdown)
+        is_structured = bool(handle.get("structured"))
+        legacy_only = status_md is None and process_md is None and answer_md is None
+        eff_lang = str(handle.get("lang") or "") or i18n.resolve_language(self._home_root)
+        elems_cache = handle.setdefault("_elements", {})
+
+        updates: list[tuple[str, str]] = []
+        if is_structured:
+            if legacy_only:
+                protected_ans = protect_markdown_urls(live_markdown) if str(live_markdown or "").strip() else "\u200b"
+                updates.append((STREAM_ELEMENT_ID, protected_ans))
+            else:
+                if status_md is not None:
+                    updates.append((STATUS_ELEMENT_ID, protect_markdown_urls(status_md)))
+                if process_md is not None:
+                    updates.append((PROCESS_ELEMENT_ID, protect_markdown_urls(process_md)))
+                if answer_md is not None:
+                    protected_ans = protect_markdown_urls(answer_md) if str(answer_md or "").strip() else "\u200b"
+                    updates.append((STREAM_ELEMENT_ID, protected_ans))
+        else:
+            updates.append((STREAM_ELEMENT_ID, protect_markdown_urls(live_markdown)))
+
         if handle.get("mode") == "cardkit" and handle.get("card_id"):
-            seq = int(handle.get("sequence") or 0) + 1
-            handle["sequence"] = seq
+            changed = [(eid, val) for eid, val in updates if elems_cache.get(eid) != val]
+            if not changed:
+                return
             try:
-                await channel.update_card_element_content(
-                    str(handle["card_id"]),
-                    STREAM_ELEMENT_ID,
-                    protected_markdown,
-                    seq,
-                )
+                for eid, val in changed:
+                    seq = int(handle.get("sequence") or 0) + 1
+                    handle["sequence"] = seq
+                    await channel.update_card_element_content(
+                        str(handle["card_id"]),
+                        eid,
+                        val,
+                        seq,
+                    )
+                    elems_cache[eid] = val
                 return
             except Exception as exc:  # noqa: BLE001
                 if _is_cardkit_permission_error(exc):
@@ -1801,9 +2042,31 @@ class FeishuAdapter(PlatformAdapter):
                 else:
                     logger.warning("CardKit element update failed; switching card to PATCH: %s", exc)
                 handle["mode"] = "patch"
+
         if message_id and hasattr(channel, "update_card"):
             try:
-                await channel.update_card(message_id, build_live_patch_card(live_markdown))
+                if is_structured:
+                    for eid, val in updates:
+                        elems_cache[eid] = val
+                    cur_status = elems_cache.get(STATUS_ELEMENT_ID) or format_live_status_markdown(
+                        tool_count=0, lang=eff_lang
+                    )
+                    cur_process = elems_cache.get(PROCESS_ELEMENT_ID) or build_live_process_markdown(lang=eff_lang)
+                    cur_answer = elems_cache.get(STREAM_ELEMENT_ID, "")
+                    if cur_answer == "\u200b":
+                        cur_answer = ""
+                    card = build_live_turn_card_spec(
+                        streaming=False,
+                        status_text=cur_status,
+                        process_md=cur_process,
+                        answer_md=cur_answer,
+                        stop_value=handle.get("stop_value"),
+                        lang=eff_lang,
+                    )
+                else:
+                    elems_cache[STREAM_ELEMENT_ID] = protect_markdown_urls(live_markdown)
+                    card = build_live_patch_card(live_markdown)
+                await channel.update_card(message_id, card)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Feishu live PATCH card update failed: %s", type(exc).__name__)
 
@@ -1972,12 +2235,46 @@ class FeishuAdapter(PlatformAdapter):
         except Exception:  # noqa: BLE001
             return False
 
+    def _cache_reaction_id(self, message_id: str, emoji_name: str, rid: str) -> None:
+        clean_rid = str(rid or "").strip()
+        if not clean_rid:
+            return
+        with self._lock:
+            while len(self._reaction_ids) >= _REACTION_CACHE_MAX:
+                oldest = next(iter(self._reaction_ids))
+                self._reaction_ids.pop(oldest, None)
+            self._reaction_ids[(message_id, emoji_name)] = clean_rid
+
+    def last_reaction_id(self, message_id: str, emoji: str = "") -> str:
+        """Return cached reaction_id for (message_id, emoji) when available."""
+        if not message_id:
+            return ""
+        emoji_name = _emoji_type(emoji) if emoji else ""
+        with self._lock:
+            if emoji_name:
+                return self._reaction_ids.get((message_id, emoji_name), "")
+            for (mid, _em), rid in self._reaction_ids.items():
+                if mid == message_id:
+                    return rid
+        return ""
+
     def react(self, chat_id: str, message_id: str, emoji: str) -> bool:
         if not message_id:
             return False
         emoji_name = _emoji_type(emoji)
         try:
             channel = self._ensure_channel()
+            if emoji_name == "Typing":
+                add_typing = getattr(channel, "add_typing_reaction", None)
+                if callable(add_typing):
+                    try:
+                        rid = self.run_async(add_typing(message_id))
+                        if isinstance(rid, str) and rid.strip():
+                            self._cache_reaction_id(message_id, "Typing", rid)
+                            return True
+                        return False
+                    except (AttributeError, NotImplementedError):
+                        pass
             res = self.run_async(channel.add_reaction(message_id, emoji_name))
             ok = bool(getattr(res, "success", False))
             if ok:
@@ -1985,11 +2282,7 @@ class FeishuAdapter(PlatformAdapter):
                 data = raw.get("data") if isinstance(raw, dict) else None
                 rid = str(data.get("reaction_id") or "").strip() if isinstance(data, dict) else ""
                 if rid:
-                    with self._lock:
-                        while len(self._reaction_ids) >= _REACTION_CACHE_MAX:
-                            oldest = next(iter(self._reaction_ids))
-                            self._reaction_ids.pop(oldest, None)
-                        self._reaction_ids[(message_id, emoji_name)] = rid
+                    self._cache_reaction_id(message_id, emoji_name, rid)
             return ok
         except Exception:  # noqa: BLE001
             return False
@@ -1997,23 +2290,48 @@ class FeishuAdapter(PlatformAdapter):
     def unreact(self, chat_id: str, message_id: str, emoji: str = "THINKING", reaction_id: str = "") -> bool:
         if not message_id:
             return False
-        emoji_name = _emoji_type(emoji) if emoji else ""
-        rid = str(reaction_id or "").strip()
-        if not rid:
+        try:
+            emoji_name = _emoji_type(emoji) if emoji else ""
+            rid = str(reaction_id or "").strip()
             with self._lock:
-                if emoji_name:
+                if rid:
+                    if emoji_name:
+                        self._reaction_ids.pop((message_id, emoji_name), None)
+                    else:
+                        for key, val in list(self._reaction_ids.items()):
+                            if key[0] == message_id and val == rid:
+                                self._reaction_ids.pop(key, None)
+                                break
+                elif emoji_name:
                     rid = self._reaction_ids.pop((message_id, emoji_name), "")
                 else:
                     for key in list(self._reaction_ids):
                         if key[0] == message_id:
                             rid = self._reaction_ids.pop(key)
                             break
-        if not rid:
-            return False
-        try:
             channel = self._ensure_channel()
-            res = self.run_async(channel.remove_reaction(message_id, rid))
-            return bool(getattr(res, "success", False))
+            if emoji_name == "Typing":
+                rm_typing = getattr(channel, "remove_typing_reaction", None)
+                if rid and callable(rm_typing):
+                    return bool(self.run_async(rm_typing(message_id, rid)))
+                rm_react = getattr(channel, "remove_reaction", None)
+                if rid and callable(rm_react):
+                    res = self.run_async(rm_react(message_id, rid))
+                    return bool(getattr(res, "success", False))
+                rm_by_emoji = getattr(channel, "remove_reaction_by_emoji", None)
+                if callable(rm_by_emoji):
+                    res = self.run_async(rm_by_emoji(message_id, "Typing"))
+                    return bool(getattr(res, "success", False))
+                return False
+            rm_react = getattr(channel, "remove_reaction", None)
+            if rid and callable(rm_react):
+                res = self.run_async(rm_react(message_id, rid))
+                return bool(getattr(res, "success", False))
+            rm_by_emoji = getattr(channel, "remove_reaction_by_emoji", None)
+            if emoji_name and callable(rm_by_emoji):
+                res = self.run_async(rm_by_emoji(message_id, emoji_name))
+                return bool(getattr(res, "success", False))
+            return False
         except Exception:  # noqa: BLE001
             return False
 
@@ -2027,14 +2345,18 @@ __all__ = [
     "MAX_MESSAGE_CHARS",
     "MAX_NATIVE_TABLES",
     "MAX_TABLE_COLUMNS",
+    "PROCESS_ELEMENT_ID",
     "SECRET_CARD_KINDS",
     "SECRET_NONCE_MAX",
     "SECRET_NONCE_TTL_S",
+    "STATUS_ELEMENT_ID",
     "STREAM_ELEMENT_ID",
     "build_collapsible_process_panel",
     "build_final_turn_card",
     "build_live_patch_card",
+    "build_live_process_markdown",
     "build_live_progress_markdown",
+    "build_live_turn_card_spec",
     "build_markdown_card",
     "build_safe_markdown_card",
     "build_secret_input_card",
@@ -2044,6 +2366,7 @@ __all__ = [
     "collect_local_image_paths",
     "extract_post_content",
     "format_elapsed",
+    "format_live_status_markdown",
     "format_turn_footer",
     "has_markdown_formatting",
     "normalize_secret_kind",

@@ -13,13 +13,19 @@ from freehand.gateway import feishu_card as feishu_card_mod
 from freehand.gateway.adapters import feishu as feishu_mod
 from freehand.gateway.adapters.feishu import (
     FeishuAdapter,
+    PROCESS_ELEMENT_ID,
+    STATUS_ELEMENT_ID,
+    STREAM_ELEMENT_ID,
     build_collapsible_process_panel,
     build_final_turn_card,
     build_live_patch_card,
+    build_live_process_markdown,
+    build_live_turn_card_spec,
     build_markdown_card,
     build_safe_markdown_card,
     build_streaming_card_spec,
     clean_card_summary,
+    format_live_status_markdown,
     has_markdown_formatting,
     protect_markdown_urls,
 )
@@ -669,12 +675,53 @@ def test_feishu_streaming_and_turn_cards_protect_bare_underscore_urls():
 
     assert delivered == ["om_stream_1"]
     create_payload = next(val for kind, val in stream_events if kind == "create_card")
-    assert create_payload["body"]["elements"][0]["content"] == f"等待授权：[{oauth}]({oauth})"
+    stream_el = next(el for el in create_payload["body"]["elements"] if el.get("element_id") == STREAM_ELEMENT_ID)
+    assert stream_el["content"] == f"等待授权：[{oauth}]({oauth})"
     elem_update = next(val for kind, val in stream_events if kind == "stream_elem")
+    assert elem_update[1] == STREAM_ELEMENT_ID
     assert elem_update[2] == f"请点击：[{oauth}]({oauth})"
     final_mid, final_card = next(val for kind, val in stream_events if kind == "update_card")
     assert final_mid == "om_stream_1"
     assert final_card["body"]["elements"][0]["content"] == f"**请授权**：[{oauth}]({oauth})"
+
+    # Compact live turn card helpers protect bare underscore URLs and strip <font> tags from summary.
+    status_zh = format_live_status_markdown(tool_count=2, running_tool="bash", lang="zh")
+    assert "<font color='grey'>" in status_zh and "🛠 已调用 2 次工具 · 正在执行 bash" in status_zh
+    status_en = format_live_status_markdown(tool_count=1, lang="en")
+    assert "🛠 1 tool called" in status_en
+    status_url = format_live_status_markdown(retry_text=f"retry {oauth}", lang="zh")
+    proc_md = build_live_process_markdown(
+        tool_steps=[{"name": "auth", "summary": f"open {oauth}", "status": "done"}],
+        reasoning_text=f"check {oauth}",
+        lang="zh",
+    )
+    assert f"[{oauth}]({oauth})" in proc_md
+    live_spec = build_live_turn_card_spec(
+        streaming=True,
+        status_text=status_url,
+        process_md=proc_md,
+        answer_md=f"正打开 {oauth}",
+        stop_value={"ray_action": "stop_turn", "chat_id": "oc_1", "turn_token": "tok_1"},
+        lang="zh",
+    )
+    assert live_spec["schema"] == "2.0" and live_spec["config"]["streaming_mode"] is True
+    assert "<font" not in live_spec["config"]["summary"]["content"]
+    row1, row2, row3 = live_spec["body"]["elements"]
+    assert row1["tag"] == "column_set" and row1["flex_mode"] == "none"
+    panel_el = row1["columns"][0]["elements"][0]
+    assert panel_el["tag"] == "collapsible_panel" and panel_el["expanded"] is False
+    assert "border" not in panel_el
+    assert panel_el["header"]["title"]["content"] == "执行中"
+    assert panel_el["header"]["icon_position"] == "follow_text"
+    assert panel_el["elements"][0]["element_id"] == PROCESS_ELEMENT_ID
+    assert f"[{oauth}]({oauth})" in panel_el["elements"][0]["content"]
+    btn_el = row1["columns"][1]["elements"][0]
+    assert btn_el["tag"] == "button" and btn_el["value"]["ray_action"] == "stop_turn"
+    assert btn_el["behaviors"] == [{"type": "callback", "value": btn_el["value"]}]
+    assert btn_el["icon"]["token"] == "stop-circle_outlined"
+    assert row2["element_id"] == STATUS_ELEMENT_ID and f"[{oauth}]({oauth})" in row2["content"]
+    assert row3["element_id"] == STREAM_ELEMENT_ID and f"[{oauth}]({oauth})" in row3["content"]
+    assert clean_card_summary("<font color='grey'>💭 **思考中…**</font>") == "💭 思考中…"
 
     # clean_card_summary preserves underscores inside URLs while still stripping surrounding emphasis.
     assert (

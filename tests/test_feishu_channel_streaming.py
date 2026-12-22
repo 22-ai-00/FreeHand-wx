@@ -1,4 +1,4 @@
-"""Offline regression tests for Ray v0.2.8: lark-channel-sdk, zero-recall streaming & CardKit fallback."""
+"""Offline regression tests for Ray v0.2.8/v0.2.9: SDK, compact live card, Typing, Stop & clean replies."""
 from __future__ import annotations
 
 import asyncio
@@ -16,9 +16,13 @@ import lark_channel
 import pytest
 
 from freehand import cli, daemon
+from freehand.assistant import home as assistant_home
 from freehand.assistant import providers as asst_providers
+from freehand.gateway import commands
 from freehand.gateway.adapters.feishu import FeishuAdapter
 from freehand.gateway.feishu_card import (
+    PROCESS_ELEMENT_ID,
+    STATUS_ELEMENT_ID,
     STREAM_ELEMENT_ID,
     build_collapsible_process_panel,
     build_final_turn_card,
@@ -67,21 +71,26 @@ class _DummyController:
         self.retry: dict[str, Any] | None = None
         self.asked_at = time.time()
         self.agent = SimpleNamespace(cfg={"model": model})
+        self.interrupted_count = 0
 
     def send(self, *_a: Any, **_kw: Any) -> str:
         return "started"
+
+    def interrupt(self) -> None:
+        self.interrupted_count += 1
 
     def image_file(self, _path: str):
         raise FileNotFoundError
 
 
 class _RecordingChannel:
-    """In-memory FeishuChannel double capturing every SDK call including CardKit & recalls."""
+    """In-memory FeishuChannel double capturing every SDK call including CardKit, typing & recalls."""
 
     def __init__(
         self,
         *,
         create_card_error: BaseException | None = None,
+        create_card_errors: list[BaseException] | None = None,
         update_elem_error: BaseException | None = None,
         quoted_text: str = "",
     ) -> None:
@@ -95,14 +104,19 @@ class _RecordingChannel:
         self.recalled: list[str] = []
         self.reactions_added: list[tuple[str, str]] = []
         self.reactions_removed: list[tuple[str, str]] = []
+        self.typing_added: list[str] = []
+        self.typing_removed: list[tuple[str, str]] = []
+        self.emoji_removed: list[tuple[str, str]] = []
         self.uploaded: list[tuple[str, str, bytes]] = []
         self.downloads: list[tuple[str, str, str | None, Path, str]] = []
         self.bot_identity = SimpleNamespace(open_id="ou_bot_demo", name="Ray-Demo")
         self._create_card_error = create_card_error
+        self._create_card_errors = list(create_card_errors or [])
         self._update_elem_error = update_elem_error
         self._quoted_text = quoted_text
         self._msg_seq = 0
         self._card_seq = 0
+        self._rx_seq = 0
         self._connected = False
 
     def _next_mid(self, prefix: str = "om") -> str:
@@ -150,6 +164,10 @@ class _RecordingChannel:
         return f"img_v3_demo_{len(self.uploaded)}"
 
     async def create_card_instance(self, spec: dict[str, Any]) -> str:
+        if self._create_card_errors:
+            err = self._create_card_errors.pop(0)
+            if err is not None:
+                raise err
         if self._create_card_error is not None:
             raise self._create_card_error
         self._card_seq += 1
@@ -186,14 +204,29 @@ class _RecordingChannel:
         return SimpleNamespace(success=True, message_id=message_id)
 
     async def add_reaction(self, message_id: str, emoji_type: str):
+        self._rx_seq += 1
         self.reactions_added.append((message_id, emoji_type))
         return SimpleNamespace(
             success=True,
-            raw={"code": 0, "data": {"reaction_id": f"rx_{len(self.reactions_added)}"}},
+            raw={"code": 0, "data": {"reaction_id": f"rx_{self._rx_seq}"}},
         )
 
     async def remove_reaction(self, message_id: str, reaction_id: str):
         self.reactions_removed.append((message_id, reaction_id))
+        return SimpleNamespace(success=True, raw={"code": 0})
+
+    async def add_typing_reaction(self, message_id: str) -> str:
+        self._rx_seq += 1
+        rid = f"typ_{self._rx_seq}"
+        self.typing_added.append(message_id)
+        return rid
+
+    async def remove_typing_reaction(self, message_id: str, reaction_id: str) -> bool:
+        self.typing_removed.append((message_id, reaction_id))
+        return True
+
+    async def remove_reaction_by_emoji(self, message_id: str, emoji_type: str):
+        self.emoji_removed.append((message_id, emoji_type))
         return SimpleNamespace(success=True, raw={"code": 0})
 
 
@@ -407,10 +440,11 @@ def test_feishu_channel_wiring_inbound_normalization_card_action_and_fast_stop(t
         assert fake_api_key not in rec.getMessage()
 
 
-def test_cardkit_streaming_happy_path_panel_table_image_footer_zero_recall(tmp_path, monkeypatch):
+def test_cardkit_streaming_happy_path_clean_default_table_image_typing_zero_recall(tmp_path, monkeypatch):
     monkeypatch.setenv("RAY_LANG", "zh")
     img_path = tmp_path / "chart.png"
     img_path.write_bytes(_PNG_1X1)
+    oauth = "https://accounts.example.test/verify?flow_id=abc_123&user_code=XYZ-789"
     ch = _RecordingChannel()
     adapter = FeishuAdapter(
         {"app_id": "cli_demo", "app_secret": "sec_demo", "resolve_dirs": [str(tmp_path)]},
@@ -427,56 +461,76 @@ def test_cardkit_streaming_happy_path_panel_table_image_footer_zero_recall(tmp_p
         stream.inbox.put({"type": "model_call", "turn": 1})
         stream.inbox.put({"type": "reasoning", "delta": "Inspecting project layout"})
         _wait_for(lambda: len(ch.sent_by_ref) == 1)
-        assert ch.created_cards[0]["schema"] == "2.0"
-        assert ch.created_cards[0]["config"]["streaming_mode"] is True
-        assert ch.created_cards[0]["body"]["elements"][0]["element_id"] == STREAM_ELEMENT_ID
+        live_spec = ch.created_cards[0]
+        assert live_spec["schema"] == "2.0"
+        assert live_spec["config"]["streaming_mode"] is True
+        row1, row2, row3 = live_spec["body"]["elements"]
+        assert row1["tag"] == "column_set"
+        panel_live = row1["columns"][0]["elements"][0]
+        assert panel_live["tag"] == "collapsible_panel" and panel_live["expanded"] is False
+        assert "border" not in panel_live
+        assert panel_live["header"]["title"]["content"] == "执行中"
+        assert panel_live["header"]["icon"]["token"] == "down-small-ccm_outlined"
+        assert panel_live["header"]["icon_position"] == "follow_text"
+        assert panel_live["header"]["icon_expanded_angle"] == -180
+        assert panel_live["elements"][0]["element_id"] == PROCESS_ELEMENT_ID
+        stop_btn = row1["columns"][1]["elements"][0]
+        assert stop_btn["tag"] == "button"
+        assert stop_btn["value"]["ray_action"] == "stop_turn"
+        assert stop_btn["icon"]["token"] == "stop-circle_outlined"
+        assert row2["element_id"] == STATUS_ELEMENT_ID and "思考中" in row2["content"]
+        assert row3["element_id"] == STREAM_ELEMENT_ID
 
         stream.inbox.put({
             "type": "tool_start",
             "name": "bash",
             "args": {"command": "pytest -q http://user:pass@proxy.test/"},
         })
+        _wait_for(lambda: any(eid == STATUS_ELEMENT_ID and "已调用 1 次工具" in txt
+                              for _cid, eid, txt, _seq in ch.element_updates))
         time.sleep(0.05)
         stream.inbox.put({"type": "tool_end", "name": "bash", "ok": True})
         time.sleep(0.35)
-        stream.inbox.put({"type": "text", "delta": "## 结论\n\n| 项 | 值 |\n|---|---|\n| 状态 | OK |\n\n"})
+        stream.inbox.put({"type": "text", "delta": f"## 结论\n\n授权：{oauth}\n\n| 项 | 值 |\n|---|---|\n| 状态 | OK |\n\n"})
         time.sleep(0.35)
         stream.inbox.put({"type": "text", "delta": f"![chart]({img_path})"})
         stream.inbox.put({"type": "turn_end", "status": "replied", "elapsed_s": 3.4})
-        _wait_for(lambda: len(ch.updated_cards) == 1 and len(ch.reactions_removed) == 1)
+        _wait_for(lambda: len(ch.updated_cards) == 1 and len(ch.typing_removed) == 1)
 
-        # Strictly increasing sequence across element updates + finish_streaming_card.
+        # Strictly increasing sequence across diff-only element updates + finish_streaming_card.
         seqs = [seq for _cid, _eid, _content, seq in ch.element_updates]
         assert seqs and seqs == sorted(seqs) and len(seqs) == len(set(seqs))
+        assert {eid for _cid, eid, _c, _s in ch.element_updates} >= {
+            STATUS_ELEMENT_ID,
+            PROCESS_ELEMENT_ID,
+            STREAM_ELEMENT_ID,
+        }
+        proc_updates = "\n".join(c for _cid, eid, c, _s in ch.element_updates if eid == PROCESS_ELEMENT_ID)
+        assert "user:pass" not in proc_updates
         assert len(ch.finished_cards) == 1
         assert ch.finished_cards[0][1] > seqs[-1]
 
-        # Final card updated the EXACT SAME message ID in place.
-        live_mid = ch.sent_by_ref[0][2]
-        assert live_mid is not None
+        # Default "clean" mode: same message updated in place into ONLY pure answer (no panel/stop/tool-count/footer).
         final_mid, final_card = ch.updated_cards[0]
         assert final_mid == "om_live_1"
         assert final_card["schema"] == "2.0"
         assert len(final_card["config"]["summary"]["content"]) <= 120
 
         elems = final_card["body"]["elements"]
-        panel = elems[0]
-        assert panel["tag"] == "collapsible_panel"
-        assert panel["expanded"] is False
-        assert panel["header"]["icon"]["token"] == "down-small-ccm_outlined"
-        assert panel["header"]["icon_expanded_angle"] == -180
-        panel_json = json.dumps(panel, ensure_ascii=False)
-        assert "Inspecting project layout" in panel_json
-        assert "user:pass" not in panel_json
+        final_json = json.dumps(final_card, ensure_ascii=False)
+        assert all(el["tag"] not in ("collapsible_panel", "column_set", "button") for el in elems)
+        assert "执行中" not in final_json
+        assert "已调用" not in final_json
+        assert "已完成" not in final_json
+        assert "demo-reasoner" not in final_json
+        assert f"[{oauth}]({oauth})" in final_json
         assert any(el["tag"] == "table" for el in elems)
         assert any(el["tag"] == "img" and el["img_key"].startswith("img_v3_demo_") for el in elems)
-        assert elems[-1]["text_size"] == "notation"
-        assert "已完成" in elems[-1]["content"] and "demo-reasoner" in elems[-1]["content"]
 
-        # Reactions cleaned up cleanly & ZERO recalls/deletes!
-        assert ("om_user_1", "THINKING") in ch.reactions_added
+        # Official Typing reaction added & removed cleanly + OK reaction + ZERO recalls!
+        assert ch.typing_added == ["om_user_1"]
+        assert ch.typing_removed == [("om_user_1", "typ_1")]
         assert ("om_user_1", "OK") in ch.reactions_added
-        assert ch.reactions_removed == [("om_user_1", "rx_1")]
         assert ch.recalled == []
         assert adapter.cardkit_mode == "cardkit"
     finally:
@@ -484,6 +538,189 @@ def test_cardkit_streaming_happy_path_panel_table_image_footer_zero_recall(tmp_p
         if stream.thread:
             stream.thread.join(2.0)
         adapter.stop()
+
+
+def test_display_command_and_verbose_mode_preserves_panel_and_footer(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAY_LANG", "zh")
+    sdir = tmp_path / "sess_v"
+    sdir.mkdir()
+    ctrl = _DummyController(sdir, model="demo-reasoner")
+    store = ChannelStore(tmp_path / "ch.json")
+    store.allow_owner("feishu", "ou_owner")
+    ch = _RecordingChannel()
+    adapter = FeishuAdapter({"app_id": "cli_demo", "app_secret": "sec_demo"}, channel=ch, home_root=tmp_path)
+    mgr = GatewayManager(_DummyHub(ctrl), store=store, adapters={"feishu": adapter})
+
+    def _msg(txt: str) -> InboundMessage:
+        return InboundMessage(platform="feishu", chat_id="oc_v", sender_id="ou_owner", is_dm=True, text=txt)
+
+    assert assistant_home.get_display_mode() == "clean"
+    r_show = commands.handle_command(mgr, _msg("/display"))
+    assert "clean" in (r_show or "")
+    r_bad = commands.handle_command(mgr, _msg("/display bogus"))
+    assert "/display [clean|verbose]" in (r_bad or "")
+    assert assistant_home.get_display_mode() == "clean"
+
+    r_help = commands.handle_command(mgr, _msg("/help"))
+    assert "/display [clean|verbose]" in (r_help or "")
+    r_help_cfg = commands.handle_command(mgr, _msg("/help config"))
+    assert "/display [clean|verbose]" in (r_help_cfg or "")
+
+    r_verb = commands.handle_command(mgr, _msg("/display verbose"))
+    assert "verbose" in (r_verb or "") and assistant_home.get_display_mode() == "verbose"
+
+    monkeypatch.setenv("RAY_LANG", "en")
+    assert "verbose" in (commands.handle_command(mgr, _msg("/display")) or "")
+    assert "/display [clean|verbose]" in (commands.handle_command(mgr, _msg("/help")) or "")
+
+    stream = _DeliveryStream(mgr, (sdir.name, "feishu", "oc_v"), ctrl, adapter, "oc_v", "om_v1")
+    stream.start()
+    try:
+        stream.inbox.put({"type": "model_call", "turn": 1})
+        stream.inbox.put({"type": "reasoning", "delta": "Checking logs"})
+        stream.inbox.put({"type": "tool_start", "name": "bash", "args": {"command": "echo ok"}})
+        stream.inbox.put({"type": "tool_end", "name": "bash", "ok": True})
+        stream.inbox.put({"type": "text", "delta": "All good."})
+        stream.inbox.put({"type": "turn_end", "status": "replied", "elapsed_s": 2.1})
+        _wait_for(lambda: len(ch.updated_cards) == 1)
+        elems = ch.updated_cards[0][1]["body"]["elements"]
+        assert elems[0]["tag"] == "collapsible_panel" and elems[0]["expanded"] is False
+        assert "Checking logs" in json.dumps(elems[0], ensure_ascii=False)
+        assert elems[-1]["text_size"] == "notation"
+        assert "Completed" in elems[-1]["content"] and "demo-reasoner" in elems[-1]["content"]
+    finally:
+        stream.inbox.put({"type": "idle"})
+        if stream.thread:
+            stream.thread.join(2.0)
+        adapter.stop()
+
+    r_clean = commands.handle_command(mgr, _msg("/display clean"))
+    assert "clean" in (r_clean or "") and assistant_home.get_display_mode() == "clean"
+
+
+@pytest.mark.parametrize("err_code", [230001, 200610])
+def test_cardkit_schema_error_falls_back_to_single_element_stream(tmp_path, err_code):
+    ch = _RecordingChannel(create_card_errors=[RuntimeError(f"code={err_code} invalid card schema")])
+    adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=ch, home_root=tmp_path)
+    try:
+        h1 = adapter.run_async(adapter.create_turn_card("oc_s", "Thinking", reply_to="om_s1"))
+        assert h1 is not None and h1["mode"] == "cardkit" and h1["structured"] is False
+        assert adapter.cardkit_mode == "cardkit"
+        assert adapter._cardkit_structured_supported is False
+        assert len(ch.created_cards) == 1
+        assert ch.created_cards[0]["body"]["elements"][0]["element_id"] == STREAM_ELEMENT_ID
+
+        adapter.run_async(adapter.update_turn_card(h1, "Hello", status_md="ignored", answer_md="Hello"))
+        assert ch.element_updates[-1][1] == STREAM_ELEMENT_ID
+
+        # Subsequent turn skips structured spec attempt directly.
+        before = len(ch.created_cards)
+        h2 = adapter.run_async(adapter.create_turn_card("oc_s", "Next"))
+        assert h2 is not None and h2["mode"] == "cardkit" and h2["structured"] is False
+        assert len(ch.created_cards) == before + 1
+    finally:
+        adapter.stop()
+
+
+def test_stop_turn_button_owner_gate_abort_and_secret_card_coexistence(tmp_path, caplog, monkeypatch):
+    monkeypatch.setenv("RAY_LANG", "zh")
+    sdir = tmp_path / "sess_stop"
+    sdir.mkdir()
+    ctrl = _DummyController(sdir, model="demo-m")
+    store = ChannelStore(tmp_path / "ch.json")
+    store.allow_owner("feishu", "ou_owner")
+    ch = _RecordingChannel()
+    adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=ch, home_root=tmp_path)
+    mgr = GatewayManager(_DummyHub(ctrl), store=store, adapters={"feishu": adapter})
+    mgr._bind_adapter_hooks("feishu", adapter)
+
+    stream = _DeliveryStream(mgr, (sdir.name, "feishu", "oc_stop"), ctrl, adapter, "oc_stop", "om_stop_1")
+    mgr._deliveries[(sdir.name, "feishu", "oc_stop")] = stream
+    stream.start()
+    try:
+        stream.inbox.put({"type": "model_call", "turn": 1})
+        _wait_for(lambda: len(ch.sent_by_ref) == 1)
+        stop_btn = ch.created_cards[0]["body"]["elements"][0]["columns"][1]["elements"][0]
+        stop_val = stop_btn["value"]
+
+        # 1. Non-owner rejected with warning log, zero abort, zero card change.
+        with caplog.at_level(logging.WARNING):
+            bad_ev = SimpleNamespace(
+                message_id="om_live_1",
+                chat_id="oc_stop",
+                operator=SimpleNamespace(open_id="ou_stranger"),
+                action=SimpleNamespace(value=stop_val, form_value={}),
+                raw={},
+            )
+            bad_resp = adapter.run_async(adapter._on_sdk_card_action(bad_ev))
+        assert bad_resp["toast"]["type"] == "error"
+        assert "card" not in bad_resp
+        assert ctrl.interrupted_count == 0
+        assert ch.updated_cards == []
+        assert any("unauthorized" in rec.getMessage().lower() for rec in caplog.records)
+
+        # 2. Authorized owner aborts active turn via controller.interrupt().
+        ok_ev = SimpleNamespace(
+            message_id="om_live_1",
+            chat_id="oc_stop",
+            operator=SimpleNamespace(open_id="ou_owner"),
+            action=SimpleNamespace(value=stop_val, form_value={}),
+            raw={},
+        )
+        ok_resp = adapter.run_async(adapter._on_sdk_card_action(ok_ev))
+        assert ok_resp["toast"]["type"] == "info"
+        assert "card" not in ok_resp
+        assert ctrl.interrupted_count == 1
+
+        # 3. turn_end(status="aborted") with no answer text cleans up card to "已停止。" and removes Typing.
+        stream.inbox.put({"type": "turn_end", "status": "aborted"})
+        _wait_for(lambda: len(ch.updated_cards) == 1 and len(ch.typing_removed) == 1)
+        aborted_card = ch.updated_cards[0][1]
+        assert aborted_card["body"]["elements"] == [{"tag": "markdown", "content": "已停止。"}]
+        assert ch.recalled == []
+
+        # 4. Stale/finished Stop button click is a safe no-op.
+        ctrl.busy = False
+        stale_resp = adapter.run_async(adapter._on_sdk_card_action(ok_ev))
+        assert stale_resp["toast"]["type"] == "info"
+        assert ctrl.interrupted_count == 1
+    finally:
+        stream.inbox.put({"type": "idle"})
+        if stream.thread:
+            stream.thread.join(2.0)
+        adapter.stop()
+
+
+def test_typing_reaction_fallbacks_when_typing_methods_absent(tmp_path):
+    calls: list[tuple[str, Any]] = []
+
+    class _FallbackChannel:
+        async def add_reaction(self, message_id: str, emoji_type: str):
+            calls.append(("add", (message_id, emoji_type)))
+            return SimpleNamespace(success=True, raw={"code": 0, "data": {"reaction_id": "rx_fb"}})
+
+        async def remove_reaction(self, message_id: str, reaction_id: str):
+            calls.append(("rm", (message_id, reaction_id)))
+            return SimpleNamespace(success=True, raw={"code": 0})
+
+        async def remove_reaction_by_emoji(self, message_id: str, emoji_type: str):
+            calls.append(("rm_emoji", (message_id, emoji_type)))
+            return SimpleNamespace(success=True, raw={"code": 0})
+
+    adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=_FallbackChannel(), home_root=tmp_path)
+    try:
+        assert adapter.thinking_emoji == "Typing"
+        assert adapter.react("oc_1", "om_1", "Typing") is True
+        assert adapter.last_reaction_id("om_1", "Typing") == "rx_fb"
+        assert adapter.unreact("oc_1", "om_1", "Typing") is True
+        assert adapter.unreact("oc_1", "om_2", "Typing") is True
+    finally:
+        adapter.stop()
+    assert calls == [
+        ("add", ("om_1", "Typing")),
+        ("rm", ("om_1", "rx_fb")),
+        ("rm_emoji", ("om_2", "Typing")),
+    ]
 
 
 @pytest.mark.parametrize("err_code", [99991672, 99991680])
@@ -616,18 +853,19 @@ def test_error_retry_and_huge_overflow_paths_zero_recall(tmp_path, monkeypatch):
             "reason": "http://u:p@proxy.local:8118 Bearer tok-secret-9999 broken pipe",
         })
         _wait_for(lambda: len(ch.sent_by_ref) >= 1)
-        retry_md = ch.created_cards[0]["body"]["elements"][0]["content"]
-        assert "重试中" in retry_md and "/stop" in retry_md
-        assert "u:p" not in retry_md and "tok-secret-9999" not in retry_md
+        retry_status = ch.created_cards[0]["body"]["elements"][1]["content"]
+        assert "重试中" in retry_status and "/stop" in retry_status
+        assert "u:p" not in retry_status and "tok-secret-9999" not in retry_status
 
         stream.inbox.put({"type": "turn_end", "status": "error", "summary": "upstream timeout"})
-        _wait_for(lambda: len(ch.updated_cards) == 1)
+        _wait_for(lambda: len(ch.updated_cards) == 1 and len(ch.typing_removed) == 1)
         err_mid, err_card = ch.updated_cards[0]
         assert err_mid == "om_live_1"
         err_json = json.dumps(err_card, ensure_ascii=False)
         assert "错误：upstream timeout" in err_json
-        assert "collapsible_panel" in err_json
-        assert "出错" in err_json
+        assert "collapsible_panel" not in err_json
+        assert "column_set" not in err_json
+        assert "stop_turn" not in err_json
         assert ch.recalled == []
 
         # Huge answer overflow: chunk 1 updates live card in place, chunk 2+ sends follow-up cards.

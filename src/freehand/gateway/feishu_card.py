@@ -20,6 +20,8 @@ MAX_NATIVE_TABLES = 5
 MAX_TABLE_COLUMNS = 50
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_IMAGES = 12
+PROCESS_ELEMENT_ID = "process_md"
+STATUS_ELEMENT_ID = "status_md"
 STREAM_ELEMENT_ID = "stream_md"
 
 CHANNEL_SECRET_FIELDS: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
@@ -66,6 +68,7 @@ _PLAIN_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 _GENERIC_URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+:[^/@\s]+@")
 _FENCE_BLOCK_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 _HEADING_PREFIX_RE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]+", re.MULTILINE)
+_FONT_TAG_RE = re.compile(r"</?font(?:\s+[^>]*)?>", re.IGNORECASE)
 _REF_LINK_DEF_RE = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]*<?https?://", re.IGNORECASE)
 _URL_STOP_CHARS = frozenset('<>"\'`，。；：！？、（）【】《》「」『』“”‘’…—')
 _URL_TRAILING_PUNCT = frozenset(".,;:!?*~")
@@ -1136,6 +1139,7 @@ def build_secret_result_card(title: str, lines: Sequence[str], *, template: str 
 def clean_card_summary(text: str, *, limit: int = 120) -> str:
     """Produce a crisp plain-text summary preview for Card 2.0 config.summary.content."""
     raw = _FENCE_BLOCK_RE.sub(" ", str(text or ""))
+    raw = _FONT_TAG_RE.sub("", raw)
     raw = _HEADING_PREFIX_RE.sub("", raw)
     cleaned = _strip_markdown_plain(raw, strip_images=True)
     if limit <= 0 or len(cleaned) <= limit:
@@ -1176,7 +1180,7 @@ def format_turn_footer(
     st = str(status or "replied").strip().lower()
     if st in ("replied", "done", "ok"):
         label = i18n.tr("已完成", "Completed", lang=eff_lang)
-    elif st in ("interrupted", "stopped", "cancelled"):
+    elif st in ("interrupted", "aborted", "stopped", "cancelled"):
         label = i18n.tr("已停止", "Stopped", lang=eff_lang)
     elif st in ("refused", "stopped_refusal"):
         label = i18n.tr("已拒绝", "Refused", lang=eff_lang)
@@ -1191,6 +1195,192 @@ def format_turn_footer(
     if clean_model:
         parts.append(clean_model)
     return " · ".join(parts)
+
+
+def format_live_status_markdown(
+    *,
+    tool_count: int = 0,
+    running_tool: str = "",
+    retry_text: str = "",
+    lang: str = "zh",
+) -> str:
+    """Format the compact grey status line inside the live execution card."""
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    clean_retry = str(retry_text or "").strip()
+    if clean_retry:
+        return f"<font color='grey'>{clean_retry}</font>"
+    count = int(tool_count or 0)
+    if count > 0:
+        clean_tool = sanitize_process_text(running_tool, limit=32) if running_tool else ""
+        if eff_lang == "zh":
+            if clean_tool:
+                return f"<font color='grey'>🛠 已调用 {count} 次工具 · 正在执行 {clean_tool}</font>"
+            return f"<font color='grey'>🛠 已调用 {count} 次工具</font>"
+        noun = "tool" if count == 1 else "tools"
+        if clean_tool:
+            return f"<font color='grey'>🛠 {count} {noun} called · running {clean_tool}</font>"
+        return f"<font color='grey'>🛠 {count} {noun} called</font>"
+    return i18n.tr(
+        "<font color='grey'>💭 思考中…</font>",
+        "<font color='grey'>💭 Thinking…</font>",
+        lang=eff_lang,
+    )
+
+
+def build_live_process_markdown(
+    *,
+    tool_steps: Sequence[dict[str, Any]] = (),
+    reasoning_text: str = "",
+    retry_notes: Sequence[str] = (),
+    lang: str = "zh",
+    max_bytes: int = 8000,
+) -> str:
+    """Format the collapsible process trace inside the live execution card."""
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    sections: list[str] = []
+    clean_reason = sanitize_process_text(reasoning_text, limit=1200)
+    if clean_reason:
+        label = i18n.tr("**思考摘要**", "**Reasoning**", lang=eff_lang)
+        sections.append(f"{label}\n{clean_reason}")
+    steps = [s for s in tool_steps if isinstance(s, dict)]
+    if steps:
+        lines: list[str] = []
+        offset = 0
+        if len(steps) > 20:
+            offset = len(steps) - 20
+            lines.append(
+                i18n.tr(f"… 前略 {offset} 步", f"… +{offset} earlier steps", lang=eff_lang)
+            )
+            steps = steps[-20:]
+        for idx, st in enumerate(steps, start=offset + 1):
+            lines.append(f"{idx}. {_format_step_line(st)}")
+        sections.append("\n".join(lines))
+    norm_retries = [sanitize_process_text(r, limit=140) for r in retry_notes if str(r or "").strip()]
+    if norm_retries:
+        retry_label = i18n.tr("**重试记录**", "**Retries**", lang=eff_lang)
+        sections.append(retry_label + "\n" + "\n".join(f"- {r}" for r in norm_retries))
+    body = "\n\n".join(sections).strip()
+    if not body:
+        body = i18n.tr("💭 正在分析与准备执行…", "💭 Analyzing and preparing…", lang=eff_lang)
+    return _truncate_utf8(protect_markdown_urls(body), max(256, int(max_bytes)))
+
+
+def build_live_turn_card_spec(
+    *,
+    streaming: bool = True,
+    status_text: str = "",
+    process_md: str = "",
+    answer_md: str = "",
+    stop_value: dict[str, Any] | None = None,
+    summary: str = "",
+    lang: str = "zh",
+) -> dict[str, Any]:
+    """Build the compact live execution Card JSON 2.0 (执行中 ∨ + Stop button + status + answer)."""
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    default_process = i18n.tr("💭 正在分析与准备执行…", "💭 Analyzing and preparing…", lang=eff_lang)
+    protected_process_md = protect_markdown_urls(process_md or default_process)
+    raw_status = status_text or format_live_status_markdown(tool_count=0, lang=eff_lang)
+    protected_status_md = protect_markdown_urls(raw_status)
+    raw_answer = str(answer_md or "")
+    protected_answer_md = protect_markdown_urls(raw_answer) if raw_answer.strip() else "\u200b"
+
+    columns: list[dict[str, Any]] = [
+        {
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [
+                {
+                    "tag": "collapsible_panel",
+                    "expanded": False,
+                    "header": {
+                        "title": {
+                            "tag": "plain_text",
+                            "content": i18n.tr("执行中", "Running", lang=eff_lang),
+                        },
+                        "vertical_align": "center",
+                        "padding": "2px 0px 2px 0px",
+                        "icon": {
+                            "tag": "standard_icon",
+                            "token": "down-small-ccm_outlined",
+                            "size": "16px 16px",
+                        },
+                        "icon_position": "follow_text",
+                        "icon_expanded_angle": -180,
+                    },
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "element_id": PROCESS_ELEMENT_ID,
+                            "content": protected_process_md,
+                            "text_size": "notation",
+                        }
+                    ],
+                }
+            ],
+        }
+    ]
+    if isinstance(stop_value, dict) and stop_value:
+        payload = dict(stop_value)
+        columns.append({
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [
+                {
+                    "tag": "button",
+                    "name": "ray_stop_turn_btn",
+                    "type": "text",
+                    "size": "tiny",
+                    "icon": {
+                        "tag": "standard_icon",
+                        "token": "stop-circle_outlined",
+                    },
+                    "text": {
+                        "tag": "plain_text",
+                        "content": i18n.tr("停止", "Stop", lang=eff_lang),
+                    },
+                    "value": payload,
+                    "behaviors": [{"type": "callback", "value": dict(payload)}],
+                }
+            ],
+        })
+
+    summary_source = summary or (raw_answer if raw_answer.strip() else raw_status)
+    cfg: dict[str, Any] = {
+        "update_multi": True,
+        "wide_screen_mode": True,
+        "summary": {"content": clean_card_summary(summary_source)},
+    }
+    if streaming:
+        cfg["streaming_mode"] = True
+
+    return {
+        "schema": "2.0",
+        "config": cfg,
+        "body": {
+            "elements": [
+                {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "horizontal_spacing": "8px",
+                    "horizontal_align": "left",
+                    "columns": columns,
+                },
+                {
+                    "tag": "markdown",
+                    "element_id": STATUS_ELEMENT_ID,
+                    "content": protected_status_md,
+                    "text_size": "notation",
+                },
+                {
+                    "tag": "markdown",
+                    "element_id": STREAM_ELEMENT_ID,
+                    "content": protected_answer_md,
+                },
+            ]
+        },
+    }
 
 
 def build_streaming_card_spec(initial_text: str, summary: str = "") -> dict[str, Any]:
@@ -1491,11 +1681,15 @@ __all__ = [
     "MAX_MESSAGE_CHARS",
     "MAX_NATIVE_TABLES",
     "MAX_TABLE_COLUMNS",
+    "PROCESS_ELEMENT_ID",
+    "STATUS_ELEMENT_ID",
     "STREAM_ELEMENT_ID",
     "build_collapsible_process_panel",
     "build_final_turn_card",
     "build_live_patch_card",
+    "build_live_process_markdown",
     "build_live_progress_markdown",
+    "build_live_turn_card_spec",
     "build_markdown_card",
     "build_safe_markdown_card",
     "build_secret_input_card",
@@ -1504,6 +1698,7 @@ __all__ = [
     "clean_card_summary",
     "collect_local_image_paths",
     "format_elapsed",
+    "format_live_status_markdown",
     "format_turn_footer",
     "has_markdown_formatting",
     "normalize_secret_kind",

@@ -62,6 +62,30 @@ port-qualified entries such as `10.20.30.40:8317` or `[fd00::/8]:8317`, `*`, and
 HTTP/WebSocket requests and non-runtime HTTP helpers, while remote non-bypassed calls continue respecting host
 proxy settings (including SOCKS proxies via `socksio`).
 
+### Compact Live Execution Card, Stop Button, `Typing` Reaction & Clean Final Reply (`v0.2.9`)
+
+- **Official `Typing` reaction lifecycle**: `PlatformAdapter.thinking_emoji` defaults to `"THINKING"` and is
+  overridden to `"Typing"` on `FeishuAdapter`. Initial and queued inbound messages trigger
+  `add_typing_reaction` (falling back to `add_reaction(message_id, "Typing")`), and all tracked reactions are
+  cleared via `remove_typing_reaction` (with `remove_reaction` / `remove_reaction_by_emoji` fallbacks) as soon
+  as `turn_end` completes, aborts, or errors.
+- **Compact live execution card (`执行中 ∨` + Stop button + tool count)**: in-flight Feishu turns render a
+  minimal borderless collapsed `collapsible_panel` (`执行中 ∨` / `Running ∨`) paired inline with an interactive
+  Stop button (`ray_action: "stop_turn"`), a subtle grey status line (`💭 思考中…` -> `🛠 已调用 N 次工具` or
+  concise retry hint), and the streaming `stream_md` body — all passing through `protect_markdown_urls`.
+  CardKit v1 streams diff-only element updates (`process_md`, `status_md`, `stream_md`). Permission errors
+  (`99991672`–`99991681`) keep the PATCH fallback; schema errors (`230001` / `200610`) gracefully fall back to
+  single-element `build_streaming_card_spec` so turns never break.
+- **Owner-gated Stop button callback**: `card.action.trigger` handles `stop_turn` before secret-card nonce
+  checks, rejects non-owners with a warning log and zero abort/card change, and calls `interrupt()` on the
+  active session for authorized owners (already-finished turns no-op safely). Password-masked secret cards
+  remain unchanged.
+- **Pure `"clean"` final reply by default + `/display [clean|verbose]`**: `assistant.json["display_mode"]`
+  defaults to `"clean"`. On `turn_end`, the same card updates in place (zero recalls) into ONLY the final
+  answer with native Card 2.0 tables, local images, code blocks, and bare underscore URL protection — removing
+  the `执行中 ∨` panel, Stop button, tool count, and bottom footer. Switch live via `/display verbose` to keep
+  the collapsed process panel and footer on completion, or `/display clean` to restore pure replies.
+
 ### Official `lark-channel-sdk`, Zero-Recall Single-Card Streaming & Auto CardKit Scopes (`v0.2.8`)
 
 - **Official `lark-channel-sdk>=1.4.0` integration**: `FeishuAdapter` runs on Feishu's official `FeishuChannel`
@@ -328,7 +352,8 @@ ray provider fallback clear
 
 In gateway chats, use `/auth`, `/providers`, `/model [profile|profile:model|model]`, `/model fallback`,
 `/model fallback set <p1> [p2 ...]`, `/model fallback clear`,
-`/secret [provider [name]|key <name>|channel <name>|env [VAR_NAME]]`, `/lang [auto|zh|en]`, and `/help config`.
+`/secret [provider [name]|key <name>|channel <name>|env [VAR_NAME]]`, `/lang [auto|zh|en]`,
+`/display [clean|verbose]`, and `/help config`.
 
 ### Interface Language Auto-Detection (`v0.2.2`)
 

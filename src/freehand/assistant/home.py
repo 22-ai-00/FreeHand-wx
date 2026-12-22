@@ -1955,6 +1955,43 @@ def consume_next_mention(
     return None
 
 
+VALID_DISPLAY_MODES: tuple[str, ...] = ("clean", "verbose")
+DEFAULT_DISPLAY_MODE = "clean"
+
+
+def normalize_display_mode(raw: Any) -> str | None:
+    """Normalize a display mode value to 'clean' or 'verbose', or None if invalid."""
+    val = str(raw or "").strip().lower()
+    return val if val in VALID_DISPLAY_MODES else None
+
+
+def get_display_mode(home_root: Path | None = None) -> str:
+    """Strictly read-only lookup of display mode in assistant.json (defaults to 'clean')."""
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    data = _read_json(root / "assistant.json")
+    for key in ("display_mode", "feishu_display_mode"):
+        norm = normalize_display_mode(data.get(key))
+        if norm is not None:
+            return norm
+    return DEFAULT_DISPLAY_MODE
+
+
+def set_display_mode(mode: str, *, home_root: Path | None = None) -> str:
+    """Atomically persist display mode ('clean' or 'verbose') in assistant.json (0600)."""
+    norm = normalize_display_mode(mode)
+    if norm is None:
+        raise ValueError(f"Unsupported display mode {mode!r}; expected clean or verbose.")
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    target = root / "assistant.json"
+    with _LOCK:
+        data = _read_json(target)
+        data["display_mode"] = norm
+        data.pop("feishu_display_mode", None)
+        data["updated"] = time.time()
+        atomic_write_json(target, data, mode=0o600)
+    return norm
+
+
 def set_quiet_mode(
     hours: float = 24.0,
     *,

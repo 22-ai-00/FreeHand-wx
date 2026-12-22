@@ -54,6 +54,7 @@ class PlatformAdapter(ABC):
     max_message_chars: int = 3800
     supports_edit: bool = False
     supports_live_turn_card: bool = False
+    thinking_emoji: str = "THINKING"
 
     @abstractmethod
     def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
@@ -86,15 +87,28 @@ class PlatformAdapter(ABC):
     async def create_turn_card(
         self,
         chat_id: str,
-        initial_text: str,
+        initial_text: str = "",
         *,
         reply_to: str = "",
         summary: str = "",
+        status_md: str = "",
+        process_md: str = "",
+        answer_md: str | None = None,
+        stop_value: dict[str, Any] | None = None,
+        lang: str = "",
     ) -> dict[str, Any] | None:
         """Create a live streaming card for a turn when supported."""
         return None
 
-    async def update_turn_card(self, handle: dict[str, Any], live_markdown: str) -> None:
+    async def update_turn_card(
+        self,
+        handle: dict[str, Any],
+        live_markdown: str,
+        *,
+        status_md: str | None = None,
+        process_md: str | None = None,
+        answer_md: str | None = None,
+    ) -> None:
         """Update an in-flight turn card in place when supported."""
         return None
 
