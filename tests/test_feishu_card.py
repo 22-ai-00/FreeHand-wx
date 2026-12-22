@@ -9,12 +9,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
+from freehand.gateway import feishu_card as feishu_card_mod
 from freehand.gateway.adapters import feishu as feishu_mod
 from freehand.gateway.adapters.feishu import (
     FeishuAdapter,
+    build_collapsible_process_panel,
+    build_final_turn_card,
+    build_live_patch_card,
     build_markdown_card,
     build_safe_markdown_card,
+    build_streaming_card_spec,
+    clean_card_summary,
     has_markdown_formatting,
+    protect_markdown_urls,
 )
 from freehand.gateway.chunking import chunk_markdown
 from freehand.gateway.types import Attachment, OutboundMessage
@@ -423,3 +430,295 @@ def test_diagnostics_and_three_tier_fallback(tmp_path, caplog):
     assert [mtype for _, mtype, _, _ in sent3] == ["interactive", "interactive", "text"]
     assert sent3[2][2] == {"text": md}
     assert len([r for r in caplog.records if "message.create failed" in r.message]) == 2
+
+
+def test_protect_markdown_urls_wraps_bare_underscore_urls_and_preserves_safe_constructs():
+    assert feishu_card_mod.protect_markdown_urls is protect_markdown_urls
+    oauth = "https://accounts.feishu.cn/accounts/page/global/device/verify?flow_id=abc_123&user_code=XYZ-789"
+    # Bare URLs with underscores wrapped cleanly, preserving surrounding prose and punctuation.
+    assert protect_markdown_urls(oauth) == f"[{oauth}]({oauth})"
+    assert protect_markdown_urls(f"请打开{oauth}。") == f"请打开[{oauth}]({oauth})。"
+    assert protect_markdown_urls(f"See ({oauth}).") == f"See ([{oauth}]({oauth}))."
+    assert protect_markdown_urls(f"（{oauth}），完成授权") == f"（[{oauth}]({oauth})），完成授权"
+    assert protect_markdown_urls(f"**{oauth}**") == f"**[{oauth}]({oauth})**"
+    assert (
+        protect_markdown_urls("查看 https://example.com/my_page 和 foo_bar")
+        == "查看 [https://example.com/my_page](https://example.com/my_page) 和 foo_bar"
+    )
+
+    # Balanced parentheses inside URL are preserved and percent-encoded in Markdown destination.
+    wiki = "https://en.wikipedia.org/wiki/Foo_(bar_baz)"
+    assert (
+        protect_markdown_urls(f"Ref: {wiki}.")
+        == f"Ref: [{wiki}](https://en.wikipedia.org/wiki/Foo_%28bar_baz%29)."
+    )
+
+    # Square brackets inside URL are escaped in label and idempotent on re-run.
+    bracket_url = "https://example.com/api?filter[a_b]=1"
+    protected_bracket = protect_markdown_urls(bracket_url)
+    assert protected_bracket == r"[https://example.com/api?filter\[a_b\]=1](https://example.com/api?filter[a_b]=1)"
+    assert protect_markdown_urls(protected_bracket) == protected_bracket
+
+    # URLs without underscores remain untouched.
+    plain_url = "https://example.com/auth?flow=abc&code=123"
+    assert protect_markdown_urls(f"Open {plain_url}.") == f"Open {plain_url}."
+
+    # Existing Markdown links, images, code spans, fences, autolinks, HTML tags, ref defs, and prefixes stay verbatim.
+    preserved_cases = [
+        f"[点击打开授权页面]({oauth})",
+        f"[{oauth}]({oauth})",
+        f"[![img](https://example.com/a_b.png)]({oauth})",
+        "![alt](https://example.com/a_b.png)",
+        f"`{oauth}`",
+        f"``code with {oauth} inside``",
+        f"<{oauth}>",
+        f'<a href="{oauth}">授权</a>',
+        f"[oauth]: {oauth}",
+        f"foo{oauth}",
+        "git+https://github.com/org/my_repo.git",
+        f"```text\n{oauth}\n```",
+        f"~~~\n{oauth}\n~~~",
+    ]
+    for case in preserved_cases:
+        assert protect_markdown_urls(case) == case
+
+    # Idempotency across mixed multi-line Markdown.
+    mixed = "\n".join([
+        f"- 裸链接：{oauth}",
+        f"- 已包裹：[授权]({oauth})",
+        "```text",
+        oauth,
+        "```",
+    ])
+    once = protect_markdown_urls(mixed)
+    assert once == "\n".join([
+        f"- 裸链接：[{oauth}]({oauth})",
+        f"- 已包裹：[授权]({oauth})",
+        "```text",
+        oauth,
+        "```",
+    ])
+    assert protect_markdown_urls(once) == once
+
+
+def test_feishu_cards_and_adapter_protect_bare_underscore_urls():
+    oauth = "https://accounts.feishu.cn/accounts/page/global/device/verify?flow_id=abc_123&user_code=XYZ-789"
+    md = "\n".join([
+        f"# 授权 {oauth}",
+        f"**请点击**：{oauth}。",
+        f"参考：`{oauth}`",
+        "",
+        "| 项 | 链接 |",
+        "|---|---|",
+        f"| 设备授权 | {oauth}<br>备用 https://example.com/a_b |",
+        "",
+        "```text",
+        oauth,
+        "```",
+    ])
+
+    card = build_markdown_card(md)
+    elems = card["body"]["elements"]
+    heading = next(el for el in elems if el.get("text_size") == "heading-1")
+    assert heading["content"] == f"**授权 [{oauth}]({oauth})**"
+
+    body_mds = [el["content"] for el in elems if el["tag"] == "markdown" and "text_size" not in el]
+    joined_body = "\n".join(body_mds)
+    assert f"**请点击**：[{oauth}]({oauth})。" in joined_body
+    assert f"参考：`{oauth}`" in joined_body
+    assert f"```text\n{oauth}\n```" in joined_body
+
+    table = next(el for el in elems if el["tag"] == "table")
+    assert table["rows"][0]["col_1"] == (
+        f"[{oauth}]({oauth})\n备用 [https://example.com/a_b](https://example.com/a_b)"
+    )
+
+    # Safe degraded card (Tier 2) also protects bare underscore URLs while keeping fenced code untouched.
+    safe_card = build_safe_markdown_card(md)
+    safe_content = safe_card["body"]["elements"][0]["content"]
+    assert f"**请点击**：[{oauth}]({oauth})。" in safe_content
+    assert f"```text\n{oauth}\n```" in safe_content
+
+    # Plain-text messages (no Markdown) stay msg_type=text without injecting Markdown link syntax.
+    channel_plain, sent_plain, _ = _make_fake_channel()
+    adapter_plain = FeishuAdapter(
+        {"app_id": "test_id", "app_secret": "test_secret"},
+        channel=channel_plain,
+    )
+    plain_text = f"请打开授权链接：{oauth}"
+    try:
+        assert adapter_plain.send(OutboundMessage(chat_id="oc_1", text=plain_text)) == "om_1"
+    finally:
+        adapter_plain.stop()
+    assert sent_plain[0][1] == "text"
+    assert sent_plain[0][2] == {"text": plain_text}
+
+    # Markdown messages use interactive card with protected URL; Tier 3 fallback keeps raw chunk.
+    channel_fb, sent_fb, _ = _make_fake_channel(
+        create_results=[
+            (False, 230099, "tier1 fail", ""),
+            (False, 230099, "tier2 fail", ""),
+            (True, 0, "ok", "om_tier3"),
+        ]
+    )
+    adapter_fb = FeishuAdapter(
+        {"app_id": "test_id", "app_secret": "test_secret"},
+        channel=channel_fb,
+    )
+    md_msg = f"**授权链接**：{oauth}"
+    try:
+        assert adapter_fb.send(OutboundMessage(chat_id="oc_1", text=md_msg)) == "om_tier3"
+    finally:
+        adapter_fb.stop()
+    assert sent_fb[0][1] == "interactive"
+    assert f"[{oauth}]({oauth})" in sent_fb[0][2]["body"]["elements"][0]["content"]
+    assert sent_fb[1][1] == "interactive"
+    assert f"[{oauth}]({oauth})" in sent_fb[1][2]["body"]["elements"][0]["content"]
+    assert sent_fb[2][1] == "text"
+    assert sent_fb[2][2] == {"text": md_msg}
+
+    # Progress card PATCH (edit) also protects bare underscore URLs via update_card.
+    patched: list[tuple[str, dict[str, object]]] = []
+
+    class _PatchChannel:
+        async def update_card(self, message_id: str, card_payload: dict[str, object]):
+            patched.append((message_id, card_payload))
+            return SimpleNamespace(success=True, code=0, msg="ok")
+
+    adapter_patch = FeishuAdapter(
+        {"app_id": "test_id", "app_secret": "test_secret"},
+        channel=_PatchChannel(),
+    )
+    try:
+        assert adapter_patch.edit("oc_1", "om_prog", f"正在等待授权：{oauth}") is True
+    finally:
+        adapter_patch.stop()
+    assert len(patched) == 1
+    assert patched[0][0] == "om_prog"
+    assert f"[{oauth}]({oauth})" in patched[0][1]["body"]["elements"][0]["content"]
+
+
+def test_feishu_streaming_and_turn_cards_protect_bare_underscore_urls():
+    oauth = "https://accounts.feishu.cn/accounts/page/global/device/verify?flow_id=abc_123&user_code=XYZ-789"
+    bracket_url = "https://example.com/api?filter[a_b]=1"
+
+    # Streaming CardKit spec & live PATCH card protect body while keeping clean plain summary.
+    spec = build_streaming_card_spec(f"请打开 {bracket_url}")
+    assert spec["body"]["elements"][0]["content"] == (
+        r"请打开 [https://example.com/api?filter\[a_b\]=1](https://example.com/api?filter[a_b]=1)"
+    )
+    assert spec["config"]["summary"]["content"] == f"请打开 {bracket_url}"
+
+    patch_card = build_live_patch_card(f"授权链接：{oauth}")
+    assert patch_card["body"]["elements"][0]["content"] == f"授权链接：[{oauth}]({oauth})"
+    assert patch_card["config"]["summary"]["content"] == f"授权链接：{oauth}"
+
+    # Collapsible process panel protects bare underscore URLs in reasoning/steps.
+    panel = build_collapsible_process_panel(
+        steps=[{"name": "auth", "summary": f"open {oauth}", "status": "done"}],
+        reasoning_text="check https://example.com/a_b_c",
+        elapsed_s=1.2,
+    )
+    panel_md = panel["elements"][0]["content"]
+    assert "[https://example.com/a_b_c](https://example.com/a_b_c)" in panel_md
+
+    # build_final_turn_card protects card elements while keeping raw chunks for Tier-3 fallback.
+    raw_answer = f"**请授权**：{oauth}"
+    cards, chunks = build_final_turn_card(raw_answer, process_panel=panel, footer_text="已完成")
+    assert chunks == [raw_answer]
+    md_elems = [el["content"] for el in cards[0]["body"]["elements"] if el.get("tag") == "markdown"]
+    assert any(f"**请授权**：[{oauth}]({oauth})" in content for content in md_elems)
+
+    # Adapter streaming lifecycle (create_turn_card -> update_turn_card -> finalize_turn_card) protects URLs.
+    stream_events: list[tuple[str, object]] = []
+
+    class _StreamingChannel:
+        async def create_card_instance(self, spec_payload: dict[str, object]) -> str:
+            stream_events.append(("create_card", spec_payload))
+            return "card_1"
+
+        async def send_card_by_reference(self, _chat_id: str, card_id: str, **_kwargs):
+            stream_events.append(("send_ref", card_id))
+            return SimpleNamespace(success=True, message_id="om_stream_1", error=None, raw={"code": 0})
+
+        async def update_card_element_content(self, card_id: str, element_id: str, content: str, seq: int):
+            stream_events.append(("stream_elem", (card_id, element_id, content, seq)))
+            return SimpleNamespace(success=True, error=None, raw={"code": 0})
+
+        async def finish_streaming_card(self, card_id: str, seq: int):
+            stream_events.append(("finish", (card_id, seq)))
+            return SimpleNamespace(success=True, error=None, raw={"code": 0})
+
+        async def update_card(self, message_id: str, card_payload: dict[str, object]):
+            stream_events.append(("update_card", (message_id, card_payload)))
+            return SimpleNamespace(success=True, error=None, raw={"code": 0})
+
+    adapter = FeishuAdapter(
+        {"app_id": "test_id", "app_secret": "test_secret"},
+        channel=_StreamingChannel(),
+    )
+    try:
+        handle = adapter.run_async(adapter.create_turn_card("oc_1", f"等待授权：{oauth}"))
+        assert handle is not None and handle["mode"] == "cardkit"
+        adapter.run_async(adapter.update_turn_card(handle, f"请点击：{oauth}"))
+        delivered = adapter.run_async(
+            adapter.finalize_turn_card(handle, answer_md=raw_answer, chat_id="oc_1")
+        )
+    finally:
+        adapter.stop()
+
+    assert delivered == ["om_stream_1"]
+    create_payload = next(val for kind, val in stream_events if kind == "create_card")
+    assert create_payload["body"]["elements"][0]["content"] == f"等待授权：[{oauth}]({oauth})"
+    elem_update = next(val for kind, val in stream_events if kind == "stream_elem")
+    assert elem_update[2] == f"请点击：[{oauth}]({oauth})"
+    final_mid, final_card = next(val for kind, val in stream_events if kind == "update_card")
+    assert final_mid == "om_stream_1"
+    assert final_card["body"]["elements"][0]["content"] == f"**请授权**：[{oauth}]({oauth})"
+
+    # clean_card_summary preserves underscores inside URLs while still stripping surrounding emphasis.
+    assert (
+        clean_card_summary("**授权** _请打开_ https://example.com/_a_/?flow_id=1_2 __ok__")
+        == "授权 请打开 https://example.com/_a_/?flow_id=1_2 ok"
+    )
+
+    # PATCH-mode live update and Tier-3 plain-text fallback in finalize_turn_card.
+    patch_updates: list[tuple[str, dict[str, object]]] = []
+    fallback_sent: list[dict[str, object]] = []
+
+    class _PatchFallbackChannel:
+        async def update_card(self, message_id: str, card_payload: dict[str, object]):
+            patch_updates.append((message_id, card_payload))
+            if message_id == "om_fail_final":
+                return SimpleNamespace(success=False, error=SimpleNamespace(raw_code=230099, hint="fail"), raw={"code": 230099, "msg": "fail"})
+            return SimpleNamespace(success=True, error=None, raw={"code": 0})
+
+        async def send(self, _to: str, payload: dict[str, object], _opts=None):
+            fallback_sent.append(payload)
+            return SimpleNamespace(success=True, message_id="om_fb_text", error=None, raw={"code": 0})
+
+    adapter_patch = FeishuAdapter(
+        {"app_id": "test_id", "app_secret": "test_secret"},
+        channel=_PatchFallbackChannel(),
+    )
+    try:
+        adapter_patch.run_async(
+            adapter_patch.update_turn_card(
+                {"mode": "patch", "card_id": None, "message_id": "om_live_patch", "sequence": 0, "chat_id": "oc_1"},
+                f"实时链接：{oauth}",
+            )
+        )
+        fb_ids = adapter_patch.run_async(
+            adapter_patch.finalize_turn_card(
+                {"mode": "patch", "card_id": None, "message_id": "om_fail_final", "sequence": 0, "chat_id": "oc_1"},
+                answer_md=raw_answer,
+                chat_id="oc_1",
+            )
+        )
+    finally:
+        adapter_patch.stop()
+
+    assert patch_updates[0][0] == "om_live_patch"
+    assert patch_updates[0][1]["body"]["elements"][0]["content"] == f"实时链接：[{oauth}]({oauth})"
+    assert fb_ids == ["om_fb_text"]
+    assert fallback_sent == [{"text": raw_answer}]
