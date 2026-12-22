@@ -1470,6 +1470,7 @@ class Handler(BaseHTTPRequestHandler):
                     origin_chat_id=origin_chat_id,
                     origin_reply_to=origin_reply_to,
                     origin_session_id=origin_sid,
+                    handback=data.get("handback"),
                     model=data.get("model"),
                     provider=data.get("provider"),
                     max_turns=data.get("max_turns"),
@@ -1509,6 +1510,7 @@ class Handler(BaseHTTPRequestHandler):
                     require_output=bool(data.get("require_output", False)),
                     check_timeout_s=float(data.get("check_timeout_s") or 30.0),
                     target=str(data.get("target") or "worker"),
+                    handback=data.get("handback"),
                     cwd=data.get("cwd"),
                     model=data.get("model"),
                     provider=data.get("provider"),
@@ -1542,6 +1544,11 @@ class Handler(BaseHTTPRequestHandler):
                     return {"schedule": rec}
                 if action == "disable":
                     return {"schedule": hub.scheduler.set_enabled(sched_id, False)}
+                if action == "handback":
+                    raw_hb = data.get("handback")
+                    if raw_hb is None or (isinstance(raw_hb, str) and not raw_hb.strip()):
+                        raise ApiError(400, "handback mode is required.")
+                    return {"schedule": hub.scheduler.set_handback(sched_id, raw_hb)}
                 if action == "delete":
                     return hub.scheduler.delete_schedule(sched_id)
                 if action == "run":

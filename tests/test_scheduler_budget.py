@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import sqlite3
 import subprocess
 import threading
 import time
@@ -518,3 +519,255 @@ def test_cli_notify_cron_and_gateway_cron_commands(tmp_path, capsys):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_schedule_handback_quiet_completion_failure_and_explicit_notify(tmp_path, capsys):
+    handback_calls: list[str] = []
+
+    def handler(body):
+        last_user = ""
+        for msg in reversed(body.get("messages") or []):
+            if msg.get("role") == "user":
+                content = msg.get("content")
+                last_user = content if isinstance(content, str) else json.dumps(content)
+                break
+        payload = last_user.rsplit("</context>", 1)[-1].strip()
+        if payload.startswith("[worker-handback]"):
+            handback_calls.append(payload)
+            return {"content": "SCHED_FAIL_HANDBACK_OK"}
+        if "SILENT_EXPLORE_OK" in payload:
+            return {"content": "SILENT_EXPLORE_DONE"}
+        if "SILENT_EXPLORE_FAIL" in payload:
+            return {
+                "content": "",
+                "tool_calls": [
+                    ("bash", {"command": "echo fail", "description": "fail"})
+                ],
+            }
+        if "NEVER_FAIL_JOB" in payload:
+            return {
+                "content": "",
+                "tool_calls": [
+                    ("bash", {"command": "echo never", "description": "never"})
+                ],
+            }
+        return {"content": "OK"}
+
+    srv = FakeChat([handler] * 16)
+    httpd, hub, local, base = _start_hub_with_local(tmp_path)
+    hub.workers.handback_coalesce_s = 0.05
+    try:
+        _configure_chat(srv.url)
+        _write_hub_json(base, hub.token)
+        local.submit({"text": "/help", "chat_id": "owner-dm", "sender_id": "owner-1"}, wait=True, timeout=10)
+        initial_dm_count = len(local.outbox("owner-dm"))
+
+        # Non-worker targets reject non-default handback modes cleanly.
+        with pytest.raises(sched_mod.ScheduleError):
+            hub.scheduler.add_schedule(
+                name="bad-notify",
+                kind="heartbeat",
+                interval_s=3600.0,
+                prompt="hi",
+                target="notify",
+                handback="on_error",
+            )
+        with pytest.raises(sched_mod.ScheduleError):
+            hub.scheduler.add_schedule(
+                name="bad-fg",
+                kind="heartbeat",
+                interval_s=3600.0,
+                prompt="hi",
+                target="foreground",
+                handback="never",
+            )
+
+        # 1. Quiet worker schedule (handback="on_error") completes silently without waking foreground or DM.
+        quiet_sched = hub.scheduler.add_schedule(
+            name="quiet-explore",
+            kind="heartbeat",
+            interval_s=3600.0,
+            prompt="SILENT_EXPLORE_OK",
+            target="worker",
+            handback="on_error",
+            cwd=tmp_path,
+        )
+        assert quiet_sched["handback"] == "on_error"
+        res_ok = hub.scheduler.trigger_schedule(quiet_sched["id"], wait=True, timeout=15.0)
+        assert res_ok["run"]["status"] == "completed"
+        assert res_ok["worker"]["handback"] == "on_error"
+        time.sleep(0.2)
+        assert handback_calls == []
+        assert len(local.outbox("owner-dm")) == initial_dm_count
+
+        # Explicit notify and notify --mention continue working independently of quiet handback.
+        assert cli.main(["notify", "EXPLICIT_HIGH_VALUE", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["delivered"] is True
+        assert any("EXPLICIT_HIGH_VALUE" in m["text"] for m in local.outbox("owner-dm"))
+        assert cli.main(["notify", "LOW_URGENCY_NOTE", "--mention", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["queued"] is True
+
+        # 2. Quiet worker schedule failing STILL surfaces failure via [worker-handback] to owner DM.
+        dm_before_fail = len(local.outbox("owner-dm"))
+        fail_sched = hub.scheduler.add_schedule(
+            name="quiet-fail",
+            kind="heartbeat",
+            interval_s=3600.0,
+            prompt="SILENT_EXPLORE_FAIL",
+            target="worker",
+            handback="on_error",
+            max_turns=1,
+            cwd=tmp_path,
+        )
+        res_fail = hub.scheduler.trigger_schedule(fail_sched["id"], wait=True, timeout=15.0)
+        assert res_fail["run"]["status"] == "failed"
+        wait_until(lambda: len(handback_calls) == 1, timeout=10.0)
+        assert res_fail["worker"]["id"] in handback_calls[0]
+        wait_until(lambda: len(local.outbox("owner-dm")) > dm_before_fail, timeout=10.0)
+
+        # 3. handback="never" suppresses even failure handbacks.
+        dm_before_never = len(local.outbox("owner-dm"))
+        never_sched = hub.scheduler.add_schedule(
+            name="never-fail",
+            kind="heartbeat",
+            interval_s=3600.0,
+            prompt="NEVER_FAIL_JOB",
+            target="worker",
+            handback="never",
+            max_turns=1,
+            cwd=tmp_path,
+        )
+        res_never = hub.scheduler.trigger_schedule(never_sched["id"], wait=True, timeout=15.0)
+        assert res_never["run"]["status"] == "failed"
+        time.sleep(0.2)
+        assert len(handback_calls) == 1
+        assert len(local.outbox("owner-dm")) == dm_before_never
+
+        # 4. CLI & HTTP API: cron add --quiet, conflict check, list/show display, and cron handback update.
+        assert cli.main([
+            "cron", "add", "--name", "bad-combo", "--every", "600",
+            "--prompt", "x", "--quiet", "--handback", "always", "--json",
+        ]) == 2
+        capsys.readouterr()
+
+        assert cli.main([
+            "cron", "add", "--name", "cli-quiet", "--every", "600",
+            "--prompt", "SILENT_EXPLORE_OK", "--quiet", "--json",
+        ]) == 0
+        created = json.loads(capsys.readouterr().out)
+        assert created["handback"] == "on_error"
+        cid = created["id"]
+
+        assert cli.main(["cron", "list"]) == 0
+        list_out = capsys.readouterr().out
+        assert "handback=on_error" in list_out
+
+        assert cli.main(["cron", "show", cid]) == 0
+        assert "Handback: on_error" in capsys.readouterr().out
+
+        assert cli.main(["cron", "handback", cid, "never", "--json"]) == 0
+        upd = json.loads(capsys.readouterr().out)
+        assert upd["schedule"]["handback"] == "never"
+
+        assert cli.main(["cron", "handback", cid, "always", "--json"]) == 0
+        upd2 = json.loads(capsys.readouterr().out)
+        assert upd2["schedule"]["handback"] == "always"
+
+        st_missing, _ = _hub_req(base, hub.token, f"/api/assistant/schedules/{cid}/handback", {})
+        assert st_missing == 400
+        st_bad, _ = _hub_req(base, hub.token, f"/api/assistant/schedules/{cid}/handback", {"handback": "bogus"})
+        assert st_bad == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_schedule_legacy_db_migration_upgrades_living_idle_explore_once(tmp_path):
+    db_path = tmp_path / "schedules.sqlite"
+    legacy_sql = """
+    CREATE TABLE schedules (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        expr TEXT NOT NULL DEFAULT '',
+        interval_s REAL,
+        run_at REAL,
+        watch_path TEXT NOT NULL DEFAULT '',
+        watch_state TEXT NOT NULL DEFAULT '',
+        webhook_token TEXT NOT NULL DEFAULT '',
+        prompt TEXT NOT NULL DEFAULT '',
+        check_cmd TEXT NOT NULL DEFAULT '',
+        require_output INTEGER NOT NULL DEFAULT 0,
+        check_timeout_s REAL NOT NULL DEFAULT 30.0,
+        target TEXT NOT NULL DEFAULT 'worker',
+        cwd TEXT NOT NULL DEFAULT '',
+        model TEXT,
+        provider TEXT,
+        max_turns INTEGER,
+        max_cost_usd REAL,
+        notify_platform TEXT NOT NULL DEFAULT '',
+        notify_chat_id TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        next_run_at REAL,
+        last_run_at REAL,
+        last_status TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '',
+        run_count INTEGER NOT NULL DEFAULT 0,
+        skip_count INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    );
+    CREATE TABLE schedule_runs (
+        id TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL,
+        trigger_kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        check_exit_code INTEGER,
+        check_output TEXT NOT NULL DEFAULT '',
+        worker_id TEXT NOT NULL DEFAULT '',
+        session_id TEXT NOT NULL DEFAULT '',
+        budget_run_id TEXT NOT NULL DEFAULT '',
+        cost_usd REAL NOT NULL DEFAULT 0.0,
+        turns INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        started_at REAL NOT NULL,
+        finished_at REAL
+    );
+    """
+    now = time.time()
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(legacy_sql)
+    conn.executemany(
+        """
+        INSERT INTO schedules (
+            id, name, kind, interval_s, prompt, target, metadata_json, enabled, created_at, updated_at
+        )
+        VALUES (?, ?, 'heartbeat', 1800.0, 'p', 'worker', ?, 1, ?, ?)
+        """,
+        [
+            ("sched-idle1111", "idle-explore", json.dumps({"preset": "living"}), now, now),
+            ("sched-user2222", "custom-job", "{}", now, now),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    # Strictly read-only listing works on the unmigrated DB without mutating it.
+    pre_rows = {s["id"]: s for s in sched_mod.readonly_list(db_path)}
+    assert pre_rows["sched-idle1111"]["handback"] == "always"
+    assert pre_rows["sched-user2222"]["handback"] == "always"
+
+    # First SchedulerManager access migrates the schema and upgrades living idle-explore once.
+    mgr = sched_mod.SchedulerManager(None, db_path=db_path)
+    assert mgr.get_schedule("sched-idle1111")["handback"] == "on_error"
+    assert mgr.get_schedule("sched-user2222")["handback"] == "always"
+
+    # Explicit user override back to 'always' is preserved across future manager initializations & install_living.
+    mgr.set_handback("sched-idle1111", "always")
+    mgr2 = sched_mod.SchedulerManager(None, db_path=db_path)
+    assert mgr2.get_schedule("sched-idle1111")["handback"] == "always"
+    mgr2.install_living_presets(enable=False)
+    assert mgr2.get_schedule("sched-idle1111")["handback"] == "always"

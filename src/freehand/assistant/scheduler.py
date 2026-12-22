@@ -27,10 +27,13 @@ from typing import Any
 from freehand import session
 from freehand.assistant import budget as budget_mod
 from freehand.assistant import home as assistant_home
+from freehand.assistant import workers as workers_mod
 from freehand.runtime import osutil, providers
 
 VALID_KINDS = ("cron", "once", "heartbeat", "webhook", "file_watch")
 VALID_TARGETS = ("worker", "foreground", "notify")
+VALID_HANDBACK_MODES = workers_mod.VALID_HANDBACK_MODES
+DEFAULT_HANDBACK_MODE = workers_mod.DEFAULT_HANDBACK_MODE
 DEFAULT_WATCH_INTERVAL_S = 5.0
 DEFAULT_CHECK_TIMEOUT_S = 30.0
 MAX_WATCH_FILES = 500
@@ -67,6 +70,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     require_output INTEGER NOT NULL DEFAULT 0,
     check_timeout_s REAL NOT NULL DEFAULT 30.0,
     target TEXT NOT NULL DEFAULT 'worker',
+    handback TEXT NOT NULL DEFAULT 'always',
     cwd TEXT NOT NULL DEFAULT '',
     model TEXT,
     provider TEXT,
@@ -432,6 +436,16 @@ def _open_readonly(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _validate_schedule_handback(handback: Any, target: str) -> str:
+    try:
+        mode = workers_mod.normalize_handback_mode(handback)
+    except workers_mod.WorkerError as exc:
+        raise ScheduleError(str(exc)) from None
+    if mode != DEFAULT_HANDBACK_MODE and target != "worker":
+        raise ScheduleError("handback mode is only supported for target='worker' schedules.")
+    return mode
+
+
 def _row_to_schedule(row: sqlite3.Row, *, include_secret: bool = False) -> dict[str, Any]:
     try:
         metadata = json.loads(row["metadata_json"] or "{}")
@@ -439,6 +453,9 @@ def _row_to_schedule(row: sqlite3.Row, *, include_secret: bool = False) -> dict[
         metadata = {}
     if not isinstance(metadata, dict):
         metadata = {}
+    keys = row.keys()
+    raw_hb = row["handback"] if "handback" in keys else None
+    handback = str(raw_hb or DEFAULT_HANDBACK_MODE)
     out: dict[str, Any] = {
         "id": row["id"],
         "name": row["name"],
@@ -454,6 +471,7 @@ def _row_to_schedule(row: sqlite3.Row, *, include_secret: bool = False) -> dict[
         "require_output": bool(row["require_output"]),
         "check_timeout_s": float(row["check_timeout_s"] or DEFAULT_CHECK_TIMEOUT_S),
         "target": row["target"],
+        "handback": handback,
         "cwd": row["cwd"],
         "model": row["model"],
         "provider": row["provider"],
@@ -711,6 +729,21 @@ class SchedulerManager:
                 os.chmod(path, 0o600)
         if self._initialized_path != path:
             conn.executescript(_SCHEMA_SQL)
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+            if "handback" not in cols:
+                with conn:
+                    conn.execute("ALTER TABLE schedules ADD COLUMN handback TEXT NOT NULL DEFAULT 'always'")
+                    # One-time upgrade for pre-migration living idle-explore presets whose prompt asks for silent runs.
+                    rows = conn.execute(
+                        "SELECT id, metadata_json FROM schedules WHERE name = 'idle-explore' AND target = 'worker'"
+                    ).fetchall()
+                    for row in rows:
+                        try:
+                            meta = json.loads(row["metadata_json"] or "{}")
+                        except ValueError:
+                            meta = {}
+                        if isinstance(meta, dict) and meta.get("preset") == "living":
+                            conn.execute("UPDATE schedules SET handback = 'on_error' WHERE id = ?", (row["id"],))
             self._initialized_path = path
         return conn
 
@@ -766,6 +799,7 @@ class SchedulerManager:
         require_output: bool = False,
         check_timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
         target: str = "worker",
+        handback: str = DEFAULT_HANDBACK_MODE,
         cwd: str | Path | None = None,
         model: str | None = None,
         provider: str | None = None,
@@ -787,6 +821,7 @@ class SchedulerManager:
         clean_target = str(target or "worker").strip().lower()
         if clean_target not in VALID_TARGETS:
             raise ScheduleError(f"Unsupported target {target!r}; expected one of {', '.join(VALID_TARGETS)}.")
+        clean_handback = _validate_schedule_handback(handback, clean_target)
         clean_prompt = str(prompt or "").strip()
         meta = dict(metadata) if isinstance(metadata, dict) else {}
         if not clean_prompt and not meta.get("reflection_tier") and not str(check_cmd or "").strip():
@@ -872,10 +907,10 @@ class SchedulerManager:
                     """
                     INSERT INTO schedules (
                         id, name, kind, expr, interval_s, run_at, watch_path, watch_state, webhook_token,
-                        prompt, check_cmd, require_output, check_timeout_s, target, cwd,
+                        prompt, check_cmd, require_output, check_timeout_s, target, handback, cwd,
                         model, provider, max_turns, max_cost_usd, notify_platform, notify_chat_id,
                         metadata_json, enabled, next_run_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sched_id,
@@ -892,6 +927,7 @@ class SchedulerManager:
                         1 if require_output else 0,
                         max(1.0, float(check_timeout_s or DEFAULT_CHECK_TIMEOUT_S)),
                         clean_target,
+                        clean_handback,
                         resolved_cwd,
                         clean_model,
                         clean_provider,
@@ -960,6 +996,21 @@ class SchedulerManager:
                     WHERE id = ?
                     """,
                     (1 if enabled else 0, next_run, watch_state, now, row["id"]),
+                )
+            updated = self._fetch_row_locked(conn, row["id"])
+        return _row_to_schedule(updated, include_secret=False)
+
+    def set_handback(self, sched_id: str, handback: str, *, now_ts: float | None = None) -> dict[str, Any]:
+        if not self.db_path.is_file():
+            raise ScheduleNotFoundError(f"No schedule matches {sched_id!r}.")
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            row = self._fetch_row_locked(conn, sched_id)
+            clean_handback = _validate_schedule_handback(handback, str(row["target"] or "worker"))
+            with conn:
+                conn.execute(
+                    "UPDATE schedules SET handback = ?, updated_at = ? WHERE id = ?",
+                    (clean_handback, now, row["id"]),
                 )
             updated = self._fetch_row_locked(conn, row["id"])
         return _row_to_schedule(updated, include_secret=False)
@@ -1042,6 +1093,7 @@ class SchedulerManager:
                 True,
                 explore_prompt,
                 {"preset": "living"},
+                "on_error",
             ),
             (
                 "daily-reflection",
@@ -1051,12 +1103,13 @@ class SchedulerManager:
                 False,
                 "Run daily reflection to summarize episodes, update MAP.md/topics, and distill lessons.",
                 {"reflection_tier": "daily", "preset": "living"},
+                DEFAULT_HANDBACK_MODE,
             ),
         )
         created: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
         enabled_list: list[dict[str, Any]] = []
-        for name, kind, timing, check_cmd, req_out, prompt, meta in specs:
+        for name, kind, timing, check_cmd, req_out, prompt, meta, hb_mode in specs:
             if name in by_name:
                 rec = by_name[name]
                 if enable and not rec.get("enabled"):
@@ -1071,6 +1124,7 @@ class SchedulerManager:
                     check_cmd=check_cmd,
                     require_output=req_out,
                     target="worker",
+                    handback=hb_mode,
                     metadata=meta,
                     enabled=bool(enable),
                     **timing,
@@ -1551,6 +1605,7 @@ class SchedulerManager:
                     cwd=cwd_path,
                     origin_platform=origin_plat,
                     origin_chat_id=origin_chat,
+                    handback=str(sched.get("handback") or DEFAULT_HANDBACK_MODE),
                     model=sched.get("model"),
                     provider=sched.get("provider"),
                     max_turns=eff_turns,
