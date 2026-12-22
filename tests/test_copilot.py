@@ -346,6 +346,17 @@ def test_adapter_cancellation_kills_child(monkeypatch):
     assert bridge.process is None
 
 
+def test_closing_a_stopped_adapter_with_an_unsent_request_does_not_raise(monkeypatch):
+    fake_process(monkeypatch, 'pass')
+    bridge = copilot.Bridge()
+    bridge.start()
+    proc = bridge.process
+    proc.wait(30)
+    proc.stdin.write("unsent\n")           # what the writing thread leaves when the adapter went away before it
+    bridge.close()                          # the flush fails: EPIPE, on Windows EINVAL; a stop must not become that
+    assert bridge.process is None and proc.stdin.closed and proc.stdout.closed
+
+
 def test_runtime_module_imports_on_python39_syntax():
     import ast
     ast.parse(Path(copilot.__file__).read_text(), feature_version=(3, 9))

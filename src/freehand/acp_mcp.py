@@ -6,7 +6,6 @@ A separate process group per server lets cancellation stop HTTP requests as well
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import queue
@@ -23,7 +22,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from freehand import mcp, session
-from freehand.runtime import pylaunch
+from freehand.runtime import osutil, pylaunch
 
 MAX_BYTES = 16 * 1024 * 1024
 MARKER = ".state/acp-mcp.json"
@@ -85,7 +84,7 @@ def validate(raw: Any, cwd: Path) -> dict[str, dict[str, Any]]:
 
 def metadata(directory: Path) -> dict[str, Any]:
     try:
-        data = json.loads((directory / "session.json").read_text(encoding="utf-8"))
+        data = json.loads(osutil.read_text((directory / "session.json")))
         if not isinstance(data, dict):
             raise ValueError
         return data
@@ -98,7 +97,7 @@ def binding(directory: Path, *, reconnect: bool = False) -> dict[str, Any] | Non
         info = metadata(directory)
         historic = info.get("acp_mcp_names", [])
         try:
-            data = json.loads((directory / MARKER).read_text(encoding="utf-8"))
+            data = json.loads(osutil.read_text((directory / MARKER)))
         except FileNotFoundError:
             if "acp_mcp_names" not in info:
                 return None
@@ -227,7 +226,7 @@ class Broker:
         state.mkdir(exist_ok=True)
         self.lease = (state / "acp.lock").open("a")
         try:
-            fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            osutil.lock(self.lease, blocking=False)
         except OSError:
             self.lease.close()
             raise ValueError("This session is already connected to another ACP client.") from None

@@ -1,8 +1,8 @@
 """Per-turn snapshots and /undo."""
 from __future__ import annotations
 
+import os
 import re
-
 import subprocess
 import time
 from pathlib import Path
@@ -11,7 +11,7 @@ import pytest
 from fakes import FakeResponses, call, developer_texts, say
 from repl_driver import Driver, wait_until
 from freehand import session
-from freehand.snapshots import SnapshotConflict, Snapshots, ignores_case
+from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, ignores_case
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -69,7 +69,7 @@ def test_a_diff_names_a_file_with_chinese_in_its_name_as_it_is(tmp_path):
     (tmp_path / "session").mkdir()
     snaps = Snapshots(tmp_path / "session", work)
     assert snaps.checkpoint("write docs")
-    (work / "docs" / "说明.md").write_text("这个文件\n")
+    (work / "docs" / "说明.md").write_text("这个文件\n", encoding="utf-8")
     d = snaps.diff(snaps.entries()[-1]["commit"])
     assert [f["path"] for f in d["files"]] == ["docs/说明.md"]
     assert "b/docs/说明.md" in d["patch"] and "\\350" not in d["patch"]      # git quotes it as "\350\257…" else
@@ -271,8 +271,9 @@ def test_sessions_in_one_folder_share_one_store_and_a_repository_lends_its_objec
     work = tmp_path / "repo"
     work.mkdir()
     git(work, "init", "-q")
+    # Borrowing is only possible when the bytes match the Git blob (not a CRLF conversion of it).
     for k in range(20):
-        (work / f"f{k}.py").write_text(f"print({k})\n" * 50)
+        (work / f"f{k}.py").write_text(f"print({k})\n" * 50, newline="\n")
     git(work, "add", "-A")
     git(work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
     project_objects = objects_in(work / ".git")
@@ -332,6 +333,18 @@ def turns(tmp_path, files):
 LINES = "".join(f"line {i}\n" for i in range(1, 9))
 
 
+def test_a_checkpoint_dropped_by_undo_cannot_be_restored(tmp_path):
+    work, snaps, turn = turns(tmp_path, {"a.txt": "a0\n"})
+    c1 = turn("turn 1", {"a.txt": "a1\n"})
+    snaps.undo()
+    (work / "a.txt").write_text("later edit\n")
+    with pytest.raises(SnapshotError, match="no longer in this session"):
+        snaps.restore_to(c1)
+    with pytest.raises(SnapshotError, match="no longer in this session"):
+        snaps.preview_restore_to(c1)
+    assert (work / "a.txt").read_text() == "later edit\n"
+
+
 def test_rewind_takes_back_only_the_turns_lines_and_keeps_edits_made_between_them(tmp_path):
     work, snaps, turn = turns(tmp_path, {"a.txt": LINES, "b.txt": "b0\n"})
     c1 = turn("turn 1", {"a.txt": LINES.replace("line 1\n", "agent 1\n")})
@@ -351,22 +364,22 @@ def test_rewind_takes_back_only_the_turns_lines_and_keeps_edits_made_between_the
 
 def test_rewind_keeps_edits_to_other_files_when_the_turn_touched_a_name_git_reads_as_a_glob(tmp_path):
     # Why: a bare `git checkout -- *.txt` expands the pathspec and overwrites files the turn never touched.
+    glob = "[b].txt" if os.name == "nt" else "*.txt"
     work, sess = tmp_path / "work", tmp_path / "home" / "sessions" / "s1"
     work.mkdir()
-    (work / "sub").mkdir()
-    (work / "*.txt").write_text("star0\n")
-    (work / "sub" / "b.txt").write_text("b0\n")
+    (work / glob).write_text("star0\n")
+    (work / "b.txt").write_text("b0\n")
     sess.mkdir(parents=True)
     snaps = Snapshots(sess, work)
     c1 = snaps.checkpoint("turn 1")
-    (work / "*.txt").write_text("star-agent\n")
+    (work / glob).write_text("star-agent\n")
     snaps.finish(c1, snaps.diff(c1, max_chars=0)["to"])
-    (work / "sub" / "b.txt").write_text("b-human\n")
+    (work / "b.txt").write_text("b-human\n")
 
     snaps.restore_to(c1, require_end=True)
 
-    assert (work / "*.txt").read_text() == "star0\n"
-    assert (work / "sub" / "b.txt").read_text() == "b-human\n"
+    assert (work / glob).read_text() == "star0\n"
+    assert (work / "b.txt").read_text() == "b-human\n"
 
 
 def test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_can_be_put_back(tmp_path):
@@ -389,6 +402,69 @@ def test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_c
     assert paths == ["a.txt"]
     snaps.restore_paths(before, paths)
     assert (work / "a.txt").read_text() == "a1-human\n" and (work / "b.txt").read_text() == "b0\n"
+
+
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_an_interrupted_index_write_keeps_the_previous_checkpoints(tmp_path, monkeypatch, failure):
+    work, snaps, turn = turns(tmp_path, {"a.txt": "a0\n"})
+    turn("turn 1", {"a.txt": "a1\n"})
+    before = snaps.index.read_bytes()
+
+    def partial_write(path, data, **kwargs):
+        path.write_bytes(b"[")
+        raise OSError("no space left on device")
+
+    def failed_replace(src, dst):
+        raise OSError("no space left on device")
+
+    if failure == "write":
+        monkeypatch.setattr(Path, "write_text", partial_write)
+    else:
+        monkeypatch.setattr("freehand.snapshots.os.replace", failed_replace)
+    with pytest.raises(OSError, match="no space left on device"):
+        snaps._save([])
+    assert snaps.index.read_bytes() == before and len(snaps.entries()) == 1
+    assert not list(snaps.index.parent.glob(".snapshots.json.*.tmp"))
+
+
+def test_a_briefly_busy_windows_index_can_be_replaced_without_losing_checkpoints(tmp_path, monkeypatch):
+    from freehand.runtime import osutil
+
+    _, snaps, _ = turns(tmp_path, {"a.txt": "a0\n"})
+    first = snaps.checkpoint("first")
+    assert first
+    original = snaps.index.read_bytes()
+    replace = os.replace
+    attempts = []
+
+    def busy_once(source, target):
+        if target == snaps.index:
+            attempts.append(source)
+            assert snaps.index.read_bytes() == original
+            if len(attempts) == 1:
+                raise PermissionError("index is busy")
+        return replace(source, target)
+
+    monkeypatch.setattr(osutil, "WINDOWS", True)
+    monkeypatch.setattr(os, "replace", busy_once)
+    second = snaps.checkpoint("second")
+    assert second and [entry["commit"] for entry in snaps.entries()] == [first, second]
+    assert len(attempts) == 2 and not list(snaps.index.parent.glob(".snapshots.json.*.tmp"))
+
+
+def test_the_index_is_changed_while_the_snapshot_lock_is_held(tmp_path, monkeypatch):
+    work, snaps, turn = turns(tmp_path, {"a.txt": "a0\n"})
+    held = []
+    real = Snapshots._save
+
+    def spy(self, entries):
+        held.append(self._held)
+        return real(self, entries)
+    monkeypatch.setattr(Snapshots, "_save", spy)
+    commit = snaps.checkpoint("turn 1")
+    snaps.finish(commit, snaps.diff(commit, max_chars=0)["to"])
+    assert snaps.drop(commit) and not snaps.drop(commit)
+    assert held and set(held) == {1}               # every read-modify-write ran inside _locked()
 
 
 def test_undo_keeps_a_later_edit_elsewhere_in_the_file(tmp_path):
@@ -417,3 +493,85 @@ def test_a_file_the_person_already_put_back_is_left_alone(tmp_path):
     (work / "a.txt").write_text("a0\n")
     assert snaps.preview_restore_to(c1) == []
     assert snaps.restore_to(c1, require_end=True) == []
+
+
+@pytest.mark.parametrize('ending,keep', [(b'\n', False), (b'\r\n', True)])
+def test_undo_preserves_line_endings_with_git_for_windows_defaults(tmp_path, monkeypatch, ending, keep):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    (tmp_path / '.gitconfig').write_text('[core]\n\tautocrlf = true\n')
+    work, sess = tmp_path / 'project', tmp_path / 'session'
+    work.mkdir()
+    sess.mkdir()
+    file = work / 'notes.txt'
+    original = ending.join([b'one', b'two', b'three', b'four', b'five', b'six', b''])
+    file.write_bytes(original)
+    snaps = Snapshots(sess, work)
+    start = snaps.checkpoint('edit')
+    file.write_bytes(original.replace(b'one', b'ONE'))
+    snaps.finish(start, snaps.diff(start, max_chars=0)['to'])
+    if keep:
+        file.write_bytes(file.read_bytes().replace(b'six', b'SIX'))
+    snaps.restore_to(start, require_end=True)
+    assert file.read_bytes() == (original.replace(b'six', b'SIX') if keep else original)
+
+
+def test_windows_roots_disable_undo():
+    from pathlib import PureWindowsPath
+    from freehand.snapshots import _at_root
+    assert _at_root(PureWindowsPath('D:/'))
+    assert _at_root(PureWindowsPath('//server/share/'))
+    assert not _at_root(PureWindowsPath('D:/projects'))
+
+
+def test_checkout_batches_are_planned_before_removing_files(tmp_path, monkeypatch):
+    from freehand import gitpaths
+    work, sess = tmp_path / 'project', tmp_path / 'session'
+    work.mkdir()
+    sess.mkdir()
+    files = [work / ('demo ' + 'x' * 60 + str(n)) for n in range(12)]
+    for f in files:
+        f.write_bytes(b'old')
+    snaps = Snapshots(sess, work)
+    start = snaps.checkpoint('edit')
+    for f in files:
+        f.write_bytes(b'new')
+    added = work / 'added'
+    added.write_bytes(b'demo')
+    snaps.finish(start, snaps.diff(start, max_chars=0)['to'])
+    run = subprocess.run
+    lengths = []
+
+    def limit(argv, **kwargs):
+        if 'checkout' in argv:
+            lengths.append(len(subprocess.list2cmdline(argv).encode('utf-16-le')) // 2 + 1)
+            assert lengths[-1] <= gitpaths.LIMIT
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', limit)
+    monkeypatch.setattr(gitpaths, 'LIMIT', 10)
+    with pytest.raises(SnapshotError, match='too long'):
+        snaps.restore(start)
+    assert added.exists() and all(f.read_bytes() == b'new' for f in files)
+    monkeypatch.setattr(gitpaths, 'LIMIT', 1000)
+    snaps.restore_to(start, require_end=True)
+    assert len(lengths) > 1 and not added.exists() and all(f.read_bytes() == b'old' for f in files)
+
+
+def test_diff_counts_edits_without_hiding_line_endings_only_changes(tmp_path):
+    work, sess = tmp_path / 'project', tmp_path / 'session'
+    work.mkdir()
+    sess.mkdir()
+    file = work / 'notes.txt'
+    file.write_bytes(b'old\r\nunchanged\r\n')
+    snaps = Snapshots(sess, work)
+    start = snaps.checkpoint('edit')
+    file.write_bytes(b'new\nunchanged\n')
+    result = snaps.diff(start)
+    row, = result['files']
+    assert (row['added'], row['deleted']) == (1, 1)
+    assert ' unchanged\n' in result['patch'] and '-unchanged' not in result['patch']
+    file.write_bytes(b'old\nunchanged\n')
+    result = snaps.diff(start)
+    assert result['files'][0]['path'] == 'notes.txt' and '-unchanged' in result['patch']
+    snaps.undo()
+    assert file.read_bytes() == b'old\r\nunchanged\r\n'

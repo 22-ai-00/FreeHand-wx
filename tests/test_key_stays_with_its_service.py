@@ -5,7 +5,9 @@ An address set for another service gets a key only when the config names the var
 from __future__ import annotations
 
 import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import threading
 
 import pytest
 
@@ -135,6 +137,44 @@ def test_listing_models_at_another_address_does_not_send_the_openai_key(keys, mo
     cli.cmd_models(argparse.Namespace(provider=None, sync=False))
     assert asked[-1] == (OTHER, "https://models.example/v1")
     capsys.readouterr()
+
+
+@pytest.mark.parametrize("variable", ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
+def test_listing_anthropic_models_at_another_address_does_not_send_a_key_from_the_environment(monkeypatch, capsys,
+                                                                                               variable):
+    # The SDK reads these variables itself when it is given no key.
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            seen.append((self.headers.get("x-api-key"), self.headers.get("Authorization")))
+            data = json.dumps({"data": [{"id": "gw-claude", "type": "model", "display_name": "GW Claude",
+                                         "created_at": "2026-01-01T00:00:00Z"}],
+                               "has_more": False, "first_id": "gw-claude", "last_id": "gw-claude"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv(variable, ANTHROPIC)
+        session.save_setting("provider", "anthropic")
+        session.save_setting("api_base", f"http://127.0.0.1:{server.server_port}")
+        assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 1
+        assert seen == [] and "api_key_env" in capsys.readouterr().err
+        monkeypatch.setenv("OTHER_API_KEY", OTHER)
+        session.save_setting("api_key_env", "OTHER_API_KEY")
+        assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 0
+        assert seen == [(OTHER, None)] and "gw-claude" in capsys.readouterr().out
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_a_saved_connection_to_another_address_does_not_borrow_the_openai_key(tmp_path, keys):

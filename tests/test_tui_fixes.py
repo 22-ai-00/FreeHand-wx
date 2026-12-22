@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -95,7 +96,7 @@ def test_the_models_command_shows_the_end_of_its_output_while_it_runs_and_ctrl_o
 
 def test_ctrl_o_shows_a_running_command_whole_with_every_line_of_a_heredoc():
     r, log, _ = screen()
-    out = Path(os.environ.get("TMPDIR", "/tmp")) / f"fh-tail-{os.getpid()}.txt"
+    out = Path(tempfile.gettempdir()) / f"fh-tail-{os.getpid()}.txt"
     command = "cat > notes.md << 'EOF'\nfirst line\nsecond line\nEOF\nwc -l notes.md"
     out.write_text(f"$ {command}\n3 notes.md\n")
     try:
@@ -146,6 +147,8 @@ def test_a_picker_open_during_a_turn_is_drawn_again_as_the_log_grows(tmp_path, m
         wait_until(lambda: (tmp_path / "pid").exists(), what="the command")
         drv.send("/theme\r")
         asked(drv, "Theme")
+        # The question is announced before it is on screen, and one that is not on screen is not drawn again.
+        wait_until(lambda: tui._questions and tui._questions[-1].is_running, what="the picker on screen")
         question = tui._questions[-1]
         seen = []
         monkeypatch.setattr(question, "invalidate", lambda: seen.append(1))
@@ -576,7 +579,7 @@ def test_the_history_puts_this_folders_messages_first(tmp_path):
     path = tmp_path / "history"
     inputs.ProjectHistory(str(path), tmp_path / "a").store_string("from a")
     inputs.ProjectHistory(str(path), tmp_path / "b").store_string("from b")
-    with open(path, "a") as f:
+    with open(path, "a", newline="\n") as f:
         f.write("\n# 2025-01-01 00:00:00\n+old entry\n")                    # written before folders were kept
     assert list(inputs.ProjectHistory(str(path), tmp_path / "a").load_history_strings()) == [
         "from a", "old entry", "from b"]

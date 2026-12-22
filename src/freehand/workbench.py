@@ -6,7 +6,6 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -16,8 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, attachments, limits, safepath, session, workbench_state
-from freehand.runtime import auth
+from freehand import __version__, attachments, gitpaths, limits, safepath, session, workbench_state
+from freehand.runtime import auth, osutil
 from freehand.terminals import Terminal
 
 
@@ -35,7 +34,7 @@ def require(condition: Any, message: str, status: int = 400) -> None:
 
 def read_json(path: Path) -> dict:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(osutil.read_text(path))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -74,7 +73,24 @@ def all_records(trash: bool = False) -> list[dict]:
             if p.is_dir() and not p.is_symlink() and (p / "session.json").is_file()]
 
 
-def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
+def windows_editor_command(editor: str, path: Path, line: int | None = None) -> list[str] | str:
+    """How to start an editor's command on Windows, where it is a .cmd file (code.cmd) that cmd.exe runs. cmd.exe reads
+    & | < > ^ in an unquoted argument as its own syntax, so the path is always quoted; a quote cannot occur in a
+    Windows file name, and % (which is expanded even inside quotes) is refused."""
+    program = shutil.which(editor)
+    if not program:
+        raise WorkbenchError(f"The {editor} command was not found. Add it to PATH and restart Freehand.", 409)
+    goto = line is not None and editor != "zed"
+    target = f"{path}:{max(1, line)}" if goto else str(path)
+    if not program.lower().endswith((".cmd", ".bat")):
+        return [program, "--goto", target] if goto else [program, target]
+    if "%" in str(path) or '"' in str(path):
+        raise WorkbenchError("This name cannot be passed to the editor on Windows. Use Copy path instead.", 415)
+    flag = " --goto" if goto else ""
+    return f'"{program}"{flag} "{target}"'
+
+
+def run(cwd: Path, args: list[str] | str, timeout: int = 20) -> str:
     try:
         result = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
                                 encoding="utf-8", errors="replace", timeout=timeout,
@@ -83,7 +99,8 @@ def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
     except subprocess.TimeoutExpired:
         raise WorkbenchError("The operation timed out. Check the terminal before trying it again.", 409) from None
     except OSError:
-        raise WorkbenchError(f"Could not start {args[0]}. Is it installed?", 409) from None
+        name = args[0] if isinstance(args, list) else "the editor"
+        raise WorkbenchError(f"Could not start {name}. Is it installed?", 409) from None
     require(result.returncode == 0, (result.stderr or result.stdout or "The operation failed.")[-4000:], 409)
     return result.stdout[:1_000_000]
 
@@ -165,6 +182,15 @@ def git_root(cwd: Path) -> Path:
     return Path(read_git(cwd, "rev-parse", "--show-toplevel", names=[]).strip()).resolve()
 
 
+def git_entry(root: Path, raw: str) -> Path:
+    """Git tracks the link at the selected path. Its target may be missing or outside the repository."""
+    require(isinstance(raw, str) and not any(ord(c) < 32 for c in raw), "Invalid path.")
+    path = root / raw
+    require(path.is_relative_to(root) and ".." not in path.parts, "That path is outside this working folder.", 403)
+    require(path == root or path.parent.resolve() == path.parent, "Git does not traverse symbolic links.", 403)
+    return path
+
+
 def status_rows(root: Path, names: list[str]) -> list[dict]:
     """`git status`, read only. Submodules are compared by the commit they are at, not by running a status in each
     (their own config is not read). A changed file whose attributes name a filter that was turned off is marked
@@ -181,8 +207,13 @@ def status_rows(root: Path, names: list[str]) -> list[dict]:
     if names and rows:
         wanted, filtered = set(names), set()
         paths = [r["path"] for r in rows]
-        for i in range(0, len(paths), 200):
-            out = read_git(root, "check-attr", "-z", "filter", "--", *paths[i:i + 200], names=names).split("\0")
+        command = ["check-attr", "-z", "filter", "--"]
+        try:
+            groups = gitpaths.batches([*GIT, *READ_ONLY, *no_filters(names), *command], paths)
+        except gitpaths.TooLong as exc:
+            raise WorkbenchError(str(exc), 409) from None
+        for group in groups:
+            out = read_git(root, *command, *group, names=names).split("\0")
             filtered |= {out[j] for j in range(0, len(out) - 2, 3) if out[j + 2] in wanted}
         for r in rows:
             r["unchecked"] = r["path"] in filtered and r["worktree"] not in "?D"
@@ -257,7 +288,7 @@ def endpoint(value: Any) -> str:
 
 def parse_mcp(command: str, pairs: str) -> tuple[list[str], dict[str, str]]:
     try:
-        argv, entries = shlex.split(command), shlex.split(pairs)
+        argv, entries = osutil.split_command(command), osutil.split_command(pairs)
     except ValueError as exc:
         raise WorkbenchError(f"Check the quotes: {exc}") from None
     require(all("=" in item and item.split("=", 1)[0] for item in entries), "Use NAME=VALUE for each entry.")
@@ -360,14 +391,13 @@ def validate_advanced(values: dict) -> None:
 
 def locked(path: Path) -> bool:
     try:
-        import fcntl
-        with (path / ".state" / "session.lock").open("r") as stream:
+        with session.session_lock_path(path).open("r") as stream:
             try:
-                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                fcntl.flock(stream, fcntl.LOCK_UN)
+                osutil.lock(stream, exclusive=False, blocking=False)
+                osutil.unlock(stream)
             except BlockingIOError:
                 return True
-    except (ImportError, OSError):
+    except OSError:
         pass
     return False
 
@@ -530,10 +560,13 @@ class Workbench:
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000}
         if action == "git-diff":
             root = git_root(cwd)
-            path = str(inside(root, data.get("path") or ".", exists=False).relative_to(root))
+            file = git_entry(root, data.get("path") or ".")
+            path = str(file.relative_to(root))
             staged = data.get("staged") == "1"
-            if data.get("untracked") == "1":
-                file = inside(root, path)
+            if data.get("untracked") == "1" and file.is_symlink():
+                patch = "+" + os.readlink(file)
+            elif data.get("untracked") == "1":
+                require(file.exists(), "That path no longer exists.", 404)
                 require(file.is_file() and file.stat().st_size <= 1_000_000,
                   "This file is too large to show as a diff.")
                 try:
@@ -706,15 +739,23 @@ class Workbench:
                 raise WorkbenchError("Unknown terminal operation.")
             return {"ok": True}
         if action == "open-folder":
-            run(cwd, ["/usr/bin/open", str(cwd)] if sys.platform == "darwin" else ["xdg-open", str(cwd)])
+            if osutil.WINDOWS:
+                try:
+                    os.startfile(str(cwd))
+                except OSError:
+                    raise WorkbenchError("Windows could not open this folder. Use Copy path instead.", 409) from None
+            else:
+                run(cwd, ["/usr/bin/open" if sys.platform == "darwin" else "xdg-open", str(cwd)])
             return {"ok": True}
         if action == "editor":
             editor = data.get("editor") or "code"
             require(editor in ("code", "cursor", "windsurf", "zed"), "Choose a supported editor.")
             target = inside(cwd, data.get("path") or ".")
             line = int(data.get("line") or 1)
-            args = [editor, str(target)]
-            if target.is_file() and editor != "zed":
+            args: list[str] | str = [editor, str(target)]
+            if osutil.WINDOWS:
+                args = windows_editor_command(editor, target, line if target.is_file() else None)
+            elif target.is_file() and editor != "zed":
                 args = [editor, "--goto", f"{target}:{max(1, line)}"]
             run(cwd, args)
             return {"ok": True}
@@ -722,7 +763,8 @@ class Workbench:
             self.idle_folder(cwd)
             source = inside(cwd, data.get("path") or ".")
             raw = data.get("destination")
-            require(isinstance(raw, str) and raw.startswith(("/", "~")), "Choose an absolute destination path.")
+            require(isinstance(raw, str) and (raw.startswith("~") or os.path.isabs(raw)),     # C:\... on Windows
+                    "Choose an absolute destination path.")
             target = Path(raw).expanduser().resolve()
             require(not target.exists(),
               "The destination already exists. Choose a new name; nothing was overwritten.", 409)
@@ -760,7 +802,7 @@ class Workbench:
             operation = data.get("action")
             paths = data.get("paths") or []
             require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid paths.")
-            paths = [str(inside(root, p, exists=False).relative_to(root)) for p in paths]
+            paths = [str(git_entry(root, p).relative_to(root)) for p in paths]
             ref = str(data.get("branch") or "")
             if operation in ("stage", "unstage", "discard"):
                 require(paths, "Select at least one file.")

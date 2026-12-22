@@ -7,6 +7,7 @@ import pytest
 
 from browser_ui import click, key, review_screenshots
 from fakes import FakeResponses, say
+from freehand import workbench_state
 import test_web_e2e_more as e2e
 
 page = e2e.page
@@ -256,3 +257,55 @@ def test_browser_office_document_stays_visible_as_failed_and_blocks_send(attachm
     page.eval("send()")
     page.wait_for("document.body.textContent.includes('Read the file reference.')")
     assert model.requests[0]["input"][0]["content"][0]["text"].endswith('Read the document')
+
+
+def test_a_draft_saved_in_another_tab_leaves_this_ones_attachments(attachments):
+    page, _ = attachments
+    one, two = (page.eval("api('/api/sessions', {}).then(made => made.id)") for _ in range(2))
+    page.eval(f"openSession({json.dumps(one)}).then(() => true)")
+
+    def open_other(how, draft):
+        page.call("Runtime.evaluate", {"expression": how, "userGesture": True})
+        page.wait_for("other.document.readyState === 'complete' && Boolean(other.freehandStorage) "
+                      f"&& other.localStorage.getItem('freehand.lastSession') === {json.dumps(json.dumps(two))} "
+                      f"&& other.document.getElementById('input').value === {json.dumps(draft)}")
+        page.eval("other.saveDrafts()")                  # now, not on its timer in the middle of what follows
+        page.wait_for("other.freehandStorage.flush()")
+
+    def type_in_other(text):
+        page.eval(f"other.document.getElementById('input').value = {json.dumps(text)}; "
+                  "other.grow(); other.saveDrafts()")
+        page.wait_for("other.freehandStorage.flush()")
+        assert json.loads(workbench_state.read()["freehand.drafts"])[two] == text
+
+    def saved():
+        state = workbench_state.read()
+        return [[item["name"] for item in json.loads(state.get(key, "{}")).get(one, [])]
+                for key in ("freehand.draftFiles", "freehand.draftImages")]
+
+    # both tabs are open before anything is attached
+    open_other(f"window.other = open('/#{two}'); void 0", "")
+    page.eval("setInput('Alpha'); grow(); attach([new File(['notes'], 'sample.txt', {type: 'text/plain'}), "
+              "new File(['pixels'], 'shot.png', {type: 'image/png'})])")
+    page.wait_for("view.files.length === 1 && view.images.length === 1")
+    page.eval("saveDrafts()")
+    page.wait_for("freehandStorage.flush()")
+    assert saved() == [["sample.txt"], ["shot.png"]]
+    page.wait_for(f"['draftFiles', 'draftImages'].every(k => "
+                  f"other.localStorage.getItem('freehand.' + k)?.includes({json.dumps(one)}))")
+    type_in_other("Bravo")
+    assert saved() == [["sample.txt"], ["shot.png"]]
+
+    # nor does a tab that loaded with an attachment bring it back once it is taken off here
+    open_other("other.freehandStorage = null; other.location.reload()", "Bravo")
+    page.eval("document.querySelector('#thumbs .file button').click(); saveDrafts()")
+    page.wait_for("freehandStorage.flush()")
+    assert saved() == [[], ["shot.png"]]
+    page.wait_for(f"!other.localStorage.getItem('freehand.draftFiles').includes({json.dumps(one)})")
+    type_in_other("Bravo, longer")
+    assert saved() == [[], ["shot.png"]]
+
+    page.eval("window.beforeReload = true; other.close()")
+    page.call("Page.reload")
+    page.wait_for(f"!window.beforeReload && typeof view !== 'undefined' && view.session === {json.dumps(one)}")
+    assert page.eval("[input.value, view.files.length, view.images.map(i => i.name)]") == ["Alpha", 0, ["shot.png"]]

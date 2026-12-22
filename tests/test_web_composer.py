@@ -265,6 +265,69 @@ def queued_session(page, tmp_path, monkeypatch):
         controller.busy = False
 
 
+def say(controller, text):
+    controller.observe("stream", {"event": "response.output_text.delta", "data": {"delta": text}})
+
+
+def test_reopening_a_conversation_shows_the_reply_from_its_start(page, queued_session):
+    controller = queued_session
+    sid = json.dumps(controller.dir.name)
+    controller.observe("model_call", {"turn": 1})
+    say(controller, "One, ")
+    page.eval("clearSession()")
+    say(controller, "two, ")
+    # more of it comes after the conversation was read and before the page listens
+    page.eval("window.readApi = api; api = async (path, body) => { const data = await readApi(path, body); "
+              "if (path.includes('?history=recent')) await new Promise(resolve => window.releaseRead = resolve); "
+              f"return data; }}; void openSession({sid})")
+    page.wait_for("typeof releaseRead === 'function'")
+    say(controller, "three, ")
+    page.eval("api = readApi; releaseRead()")
+    page.wait_for(f"view.session === {sid} && view.stream?.readyState === 1")
+    say(controller, "four")
+    shown = "[...document.querySelectorAll('#log .say')].map(n => n.textContent.trim()).slice(-1)[0]"
+    page.wait_for(f"{shown} === 'One, two, three, four'")
+    # once it is in the conversation, reopening shows it once
+    controller.agent.items.append({"role": "assistant", "content": "One, two, three, four"})
+    controller.agent.journal("assistant", text="One, two, three, four")
+    page.eval(f"clearSession(); openSession({sid}).then(() => true)")
+    assert page.eval("[...document.querySelectorAll('#log .say')]"
+                     ".filter(n => n.textContent.includes('One, two')).length") == 1
+
+
+def test_first_connection_recovers_an_expired_replay_without_reconnecting(page, queued_session, monkeypatch):
+    c = queued_session
+    c.observe("model_call", {"turn": 1})
+    say(c, "Start ")
+    page.eval("clearSession(); window.readApi = api; window.readCount = 0; "
+              "api = async (path, body) => { const data = await readApi(path, body); "
+              "if (path.includes('?history=recent') && ++readCount === 1) "
+              "await new Promise(resolve => window.releaseRead = resolve); return data; }; "
+              f"void openSession({json.dumps(c.dir.name)})")
+    page.wait_for("typeof releaseRead === 'function'")
+    for _ in range(c.buffer.maxlen + 1):
+        say(c, "x")
+    read = c.opening_history
+
+    def while_subscribed(recent):
+        # Both deltas reach the listener, but only the first belongs to the new snapshot.
+        say(c, " before")
+        data = read(recent)
+        say(c, " after")
+        return data
+
+    monkeypatch.setattr(c, "opening_history", while_subscribed)
+    page.eval("releaseRead()")
+    try:
+        page.wait_for("view.stream?.readyState === 1 && view.text?.raw?.startsWith('Start ')")
+        say(c, " end")
+        page.wait_for("view.text.raw.endsWith(' end')")
+        assert page.eval("view.text.raw") == "Start " + "x" * (c.buffer.maxlen + 1) + " before after end"
+        assert page.eval("readCount") == 1
+    finally:
+        page.eval("api = readApi")
+
+
 def queue_text(page, text):
     page.eval(f"input.value={json.dumps(text)}; send('queue').then(() => true)")
     page.wait_for("view.waiting.length > 0")
@@ -418,3 +481,155 @@ def test_withdrawal_during_navigation_restores_the_original_conversation_draft(p
         assert not controller.deferred
     finally:
         page.eval("api=originalWithdrawalApi")
+
+
+@pytest.mark.parametrize("switch", [False, True], ids=["same-chat", "other-chat"])
+@pytest.mark.parametrize("message", ["Failed message", ""], ids=["with-text", "attachments-only"])
+def test_failed_send_restores_attachments_before_newer_draft_even_after_reload(page, switch, message):
+    first = timeline.long_session(1)
+    second = timeline.long_session(2) if switch else None
+
+    def draft(text, name):
+        page.eval(f"input.value = {json.dumps(text)}; "
+                  f"view.files = [{{name:'{name}.txt', text:'{name} contents'}}]; "
+                  f"view.images = [{{name:'{name}.png', data:pixel, url:'data:image/png;base64,' + pixel}}]; "
+                  "drawThumbs(); grow()")
+
+    def check(text, names):
+        assert page.eval("input.value") == text
+        assert page.eval("view.files.map(f => [f.name, f.text])") == [[f"{n}.txt", f"{n} contents"] for n in names]
+        assert page.eval("view.images.map(i => i.name)") == [f"{n}.png" for n in names]
+
+    page.eval("const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1; "
+              "window.pixel = canvas.toDataURL().split(',')[1]")
+    if switch:
+        page.eval(f'openSession("{second}")')
+        draft("Other conversation draft", "other")
+    page.eval(f'openSession("{first}")')
+    draft(message, "failed")
+    page.eval("window.originalSendApi = api; "
+              "api = (path, body) => path.endsWith('/message') "
+              "? new Promise((resolve, reject) => window.rejectSend = reject) "
+              ": originalSendApi(path, body); void send()")
+    try:
+        page.wait_for("typeof rejectSend === 'function'")
+        check("", [])
+        draft("New unsent draft", "new")
+        if switch:
+            page.eval(f'openSession("{second}")')
+            check("Other conversation draft", ["other"])
+        page.eval("rejectSend(new Error('Offline test'))")
+        page.wait_for("!view.sending")
+    finally:
+        page.eval("api = originalSendApi")
+
+    expected = (message + "\n\n" if message else "") + "New unsent draft"
+    if switch:
+        check("Other conversation draft", ["other"])
+    else:
+        check(expected, ["failed", "new"])
+    # Do not switch back before reload: opening the original draft would save it again and mask a missing write.
+    saved = f"JSON.parse(localStorage.getItem('freehand.draftFiles') || '{{}}')['{first}']"
+    page.wait_for(f"{saved}?.length === 2")
+    assert page.eval(f"{saved}.map(f => f.name)") == ["failed.txt", "new.txt"]
+    assert page.eval("window.freehandStorage.flush()")
+    page.call("Page.reload")
+    page.wait_for(f"!window.originalSendApi && typeof view !== 'undefined' && view.session === '{second or first}' "
+                  "&& view.stream?.readyState === 1")
+    if switch:
+        check("Other conversation draft", ["other"])
+        page.eval(f'openSession("{first}")')
+    check(expected, ["failed", "new"])
+
+
+@pytest.mark.parametrize(("switch", "fail", "message"), [
+    pytest.param(False, True, "First message", id="config-error"),
+    pytest.param(False, True, "", id="file-only"),
+    pytest.param(True, True, "First message", id="switch-before-error"),
+    pytest.param(True, False, "First message", id="switch-before-success"),
+])
+def test_first_message_stays_with_its_session_during_config(page, tmp_path, switch, fail, message):
+    session.set_trust(tmp_path, True)
+    other = timeline.long_session(1) if switch else None
+    original = page.eval("draftKey()")
+    page.eval("view.overview.ready = true; chooseNext('reasoning_effort', "
+              "nextModel().reasoning_effort === 'high' ? 'low' : 'high'); "
+              f"input.value = {json.dumps(message)}; view.files = [{{name:'first.txt', text:'contents'}}]; grow(); "
+              "window.originalApi = api; window.sent = []; api = async (path, body) => { "
+              "if (path.endsWith('/message')) { sent.push(path); return {result:'sent'}; } "
+              "if (path.endsWith('/config')) await new Promise((resolve, reject) => "
+              "window.finishConfig = {resolve, reject}); return originalApi(path, body); }; void send()")
+    try:
+        page.wait_for("Boolean(window.finishConfig)")
+        created = page.eval("view.session")
+        assert created and created != original
+        if switch:
+            page.eval(f'openSession("{other}")')
+            page.eval("input.value = 'Other draft'; grow()")
+        page.eval("finishConfig.reject(new Error('Cannot save effort'))" if fail else "finishConfig.resolve()")
+        page.wait_for("!view.sending")
+    finally:
+        page.eval("api = originalApi")
+    assert page.eval("sent") == []
+    if switch:
+        assert page.eval("input.value") == "Other draft"
+        assert page.eval("view.files") == []
+        page.eval(f'openSession("{created}")')
+    assert page.eval("input.value") == message
+    assert page.eval("view.files") == [{"name": "first.txt", "text": "contents"}]
+    assert not page.eval(f"hasDraft({json.dumps(original)})")
+
+
+@pytest.mark.parametrize("stage", ["creating", "connecting"])
+def test_navigation_during_first_send_keeps_the_two_drafts_separate(page, tmp_path, stage):
+    session.set_trust(tmp_path, True)
+    other = timeline.long_session(1)
+    original = page.eval("draftKey()")
+    page.eval("view.overview.ready = true; window.sent = []; window.originalApi = api; "
+              "window.originalStream = EventSource; window.originalCreate = createSession")
+    try:
+        if stage == "creating":
+            page.eval("createSession = async () => { const id = await originalCreate(); "
+                      "await new Promise(resolve => window.resumeCreation = resolve); return id; }")
+        else:
+            # The input has moved to the session, but its event stream has not received a greeting yet.
+            page.eval("window.EventSource = function () { window.EventSource = originalStream; "
+                      "window.connecting = view.session; return {close() {}}; }")
+        page.eval("api = async (path, body) => { if (!path.endsWith('/message')) return originalApi(path, body); "
+                  "sent.push(path); throw new Error('Unexpected send'); }; "
+                  "input.value = 'First message'; view.files = [{name:'first.txt', text:'first'}]; grow(); void send()")
+        page.wait_for("Boolean(window.resumeCreation || window.connecting)")
+        owner = original if stage == "creating" else page.eval("connecting")
+        page.eval(f'openSession("{other}")')
+        page.eval("input.value = 'Other draft'; view.files = [{name:'other.txt', text:'other'}]; grow()")
+        if stage == "creating":
+            page.eval("resumeCreation()")
+        page.wait_for("!view.sending")
+    finally:
+        page.eval("api = originalApi; createSession = originalCreate; window.EventSource = originalStream")
+    assert page.eval("sent") == []
+    assert page.eval("view.session") == other
+    assert page.eval("input.value") == "Other draft"
+    assert page.eval("view.files.map(f => f.name)") == ["other.txt"]
+    assert page.eval(f"drafts[{json.dumps(owner)}]") == "First message"
+    assert page.eval(f"draftFiles[{json.dumps(owner)}].map(f => f.name)") == ["first.txt"]
+
+
+def test_opening_another_chat_while_a_send_waits_for_the_project_cancels_delivery(page, tmp_path):
+    other = timeline.long_session(1)
+    page.eval("window.originalApi = api; window.sent = []; api = async (path, body) => { "
+              "if (path.endsWith('/message')) { sent.push(path); throw Error('Unexpected send'); } "
+              "if (path.startsWith('/api/state?cwd=') && !window.resumeProject) "
+              "await new Promise(resolve => window.resumeProject = resolve); return originalApi(path, body); }; "
+              f"void openFolder({json.dumps(str(tmp_path))}); view.overview.ready = true; "
+              "window.originalKey = draftKey(); input.value = 'First message'; grow(); void send()")
+    try:
+        page.wait_for("Boolean(window.resumeProject) && view.sending")
+        page.eval(f'openSession("{other}")')
+        page.eval("input.value = 'Other draft'; grow(); resumeProject()")
+        page.wait_for("!view.sending")
+    finally:
+        page.eval("api = originalApi")
+    assert page.eval("sent") == []
+    assert page.eval("input.value") == "Other draft"
+    assert page.eval("drafts[originalKey]") == "First message"

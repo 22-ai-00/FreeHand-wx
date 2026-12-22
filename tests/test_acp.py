@@ -14,6 +14,8 @@ import pytest
 from fakes import FakeResponses, call, say
 from freehand import session
 
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="ACP is not available on Windows yet")
+
 
 class Peer:
     def __init__(self):

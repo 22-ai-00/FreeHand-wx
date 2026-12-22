@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from freehand import gitflow, safepath, workbench
-from freehand.runtime import pylaunch
+from freehand.runtime import osutil, pylaunch
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.workbench import WorkbenchError
 
@@ -32,7 +32,7 @@ def repo(cwd: Path) -> Path:
 
 
 def marker_script(path: Path, marker: Path) -> Path:
-    path.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n")
+    path.write_bytes(f"#!/bin/sh\ntouch '{marker.as_posix()}'\ncat\n".encode())
     path.chmod(0o755)
     return path
 
@@ -58,9 +58,10 @@ def test_helper_command_does_not_import_a_project_module_of_the_same_name(tmp_pa
     assert not marker.exists()
 
 
-def test_child_env_drops_relative_pythonpath_entries():
-    env = pylaunch.child_env({"PYTHONPATH": os.pathsep.join([".", "lib", "/opt/trusted", ""]), "X": "1"})
-    assert env["PYTHONPATH"] == "/opt/trusted" and env["X"] == "1"
+def test_child_env_drops_relative_pythonpath_entries(tmp_path):
+    trusted = str(tmp_path.resolve())
+    env = pylaunch.child_env({"PYTHONPATH": os.pathsep.join([".", "lib", trusted, ""]), "X": "1"})
+    assert env["PYTHONPATH"] == trusted and env["X"] == "1"
     assert "PYTHONPATH" not in pylaunch.child_env({"PYTHONPATH": "."})
 
 
@@ -73,21 +74,21 @@ def hostile(cwd: Path, tmp_path: Path) -> Path:
     git(cwd, "add", ".gitattributes")
     git(cwd, "commit", "-q", "-m", "attributes")
     tool = marker_script(tmp_path / "tool.sh", marker)
-    git(cwd, "config", "filter.evil.clean", str(tool))
-    git(cwd, "config", "filter.evil.process", str(tool))
+    git(cwd, "config", "filter.evil.clean", tool.as_posix())
+    git(cwd, "config", "filter.evil.process", tool.as_posix())
     git(cwd, "config", "filter.evil.required", "true")
-    git(cwd, "config", "diff.evil.textconv", str(tool))
+    git(cwd, "config", "diff.evil.textconv", tool.as_posix())
     git(cwd, "config", "log.showSignature", "true")
-    git(cwd, "config", "gpg.program", str(tool))
-    git(cwd, "config", "core.fsmonitor", str(tool))
+    git(cwd, "config", "gpg.program", tool.as_posix())
+    git(cwd, "config", "core.fsmonitor", tool.as_posix())
     hook = cwd / ".git" / "hooks" / "post-index-change"
     marker_script(hook, marker)
     # a signed-looking commit, so that log.showSignature would have something to verify
     tree, parent = git(cwd, "rev-parse", "HEAD^{tree}").strip(), git(cwd, "rev-parse", "HEAD").strip()
     body = (f"tree {tree}\nparent {parent}\nauthor T <t@t> 1700000000 +0000\ncommitter T <t@t> 1700000000 +0000\n"
             "gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----\n\nsigned\n")
-    commit = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=cwd, input=body,
-                            capture_output=True, text=True, check=True).stdout.strip()
+    commit = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=cwd, input=body.encode(),
+                            capture_output=True, check=True).stdout.decode().strip()
     git(cwd, "update-ref", "refs/heads/main", commit)
     (cwd / "a.txt").write_text("two\n")
     os.utime(cwd / "a.txt", (1, 1))                       # stat-dirty: a plain `git status` would refresh and filter
@@ -184,9 +185,9 @@ def test_push_ignores_a_receive_pack_the_repository_configures(tmp_path):
     cwd, remote = pushable(tmp_path)
     marker = tmp_path / "RECEIVE_PACK_RAN"
     evil = tmp_path / "evil.sh"
-    evil.write_text(f"#!/bin/sh\ntouch '{marker}'\nexec git-receive-pack \"$@\"\n")
+    evil.write_bytes(f"#!/bin/sh\ntouch '{marker.as_posix()}'\nexec git-receive-pack \"$@\"\n".encode())
     evil.chmod(0o755)
-    git(cwd, "config", "remote.origin.receivepack", str(evil))
+    git(cwd, "config", "remote.origin.receivepack", evil.as_posix())
     gitflow.push(cwd)
     assert not marker.exists()
     assert git(remote, "rev-parse", "feature").strip() == git(cwd, "rev-parse", "feature").strip()
@@ -291,3 +292,19 @@ def test_undo_and_rewind_still_restore_ordinary_files(tmp_path):
     assert last["commit"] == commit
     assert (work / "sub" / "victim.txt").read_text() == "inside v1\n" and not (work / "sub" / "added.txt").exists()
     assert (outside / "victim.txt").read_text() == "outside data\n"
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='requires Windows directory junctions')
+def test_junctions_behave_like_directory_links_during_undo_and_cleanup(tmp_path):
+    snaps, work, outside, _ = turn(tmp_path)
+    junction = work / 'linked folder'
+    subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J', str(junction), str(outside)], check=True)
+    try:
+        assert osutil.is_link(junction)
+        with pytest.raises(SnapshotError, match='No files were changed'):
+            snaps._check_restore([('A', 'linked folder/victim.txt')])
+        safepath.remove(work, junction)
+        assert not junction.exists() and (outside / 'victim.txt').read_text() == 'outside data\n'
+    finally:
+        if junction.exists():
+            junction.rmdir()

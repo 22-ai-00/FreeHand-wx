@@ -16,7 +16,7 @@ from typing import Any
 
 from freehand import RAY_VERSION, __version__, safepath
 from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, osutil, providers
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
@@ -414,6 +414,10 @@ def cmd_models(args: argparse.Namespace) -> int:
                 print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
                 return 1
             if name == providers.ANTHROPIC:
+                if not key:  # the SDK would fall back to ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN for this address
+                    print(f"Set {env}." if env else 'Name the variable that holds the key for this address '
+                          '("api_key_env" in config.json).', file=sys.stderr)
+                    return 1
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
                           for m in session.refresh_models(key, base, name, timeout=5)]
             else:
@@ -533,8 +537,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         agent.log_to_stderr = False
         agent.stream_listener = lambda kind, data: events.update([kind])
         rc = agent.run()
-        meta = json.loads((sdir / ".state" / "meta.json").read_text(encoding="utf-8"))
-        items = json.loads((sdir / "transcript.json").read_text(encoding="utf-8"))["items"]
+        meta = json.loads(osutil.read_text((sdir / ".state" / "meta.json")))
+        items = json.loads(osutil.read_text((sdir / "transcript.json")))["items"]
 
     done = meta["status"] == "done"
     report(done, f"agent run: status {meta['status']} after {meta['model_calls']} model calls"
@@ -717,7 +721,13 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
             if key not in bound:
                 app.agent.cfg[key] = value
-    return app.run()
+    try:
+        return app.run()
+    except Exception as exc:                         # the class exists on Windows only, so it is known by its name
+        if type(exc).__name__ != "NoConsoleScreenBufferError":
+            raise
+        print(NO_CONSOLE, file=sys.stderr)
+        return 2
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -2858,7 +2868,9 @@ def _dir_bytes(path: Path) -> int:
             return path.stat().st_size
         except OSError:
             return 0
-    for root, _, files in os.walk(path):
+    for root, children, files in os.walk(path):
+        if osutil.WINDOWS:
+            children[:] = [d for d in children if not osutil.is_link(Path(root) / d)]
         for name in files:
             try:
                 total += (Path(root) / name).stat().st_size
@@ -2922,8 +2934,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         row(None, "git", "not found (/undo snapshots disabled)")
     # 2. Shell
-    shell_bin = shutil.which("bash") or shutil.which("sh")
-    row(bool(shell_bin), "shell", shell_bin or "neither bash nor sh found on PATH")
+    shell_bin = osutil.find_bash()
+    row(bool(shell_bin), "shell", shell_bin or (
+        osutil.NO_BASH if sys.platform == "win32" else "neither bash nor sh found on PATH"))
     # 3. Core credentials & private file permissions
     cfg = session.new_config(Path.cwd(), interactive=True)
     core_creds_ok = session.credentials_problem(cfg) is None
@@ -2931,7 +2944,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     file_perms: dict[str, dict[str, Any]] = {}
     for fname in ("auth.json", "web.json"):
         fp = home / fname
-        if fp.exists():
+        if fp.exists() and sys.platform != "win32":   # Unix mode bits do not describe Windows access lists.
             mode = stat.S_IMODE(fp.stat().st_mode)
             safe = (mode & 0o077) == 0
             file_perms[fname] = {"mode": oct(mode), "secure_0600": safe}
@@ -2944,7 +2957,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                if _os.environ.get(k)]
     row(True, "proxy", ", ".join(proxies) if proxies else "none")
     editor = _os.environ.get("VISUAL") or _os.environ.get("EDITOR") or "unset"
-    clip = ("osascript" if sys.platform == "darwin" else shutil.which("wl-paste") or shutil.which("xclip") or "none")
+    clip = ("osascript" if sys.platform == "darwin" else "powershell" if sys.platform == "win32"
+            else shutil.which("wl-paste") or shutil.which("xclip") or "none")
     row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if shutil.which('node') else 'no'}")
     # 5. Disk usage under ~/.freehand
     sizes = {name: _dir_bytes(home / name) for name in ("sessions", "trace", "snapshots", "trash", "web.log")}
@@ -3114,7 +3128,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
         except (safepath.OutsideRoot, OSError):
             actions.append(f"  skipped {label}: it is reached through a link or is not under {home}")
             return
-        size = 0 if path.is_symlink() else _dir_bytes(path)
+        size = 0 if osutil.is_link(path) else _dir_bytes(path)
         freed += size
         actions.append(f"  {'would remove' if dry else 'removed'} {label} ({_fmt_bytes(size)})")
         if not dry:
@@ -3169,12 +3183,12 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 remove(out_dir, f"sessions/{entry.name}/log/outputs")
     # 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     snaps = home / "snapshots"
-    if snaps.is_dir() and not snaps.is_symlink():
+    if snaps.is_dir() and not osutil.is_link(snaps):
         for repo in sorted(snaps.iterdir()):
-            if repo.is_symlink() or not repo.is_dir():
+            if osutil.is_link(repo) or not repo.is_dir():
                 continue                             # a snapshot repository is a real folder Freehand made
             wf = repo / "workdir"
-            if wf.is_file() and not wf.is_symlink():
+            if wf.is_file() and not osutil.is_link(wf):
                 target = Path(wf.read_text(encoding="utf-8", errors="replace").strip())
                 # An unmounted drive looks like a deleted project, so the repo also has to be old.
                 if not target.exists() and repo.stat().st_mtime < cutoff:
@@ -3219,11 +3233,30 @@ def update_command(prefix: Path, package_file: Path) -> list[str] | None:
 
 
 def cmd_update(args: argparse.Namespace) -> int:
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        print("This CLI ships with Freehand Desktop. Check for updates in Desktop or rebuild your local Beta.")
+        return 0
     import freehand
     cmd = update_command(Path(sys.prefix), Path(freehand.__file__))
     if cmd is None:
         print(f"Freehand {__version__} runs from a source checkout at {Path(freehand.__file__).resolve().parents[2]}; "
               "update it with git pull.")
+        return 0
+    if sys.platform == "win32":
+        from importlib import metadata
+        # install.ps1 installs the checkout into site-packages, with a uv receipt just like an index install.
+        with contextlib.suppress(metadata.PackageNotFoundError, OSError, ValueError):
+            origin = json.loads(metadata.distribution(DIST).read_text("direct_url.json") or "{}")
+            if isinstance(origin, dict) and "dir_info" in origin:
+                print(r"Close running Freehand sessions, update your checkout and rerun .\install.ps1 in PowerShell.")
+                return 0
+        # Windows locks the running launcher. Let PowerShell replace it after this process exits.
+        if cmd[0] == sys.executable:
+            python = sys.executable.replace("'", "''")
+            command = f"& '{python}' -m pip install --upgrade {DIST}"
+        else:
+            command = " ".join(cmd)
+        print(f"Close running Freehand sessions, then run in PowerShell:\n  {command}")
         return 0
     if not shutil.which(cmd[0]) and not Path(cmd[0]).is_absolute():
         print(f"Freehand was installed with {cmd[0]}, which is not on PATH. Run: {' '.join(cmd)}", file=sys.stderr)
@@ -3232,18 +3265,39 @@ def cmd_update(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+# Git Bash's own window (mintty) hands a program pipes rather than a console, and the interface needs a console.
+NO_CONSOLE = ("This terminal is not a Windows console, so the interactive interface cannot draw in it. Start freehand "
+              "from Windows Terminal or PowerShell, or in Git Bash's window with `winpty freehand`.")
+
+
+def utf8_when_redirected() -> None:
+    """A console takes any character. A pipe or a file gets the system code page on Windows, in which a check mark or
+    a reply in another script cannot be written at all, so what is redirected is written as UTF-8; and with the line
+    endings every other system has, because what reads it is most often the model's command in Git Bash, where the
+    "\\r" of a Windows line ending stays at the end of a value."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty() and stream is sys.stdin:
+                # Windows PowerShell writes a BOM when saving UTF-8 files. Keep universal newlines for input.
+                stream.reconfigure(encoding="utf-8-sig", errors="replace", newline=None)
+            elif not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def windows_problem(command: str | None) -> str | None:
+    """Why this command cannot run on Windows as it is, or None. A session's commands run in Git Bash, so starting one
+    without it would leave the model with a tool that only fails; the commands that start none still work."""
+    if command == "acp":
+        return ("`freehand acp` is not available on native Windows yet: it needs Unix sockets. "
+                "Run it inside WSL2, or use `freehand` and `freehand web` here.")
+    if command in (None, "check") and osutil.find_bash() is None:
+        return f"Freehand runs the model's commands in Git Bash, and {osutil.NO_BASH}."
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    raw = sys.argv[1:] if argv is None else list(argv)
-    if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
-        print(
-            "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"
-            "Run Freehand inside WSL2 instead:\n"
-            "  1. PowerShell: wsl --install\n"
-            "  2. Inside WSL2: "
-            "curl -LsSf https://raw.githubusercontent.com/22-ai-00/FreeHand-wx/main/install.sh | sh",
-            file=sys.stderr,
-        )
-        return 2
     from freehand.assistant import i18n
     lang = i18n.resolve_language()
     t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
@@ -4098,6 +4152,12 @@ def main(argv: list[str] | None = None) -> int:
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
+    if sys.platform == "win32":
+        utf8_when_redirected()
+        problem = windows_problem(args.command)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 2
     if args.command:
         return int(args.func(args))
     if args.attach is not None:

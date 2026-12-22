@@ -159,7 +159,7 @@ def test_core_and_browser_jobs_dump_thread_stacks_when_a_test_stalls():
 
 def test_browser_factories_use_the_shared_binary_dependency():
     for path in (ROOT / 'tests').glob('test_*.py'):
-        tree = ast.parse(path.read_text())
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
             factories = [node for node in ast.walk(function) if isinstance(node, ast.Call) and (
                 isinstance(node.func, ast.Name) and node.func.id == 'CDPPage' or
@@ -345,3 +345,46 @@ def test_chrome_entrypoint_exports_prepared_path_before_browser_health_check(tmp
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
     assert workflow.index('ci.py chrome') < workflow.index('-k browser_connects') < workflow.index('--suite=browser')
     assert 'FREEHAND_CHROME: ${{ steps.chrome.outputs.chrome-path }}' not in workflow
+
+
+@pytest.mark.parametrize('location', ['ProgramFiles', 'ProgramFiles(x86)', None])
+def test_windows_ci_requires_preinstalled_chrome_before_browser_checks(tmp_path, monkeypatch, location):
+    for root in ('ProgramFiles', 'ProgramFiles(x86)'):
+        directory = tmp_path / f'Fake {root}'
+        monkeypatch.setenv(root, str(directory))
+        if root == location:
+            chrome = directory / 'Google/Chrome/Application/chrome.exe'
+            chrome.parent.mkdir(parents=True)
+            chrome.touch()
+    # A downloaded test build must not mask a missing browser on the Windows runner.
+    downloaded = tmp_path / 'chrome.exe'
+    downloaded.touch()
+    if location is None:
+        with pytest.raises(FileNotFoundError, match='Google Chrome'):
+            ci.prepare_chrome(downloaded, 'Windows', tmp_path)
+    else:
+        assert ci.prepare_chrome(downloaded, 'Windows', tmp_path) == chrome.resolve()
+
+
+def test_only_non_windows_browser_jobs_download_chrome_for_testing():
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    browser = workflow.split('\n  browser:', 1)[1].split('\n  runtime-python39:', 1)[0]
+    setup = browser.split('uses: browser-actions/setup-chrome@', 1)[1].split('      - ', 1)[0]
+    assert "if: runner.os != 'Windows'" in setup
+    assert 'chrome-version: stable' in setup
+
+
+def test_windows_chrome_entrypoint_does_not_need_a_download(tmp_path, monkeypatch):
+    chrome = tmp_path / 'Program Files/Google/Chrome/Application/chrome.exe'
+    chrome.parent.mkdir(parents=True)
+    chrome.touch()
+    output = tmp_path / 'env'
+    monkeypatch.setenv('ProgramFiles', str(tmp_path / 'Program Files'))
+    monkeypatch.delenv('CHROME_BINARY', raising=False)
+    monkeypatch.setenv('RUNNER_OS', 'Windows')
+    monkeypatch.setenv('RUNNER_TEMP', str(tmp_path))
+    monkeypatch.setenv('GITHUB_ENV', str(output))
+    # Windows can restore the real ProgramFiles when starting a child process.
+    monkeypatch.setattr(sys, 'argv', ['ci.py', 'chrome'])
+    assert ci.main() == 0
+    assert output.read_text() == f'FREEHAND_CHROME={chrome.resolve()}\n'

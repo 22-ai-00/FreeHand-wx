@@ -84,7 +84,10 @@ def remove(root: Path, path: Path) -> None:
         info = os.lstat(path)
     except FileNotFoundError:
         return
-    if stat.S_ISDIR(info.st_mode) and not _is_link(info):
+    if stat.S_ISDIR(info.st_mode) and _is_link(info):
+        # A Windows junction is a directory entry, not a file symlink. Remove only the junction itself.
+        os.rmdir(path)
+    elif stat.S_ISDIR(info.st_mode):
         # POSIX: an fd-based walk that never follows a link. Windows: rmtree removes junctions and links without
         # descending into them (Python 3.8+).
         shutil.rmtree(path)

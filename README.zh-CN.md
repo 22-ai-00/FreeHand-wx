@@ -48,14 +48,15 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 
 ## 动态
 
+- **[2026.12]** 🪟 **Freehand 原生 Windows 支持现已开放预览。** 无需 WSL，即可使用命令行、网页版和 x64 桌面版。
+  [查看源码安装指南](docs/windows.md)。
 - **[2026.12]** ⭐ 感谢每一位为 Freehand 点亮 star 的朋友！可在 [Stargazers 页面](https://microsoft.github.io/FreeHand/stargazers/)查看所有人。
 - **[2026.12]** 📄 发布 [Freehand 论文](https://arxiv.org/abs/2612.02442)，并在 [PyPI](https://pypi.org/project/freehand-ai/) 开源 `freehand-ai`。
 
 ## 安装
 
-支持平台：**macOS 和 Linux**。命令行和 Web 界面也可在 WSL2 的 Linux 环境中运行。
-**原生 Windows：coming soon（即将支持）。** 桌面构建面向 macOS（Apple Silicon 和 Intel）及 Linux（x64），
-构建说明见 [desktop/README.md](desktop/README.md)。
+支持平台：**macOS、Linux 和 Windows（预览版）**（也可在 WSL2 的 Linux 环境中运行）。桌面构建面向 macOS（Apple Silicon 和
+Intel）、Linux（x64）及 Windows（x64），构建说明见 [desktop/README.md](desktop/README.md)。
 
 在 macOS 或 Linux 上安装：
 
@@ -63,15 +64,24 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-也可以直接从 [PyPI](https://pypi.org/project/freehand-ai/) 安装（需 Python 3.10+）：
+macOS 和 Linux 用户也可以直接从 [PyPI](https://pypi.org/project/freehand-ai/) 安装（需 Python 3.10+）：
 
 ```bash
 pip install freehand-ai
 # 或：uv tool install freehand-ai
 ```
 
-脚本会在缺少 [uv](https://docs.astral.sh/uv/) 时先安装它，再安装 Freehand 及其自带的 Python 3.12。已经装了 uv 的话，等价命令是
-`uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`。通过 uv tool 安装的版本可用 `freehand update` 升级。
+**原生 Windows（预览版）：** PyPI 已发布的 0.1.6 不包含 Windows 支持。
+
+- **桌面版：** [从源码构建 Windows x64 安装包](#windows-x64)，无需单独安装命令行工具。
+- **命令行和网页版：** 安装 [Git for Windows](https://git-scm.com/download/win) 和 [uv](https://docs.astral.sh/uv/)，
+  在仓库根目录打开 PowerShell，运行 `.\install.ps1`，再用 `freehand doctor` 检查 Git Bash。
+
+更新方式与使用限制见 [Windows 指南](docs/windows.md)。
+
+在 macOS 和 Linux 上，脚本会在缺少 [uv](https://docs.astral.sh/uv/) 时先安装它，再安装 Freehand 及其自带的 Python 3.12。已经装了 uv 的话，等价命令是
+`uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`。
+通过 uv tool 安装的版本可用 `freehand update` 升级。
 如果要参与开发，见[开发](#开发)。
 
 ## 快速开始
@@ -99,6 +109,26 @@ freehand web              # 在浏览器中打开同样的会话
 
 桌面应用是可选的：文件、改动、Git 和终端都在对话旁边，并且与终端版共用同一套会话和设置，在一边开始的会话可以在另一边继续。
 
+在应用里登录，或使用 `freehand login`。更多说明见 [desktop/README.md](desktop/README.md)、
+[docs/web-ui.md](docs/web-ui.md) 和 [docs/workbench.md](docs/workbench.md)（英文）。
+
+#### Windows x64
+
+Windows 预览版需要从源码构建。请安装 [Git for Windows](https://git-scm.com/download/win)、
+[uv](https://docs.astral.sh/uv/) 和 [Node.js](https://nodejs.org/) 22.12 或更高版本，在仓库根目录打开 PowerShell，依次运行：
+
+```powershell
+uv sync --locked
+cd desktop
+npm ci
+npm run dist
+```
+
+双击 `desktop\dist` 目录下的 `Freehand-Beta-Setup-*.exe` 完成安装，然后从开始菜单打开 **Freehand**。
+本地构建的安装包未签名，已包含命令行工具。如果只想试用，把最后一条 `npm run dist` 换成 `npm start` 即可，无需安装。
+
+#### macOS 和 Linux
+
 [GitHub Releases](https://github.com/microsoft/FreeHand/releases) 已提供未签名预览版安装包（macOS Apple Silicon
 `.dmg`/`.zip` 及 Linux `.AppImage`、`.deb` 与 `.rpm`）。由于正式的 Apple 签名公证安装包暂未发布，macOS 用户下载后请先将
 **Freehand.app** 拖入 **Applications**，首次打开前在终端执行一次以下命令解除隔离属性：
@@ -114,9 +144,6 @@ git clone https://github.com/microsoft/FreeHand.git && cd FreeHand/desktop
 npm install
 npm run app        # 构建 desktop/dist/mac-arm64/Freehand.app；用 `npm start` 可以不构建直接运行
 ```
-
-在应用里登录，或使用 `freehand login`。更多说明见 [desktop/README.md](desktop/README.md)、
-[docs/web-ui.md](docs/web-ui.md) 和 [docs/workbench.md](docs/workbench.md)（英文）。
 
 ## 理念
 

@@ -191,7 +191,9 @@ def test_stop_refreshing_as_soon_as_cost_limit_reached(tmp_path, monkeypatch):
 @pytest.mark.parametrize("end", ["timeout", "cancel", "exit"])
 def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
     cmd = "sleep 0.7" if end == "exit" else "sleep 1.5; echo late"
-    srv = FakeAnthropic([[tool_use("bash", 1, command=cmd, timeout_s=1)], [text("done")]])
+    # Allow for cold Git Bash startup in the normal-exit case; a stuck refresh still fails the 3s bound.
+    timeout = 3 if end == "exit" else 1
+    srv = FakeAnthropic([[tool_use("bash", 1, command=cmd, timeout_s=timeout)], [text("done")]])
     h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_s=0.15)
     mod = load_runtime(h)
     agent = mod.Agent(h)

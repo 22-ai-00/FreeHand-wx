@@ -62,7 +62,8 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 - **Worktrees:** worktrees share Git history while keeping working trees and indexes separate. Parallel conversations
   editing the same folder can still conflict; use a worktree for reliable isolation.
 - **Git safety:** write operations use your Git configuration, identity, credentials and hooks. Diff reads disable
-  external diff drivers and `textconv` filters, and pass paths literally. Remote operations run only when explicitly
+  external diff drivers and `textconv` filters, and pass paths literally. Selecting a symbolic link shows its stored
+  target path. Stage, unstage and discard operate on the link itself. Remote operations run only when explicitly
   triggered. A timeout does not guarantee an operation did not finish—check Git status before retrying.
 - **Symlink boundaries:** the file tree does not traverse symlinks outside the workspace, directory exports do not
   follow symlinks to external files, and exports never overwrite existing destinations.

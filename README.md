@@ -89,7 +89,7 @@
 
 ## 快速安装
 
-支持平台：**macOS 与 Linux**（CLI 与 Web 工作台同样支持 WSL2；Native Windows: coming soon）。
+支持平台：**macOS、Linux 与 Windows x64（Preview，含 WSL2）**（已同步上游 `microsoft/FreeHand` `e8dfbed` 基础修复与原生 Windows Preview 兼容）。
 
 ```bash
 # macOS / Linux 全新一键安装（curl，推荐）

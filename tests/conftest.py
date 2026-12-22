@@ -64,6 +64,24 @@ def pytest_sessionstart(session):
             raise pytest.UsageError("UI tests require Chrome/Chromium. Install it or set FREEHAND_CHROME.")
 
 
+def pytest_sessionfinish(session, exitstatus):
+    session.config._freehand_exit_status = int(exitstatus)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_unconfigure(config):
+    """A test that fails with the interface still running leaves prompt_toolkit waiting for a key on a thread of
+    asyncio's pool. On Windows that wait is not interruptible and Python joins the pool before it exits, so the run
+    would report its results and then never end. The reports are written by now; leave at once."""
+    import sys
+    import threading
+    waiting = [t for t in threading.enumerate() if t.name.startswith("asyncio_")]
+    if os.name == "nt" and waiting and hasattr(config, "_freehand_exit_status"):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(config._freehand_exit_status)
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
@@ -76,6 +94,22 @@ def pytest_runtest_makereport(item, call):
                 page.capture_failure(directory, f"{item.nodeid}-{index}")
             except Exception as error:
                 warnings.warn(f"Could not capture UI failure artifacts: {type(error).__name__}")
+
+
+@pytest.fixture(autouse=True)
+def windows_test_runner(monkeypatch):
+    """What a test runner on Windows lacks: a console (prompt_toolkit asks for the real one whenever an output is
+    not handed to it, as patch_stdout does), and a $SHELL, without which a terminal opens PowerShell where the tests
+    type sh."""
+    if os.name != "nt":
+        return
+    from prompt_toolkit.output import DummyOutput
+
+    from freehand.runtime import osutil
+    monkeypatch.setattr("prompt_toolkit.output.defaults.create_output", lambda *args, **kwargs: DummyOutput())
+    bash = osutil.find_bash()
+    if bash:
+        monkeypatch.setenv("SHELL", bash)
 
 
 @pytest.fixture(autouse=True)

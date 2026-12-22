@@ -130,18 +130,17 @@ add model tools, change messages, or introduce automatic agent workflows.
   stay as written. Copy and retry retain the original text/paths; editing and rewinding restore attachment controls.
 - A pending content read blocks sending; remove its chip to cancel it. Native thumbnails never block sending.
   Attachments stay with their original draft when switching conversations and are restored after a reload.
-- The model picker groups **Favorites**, **Recent** and **All models**. The star on a model's row (shown under the
-  pointer, and always on a favorite) adds or removes it; Cmd/Ctrl-D does the same for the highlighted model. Recent
-  choices and favorites are local browser preferences, kept per connection, not model configuration or additional
-  API calls. Search, custom model names and reasoning effort remain available.
-- On the new-session page with two or more saved connections, the picker also lists the other connections' models
-  in a group under each connection's name; the default connection's list is then headed with its name and
-  **Default**, and every group puts its own favorites, then its recent models, first. Picking a model there makes
-  that connection the default for new conversations everywhere, as Settings' **Make default** does, and uses the
-  picked model for this conversation.
-  For a connection without a default model, the picked model is saved as its default in the same step. Search,
-  the arrow keys and stars work across the groups; inside a conversation the picker stays limited to that
-  conversation's connection.
+- The model picker shows one connection at a time. Star a model or press Cmd/Ctrl-D on the highlighted row to
+  pin it to **Favorites** for that connection. Each model appears once. Removing its star restores it to its
+  original position. Without favorites, the list has no section headings.
+- Before starting a conversation, use the connection menu above the search field to browse another saved
+  connection. Browsing does not change the default. Search across connections by model, connection or source;
+  clearing the search returns to the list. Inside a conversation only its own connection is available.
+- Picking a model on another connection makes that connection the default for new conversations, just like
+  **Make default** in Settings. If the connection has no default model yet, the pick also sets that model.
+  Click a model and adjust its reasoning effort without closing the picker. Changes apply immediately. Click
+  outside, click the model chip again or press Esc to dismiss. With the search field focused, use the arrow keys
+  and Enter to choose and close in one step. You can also type a custom model ID.
 - A model's brand icon comes before its name in the composer and the picker. The icons and the index that says
   whose model a name is ship with Freehand (`model-icons.json`, written by `scripts/model-icons.py` from the
   [models.dev](https://models.dev) catalog and the [LobeHub icon set](https://github.com/lobehub/lobe-icons)), so

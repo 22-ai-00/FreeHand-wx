@@ -15,19 +15,26 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from freehand import __version__, session
+from freehand.runtime import osutil
 from freehand.runtime.agent import image_mime
 
 MAX_OUTPUT_LINES = 400
 
 
-def journal(d: Path) -> Iterator[dict[str, Any]]:
+def _journal_lines(d: Path) -> Iterator[bytes]:
+    # Only LF separates JSONL records. Unicode line separators can be part of the message being rewound.
     try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+        stream = (d / "log" / "journal.jsonl").open("rb")
     except FileNotFoundError:
         return
-    for raw in lines:
+    with stream:
+        yield from stream
+
+
+def journal(d: Path) -> Iterator[dict[str, Any]]:
+    for raw in _journal_lines(d):
         try:
-            yield json.loads(raw)
+            yield json.loads(raw.decode("utf-8"))
         except ValueError:
             continue
 
@@ -73,7 +80,7 @@ OLD_TEXT_CUT = 4000                                    # before 0.1 the journal 
 def _known_calls(d: Path) -> dict[str, Any]:
     """Tool calls and replies still in transcript.json, keyed the way the old journal cut them, to restore them."""
     try:
-        data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
+        data = json.loads(osutil.read_text((d / "transcript.json")))
     except (OSError, ValueError):
         return {}
     out: dict[str, Any] = {}
@@ -90,6 +97,34 @@ def _known_calls(d: Path) -> dict[str, Any]:
             if isinstance(args, dict):
                 out[json.dumps(args)[:3000]] = args
     return out
+
+
+_KIND_FIRST = re.compile(rb'\A\s*\{\s*"kind"\s*:\s*"([^"\\]*)"')
+_KIND_JOURNAL = re.compile(
+    rb'\A\s*\{\s*"ts"\s*:\s*[^,}\s]+\s*,\s*(?:"turn"\s*:\s*[^,}\s]+\s*,\s*)?"kind"\s*:\s*"([^"\\]*)"')
+
+
+def asked_count(d: Path) -> int:
+    """How many messages the person sent as turns, without rebuilding the timeline."""
+    count = 0
+    for raw in _journal_lines(d):
+        # Skip huge tool/reply records without parsing them when their kind is written up front.
+        m = _KIND_JOURNAL.match(raw) or _KIND_FIRST.match(raw)
+        if m and m.group(1) not in (b"user", b"rewind"):
+            continue
+        try:
+            ev = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            continue
+        kind = ev.get("kind")
+        if kind == "user":
+            if not ev.get("context_only") and not ev.get("queued"):
+                count += 1
+        elif kind == "rewind":
+            n = max(0, int(ev.get("users") or 0))
+            if n < count:
+                count = n
+    return count
 
 
 def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int = 0) -> Iterator[dict[str, Any]]:
@@ -289,7 +324,7 @@ def export_html(d: Path) -> str:
     s = session.info(d)
     meta = s.get("meta") or {}
     try:
-        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads(osutil.read_text((d / "config.json")))
     except (OSError, ValueError):
         cfg = {}
     title = s.get("title") or d.name

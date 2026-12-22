@@ -44,6 +44,12 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     preview.style.top = `${Math.max(bounds.top + 8, Math.min(mark.top - height / 2,
       bounds.bottom - height - 8))}px`;
   }
+  let jumpFrame = 0;
+  function cancelJump() {
+    if (jumpFrame) cancelAnimationFrame(jumpFrame);
+    jumpFrame = 0;
+  }
+  log.addEventListener("wheel", cancelJump, { passive: true });
   async function jump(index) {
     const turn = turns[index];
     if (!turn) return;
@@ -54,9 +60,24 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     beforeJump();
     node.tabIndex = -1;
     node.focus({ preventScroll: true });
-    log.scrollTo({ top: log.scrollTop + node.getBoundingClientRect().top
-      - log.getBoundingClientRect().top - 16,
-      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+    cancelJump();
+    const offset = () => node.getBoundingClientRect().top - log.getBoundingClientRect().top - 16;
+    const distance = offset();
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      log.scrollTop += distance;
+      return;
+    }
+    // Lazy images can move the destination, and restoring the reading position cancels native smooth scroll.
+    // Ease the remaining distance to the message itself, not to a fixed scrollTop.
+    const start = performance.now();
+    function step(now) {
+      jumpFrame = 0;
+      if (!node.isConnected || document.activeElement !== node) return;
+      const progress = Math.min(1, Math.max(0, now - start) / 350);
+      log.scrollTop += offset() - distance * (1 - progress) ** 3;
+      if (progress < 1) jumpFrame = requestAnimationFrame(step);
+    }
+    jumpFrame = requestAnimationFrame(step);
   }
   function show(button, start, end) {
     clearTimeout(closeTimer);
@@ -196,6 +217,7 @@ function conversationTimeline(log, beforeJump, loadThrough) {
   }
   // Escape dismisses a preview rather than reaching the application's stop-working shortcut.
   document.addEventListener("keydown", (event) => {
+    cancelJump();
     if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || preview.hidden) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -203,6 +225,7 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     hide();
   }, true);
   document.addEventListener("pointerdown", (event) => {
+    cancelJump();
     if (!rail.contains(event.target) && !preview.contains(event.target)) hide();
   });
   marks.addEventListener("scroll", placePreview, { passive: true });

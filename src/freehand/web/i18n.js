@@ -145,7 +145,11 @@
     "Stopped": "已停止",
     "Loading file…": "正在加载文件…",
     "Could not load this image.": "无法加载此图片。",
-    "Show fewer": "收起",
+    "View all conversations": "查看全部会话", "View all sessions": "查看全部会话",
+    "View all projects": "查看全部项目", "All projects": "全部项目",
+    "Back to previous list": "返回上一级", "Search conversations": "搜索会话",
+    "Today": "今天", "Yesterday": "昨天", "Previous 7 days": "此前 7 天",
+    "Earlier": "更早", "Recently active": "最近活跃", "No matches": "没有匹配项",
     "No projects yet": "还没有项目",
     "Give the model a freehand!": "放手让模型去做！",
     "Connect a model": "连接模型",
@@ -255,7 +259,6 @@
     "Rename…": "重命名…",
     "Archive…": "归档…",
     "Delete…": "删除…",
-    "Show more": "显示更多",
     "Sessions, projects and actions": "会话、项目与操作",
     "Search sessions, projects and actions…": "搜索会话、项目和操作…",
     "Sessions": "会话",
@@ -281,7 +284,7 @@
     [/^Worked for (.+)$/, "已工作 $1"], [/^(\d+) commands?$/, "$1 条命令"], [/^(\d+) failed$/, "$1 条失败"],
     [/^(\d+) stopped$/, "$1 条已停止"], [/^Ran (\d+) commands?$/, "运行了 $1 条命令"], [/^· (\d+) failed$/, "· $1 条失败"],
     [/^(\d+) files? changed$/, "$1 个文件有改动"], [/^(\d+) files?$/, "$1 个文件"],
-    [/^Show (\d+) more$/, "再显示 $1 个"], [/^(\d+)m$/, "$1 分钟"], [/^(\d+)h$/, "$1 小时"],
+    [/^(\d+) sessions?$/, "$1 个会话"], [/^(\d+)m$/, "$1 分钟"], [/^(\d+)h$/, "$1 小时"],
   ];
   const translate = (source) => {
     const key = source.trim();
@@ -301,9 +304,10 @@
     "Send to the model as it works (Enter)": "在模型工作时发送（Enter）",
     "The model works on this session elsewhere; send once it is done": "模型正在别处处理此会话，完成后再发送",
     "Search models, connections or sources": "搜索模型、连接或来源",
+    "Mark as unread": "标为未读",
     "Pin to the top": "置顶", "Search models": "搜索模型", "Models": "模型", "Favorites": "收藏",
-    "Recent": "最近使用", "All models": "全部模型", "Loading models…": "正在加载模型…",
-    "Other connections' models": "其他连接的模型",
+    "All models": "全部模型", "Loading models…": "正在加载模型…",
+    "All connections": "所有连接", "Manage connections": "管理连接", "Set by the model": "由模型决定",
     "This connection lists no models.": "该连接没有提供模型列表。",
     "Add a key or sign in under Settings → Models.": "请前往 设置 → 模型 添加密钥或登录。",
     "This service does not list its models. Type a model's name to use it.":
@@ -533,6 +537,7 @@
     [/^(.+) · The (.+) API$/, "$1 · $2 接口"],
     [/^The (.+) API, through your gateway$/, "$1 接口，经由你的网关"], [/^The (.+) API, at (.+)$/, "$1 接口，地址 $2"],
     [/^The (.+) API$/, "$1 接口"], [/^New conversation in (.+)$/, "在 $1 中新建会话"],
+    [/^Running: (\d+)$/, "运行中：$1"], [/^Needs review: (\d+)$/, "待查看：$1"],
     [/^(\d+) conversations? working$/, "$1 个会话正在运行"],
     [/^(\d+) conversations? finished since you last looked$/, "$1 个会话已完成，尚未查看"],
     // a picker group pick, with the connection's name and the model both captured

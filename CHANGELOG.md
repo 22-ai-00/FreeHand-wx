@@ -6,6 +6,13 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Complete multiple skills with `/` while composing a terminal message, without sending it early (#772).
+- Show the output of a personal status command above the terminal footer, with optional idle refresh (#739).
+
+### Fixed
+- Web and desktop timeline jumps now reach the selected message even when images load during the scroll.
+
 ## [0.1.6] - 2026-12-19
 
 ### Added
@@ -16,6 +23,8 @@ All notable changes to Freehand are recorded here. The format follows
   in the browser (#620, #799). The desktop preview can copy or save an image (#619).
 
 ### Changed
+- Web and desktop keep the sidebar compact. Browse and search all conversations, sessions in a project or
+  projects in place, then go back without losing your spot or interrupting the open chat.
 - During long commands, Freehand can refresh an Anthropic prompt cache every 240 seconds by default. These are
   paid requests. Set `cache_keepalive_s` to `0` to disable them (#715).
 - Web and desktop open long conversations faster, group attachments above each message and show activity even

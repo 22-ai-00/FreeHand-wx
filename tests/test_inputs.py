@@ -1,6 +1,7 @@
 """@file completion, image paths in messages, and !command."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 
@@ -10,6 +11,9 @@ from prompt_toolkit.document import Document
 from fakes import FakeResponses, say
 from freehand import inputs, session
 from repl_driver import Driver, wait_until
+
+# A backslash is part of a file's name on POSIX and always a separator on Windows; WSL is Linux.
+posix_names = pytest.mark.skipif(os.name == "nt", reason="needs a backslash in a file name, or stands in for WSL")
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 
@@ -67,6 +71,20 @@ def test_a_macos_screenshot_name_with_its_narrow_no_break_space_is_found(tmp_pat
     images, problems = inputs.find_images(text, tmp_path)
     assert [p.name[-9:] for p, _ in images] == ["37\u202fAM.png", "50\u202fAM.png"] and problems == []
     assert inputs.image_path(f"{tmp_path}/Screenshot\\ 2026-11-03\\ at\\ 11.27.37\u202fAM.png", tmp_path) is not None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a native Windows path")
+@pytest.mark.parametrize("quote", ["", '"'])
+def test_a_native_windows_path_names_an_image(tmp_path, quote):
+    (tmp_path / "Pictures").mkdir()
+    path = tmp_path / "Pictures" / "shot.png"
+    path.write_bytes(PNG)
+    assert "\\" in str(path)
+    spelling = quote + str(path) + quote
+    images, problems = inputs.find_images(f"what is in {spelling}?", tmp_path)
+    assert [p for p, _ in images] == [path] and problems == []
+    assert inputs.image_path(spelling, tmp_path) == path
+    assert inputs.image_path(r"Pictures\shot.png", tmp_path) == path     # relative, as Explorer's address bar shows
 
 
 @pytest.fixture
@@ -181,6 +199,7 @@ def test_windows_paths_are_not_converted_outside_linux(tmp_path, monkeypatch):
     assert inputs.image_path(r"C:\Pictures\shot.png", tmp_path) is None
 
 
+@posix_names
 @pytest.mark.parametrize("raw", [r"literal\name.png", r"Screen\ Shot.png", r"C:\Pictures\shot.png"])
 @pytest.mark.parametrize("quote", ["", "'", '"'])
 def test_literal_image_paths_take_priority_over_shell_unescaping(tmp_path, monkeypatch, raw, quote):
@@ -205,6 +224,7 @@ def test_posix_image_paths_still_resolve_in_both_entry_points(tmp_path, monkeypa
     path = tmp_path / "Screen Shot.png"
     path.write_bytes(PNG)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))     # what ~ is on Windows
     images, problems = inputs.find_images(f"look at {spelling}?", tmp_path)
     assert [p for p, _ in images] == [path] and problems == []
     assert inputs.image_path(spelling, tmp_path) == path
@@ -218,6 +238,7 @@ def test_converted_windows_images_still_get_attachment_validation(tmp_path, wsl_
     assert images == [] and problems == [f"{path} was not attached ({reason})"]
 
 
+@posix_names
 @pytest.mark.parametrize("pasted", [False, True])
 def test_a_windows_image_path_reaches_the_model_as_an_image(tmp_path, wsl_image, pasted):
     srv = FakeResponses([[say("A screenshot.")]])
@@ -270,3 +291,41 @@ def test_an_image_path_in_a_message_is_attached(tmp_path):
     parts = srv.requests[0]["input"][-1]["content"]
     assert parts[0]["text"].endswith("what is in shot.png?") and parts[1]["type"] == "input_image"
     assert "shot.png·40bytes" in re.sub(r"\s", "", drv.out)              # long paths wrap; under 1 KB in bytes
+
+
+def test_menu_in_the_middle_of_a_message_offers_skills_only(tmp_path):
+    from freehand import tui
+    area = tui.InputArea.__new__(tui.InputArea)
+    area.commands = {"/model": "m", "/deploy": "ship"}
+    area.skills = ["/deploy", "/debug"]
+    area.files = None
+    assert [m[0] for m in area._suggest("run /de")] == ["/deploy", "/debug"]
+    assert [m[0] for m in area._suggest("use /deploy then /de")] == ["/debug"]
+    assert area._suggest("run /mo") == []
+    assert [m[0] for m in area._suggest("/mo")] == ["/model"]
+    assert [m[0] for m in area._suggest("/deploy then /de")] == ["/debug"]
+    assert area._suggest("example `run /de") == []
+    assert area._suggest("example\n```sh\nrun /de") == []
+    assert [m[0] for m in area._suggest("`run /deploy` then /de")] == ["/deploy", "/debug"]
+
+
+def test_enter_completes_an_inline_skill_without_sending_the_message(tmp_path, isolated_home):
+    skill = isolated_home / "skills" / "deploy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: deploy\ndescription: ship it\n---\nSteps\n")
+    srv = FakeResponses([[say("Done.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        drv.send("Please /dep")
+        area = drv.app.prompt
+        wait_until(area.menu_visible)
+        drv.send("\r")
+        wait_until(lambda: drv.app.turns_started or area.buffer.text == "Please /deploy ")
+        assert not drv.app.turns_started and not srv.requests
+        drv.turn("staging")
+        text = srv.requests[0]["input"][-1]["content"][0]["text"]
+        assert "Please /deploy staging" in text and text.count("Use the `deploy` skill") == 1
+        drv.quit()
+    finally:
+        srv.close()

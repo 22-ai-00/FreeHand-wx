@@ -3,18 +3,20 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const app = fs.readFileSync(process.argv[3], "utf8");
+const sessionStatus = app.indexOf("const seen =");
+assert.ok(sessionStatus > 0, "the session status code is not where it was");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 function browser(render = false) {
   const requests = [], streams = [], shown = [];
-  const view = { session: null, cwd: "/work", images: [], files: [], commands: [], unfolded: new Set(), state: null,
+  const view = { session: null, cwd: "/work", images: [], files: [], commands: [], sidebar: null, state: null,
                  stream: null, overview: null };
   let visible = [], hash = "";
   const input = { value: "", focus() {} };
   const classList = { add() {}, remove() {}, toggle() {} };   // the page marks what just arrived, for the motion
   const node = { focus() {}, classList };
   const context = vm.createContext({
-    view, input, console, setTimeout, clearTimeout, window: {freehandAuthHeaders: () => ({})},
+    view, input, console, setTimeout, clearTimeout, changedTimer: 0, window: {freehandAuthHeaders: () => ({})},
     authURL: (path) => `${path}?ticket=test-ticket`, scheduleAssetTicket() {},
     localStorage: { getItem() { return null; }, setItem() {} },
     $: (id) => id === "input" ? input : node,
@@ -42,6 +44,7 @@ function browser(render = false) {
     setState(state) { view.state = state; }, syncModels() {},
     setChanges(data) { view.changes = data; },
     setStopping(on) { if (view.state) view.state = { ...view.state, stopping: Boolean(on && view.state.busy) }; },
+    findAgain() {},
     drawHistory(events) { visible = Array.from(events); },
     show(event) { shown.push(event); visible.push(event); if (event.state) view.state = event.state; },
     document: { querySelector() { return null; },
@@ -52,7 +55,7 @@ function browser(render = false) {
     clipTitle: (text) => String(text || "").split("\n")[0], freshly() {}, settle: (change) => change(),
   });
   vm.runInContext(app.slice(app.indexOf("const recall ="), app.indexOf("view.folded =")), context);
-  vm.runInContext(app.slice(app.indexOf("async function loadOverview("), app.indexOf("const SHOWN =")), context);
+  vm.runInContext(app.slice(app.indexOf("async function loadOverview("), sessionStatus), context);
   vm.runInContext(app.slice(app.indexOf("function hasDraft("), app.indexOf("// Status takes precedence")), context);
   vm.runInContext(app.slice(app.indexOf("// ---- sessions"), app.indexOf("// ---- the composer")), context);
   if (render) {
@@ -95,7 +98,7 @@ const cases = {
       drafts: { draft: "unfinished", working2: "next turn", fresh: "follow up", spaces: "   " },
       draftImages: { image: [{}] }, draftFiles: { file: [{}] },
     });
-    vm.runInContext(app.slice(app.indexOf("const SHOWN ="), app.indexOf("function sessionRow(")), context);
+    vm.runInContext(app.slice(sessionStatus, app.indexOf("function sessionRow(")), context);
     vm.runInContext(`
       const rows = ["quiet", "draft", "working1", "fresh", "spaces", "working2", "image", "file", "new"]
         .map((id) => ({ id, updated: 100, busy: id.startsWith("working") }));
@@ -248,7 +251,11 @@ const cases = {
   async stale_events() {
     const b = browser();
     const old = await b.open("A", true);
+    let refreshed = false;
+    b.context.changedTimer = setTimeout(() => { refreshed = true; }, 0);
     const pending = b.context.openSession("B");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(refreshed, false, "switching must cancel A's pending changes refresh before B loads");
     old.emit({ type: "tool_start", args: { command: "from A while B loads" } });
     assert.equal(b.shown.length, 1, "old events must be ignored as soon as switching starts");
     await b.answer("B");

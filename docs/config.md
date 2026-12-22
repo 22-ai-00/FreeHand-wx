@@ -37,6 +37,7 @@ replaced by defaults and never written over.
 | `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
 | `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |
 | `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
+| `instruction_fallbacks` | list of file names | `["CLAUDE.md"]` | in a trusted folder, a directory with no `AGENTS.md` reads the first of these that exists instead; never both. `[]` turns it off |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
@@ -71,10 +72,10 @@ settings. The default connection cannot be deleted until another default is sele
 its saved keys (which may be shared) and existing conversations. Unsaved edits are confirmed before switching
 connections or service presets, and failed saves retain the draft and typed key.
 
-On the new-session page, the composer's model picker lists the other saved connections' models in a group under
-each connection's name; picking one there makes that connection the default, like **Make default** here, and uses
-the model for the new conversation. A connection without a default model gets the picked model saved as its
-default in the same step.
+On the new-session page, browse saved connections at the top of the composer's model picker or search across
+connections. Picking a model from another connection makes that connection the default, like **Make default**
+here, and uses the model for the new conversation. A connection without a default model gets the picked model
+saved as its default in the same step.
 
 **Model list** under an open connection keeps the connection's own model list: tick the models to offer (what the
 last connection check found, plus names typed into **Add model ID**) and **Save list**. The list is stored beside
@@ -380,6 +381,18 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 | `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |
 | `notify` | `bell`, `system`, `off` | `bell` | what happens when a turn longer than 30 seconds ends |
 | `session_titles` | `auto`, `off` | `auto` | `auto` names a session after its first exchange, with one small call to its model (low effort, not counted in its cost); `off` keeps the first line of your first message. A name you give is never replaced |
+| `status_line` | `{"command": "...", "timeout_s": 5, "refresh_s": 30}` | none | user-only shell command whose first stdout line is shown above the footer (ANSI colors kept, clipped to terminal width); runs in the background at session start, after each turn, on `/model` and `/effort`, and every `refresh_s` seconds while idle. `footer_command` is accepted as an alias |
+
+Set `refresh_s` to a positive number to refresh periodically while idle (minimum 1 second). Omit it or set it to
+zero to refresh only on events.
+
+The command receives a JSON object on stdin: `session`, `cwd`, `model`, `provider`, `effort`,
+`last_context_tokens`, `context_window`, `input_tokens`, `output_tokens`, `cost_usd`, `elapsed_s` and
+`status` (the session's turn status). It is close to the status-line input of Claude Code and Copilot CLI,
+so their status-line commands work with a small adapter. A non-zero exit, a timeout or empty output shows
+nothing and never fails a turn. Like `hooks`, it is read from your own `config.json` only, never from a
+repository, and the model never sees its output. The boolean `status_line` of a session's own `config.json`
+(the note the model sees after every turn) is a different setting and is left unchanged.
 
 ## A session's own `config.json`
 

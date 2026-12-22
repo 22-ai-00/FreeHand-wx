@@ -10,11 +10,12 @@ different commit on `main`.
 The shared checks include:
 
 - one quick gate for Python lint, JavaScript/workflow syntax, CI contracts, documentation assets and package builds;
-- non-browser tests on macOS and Linux, each on Python 3.10 and 3.14;
+- non-browser tests on macOS, Linux and Windows, each on Python 3.10 and 3.14;
 - real-browser tests on both macOS and Linux, on Python 3.10, in three deterministic shards per OS;
+  Windows checks navigation, Git, the terminal and image copy/save in Chrome. On all three platforms
   Chrome is required, so a missing browser fails rather than silently skipping the suite;
 - standard-library runtime imports on Python 3.9;
-- installation through `install.sh` on Linux;
+- installation through `install.sh` on Linux and repeated `install.ps1` installation on Windows;
 - a clean desktop `npm ci`, `npm audit` (`npm_audit.py`) including build dependencies, and
   `npm run test:build-deps` to exercise the patched build libraries, plus `npm run test:updates` for offline
   release discovery, installation guards, real updater architecture selection, metadata merging and draft protection;
@@ -63,13 +64,15 @@ npm run test:updates
 
 ## Platform targets
 
-- CLI and web: macOS and Linux, including Linux under WSL2. Native Windows: **coming soon**.
+- CLI and web: macOS, Linux (including WSL2) and native Windows (Preview). All use the same
+  `freehand-ai` distribution and version; adding support does not trigger a separate release.
 - Desktop: macOS Apple Silicon/Intel and Linux x64; the release matrix uses native macOS runners and Ubuntu 24.04.
   Linux outputs are AppImage, deb and x86_64 RPM (for Fedora). The Ubuntu runner installs `rpm` and `xz-utils`
   for RPM packaging. All three formats are kept as workflow artifacts and, when `publish` is enabled, uploaded
   to the draft GitHub release. This does not create a dnf repository. Other Linux distributions are not tested
   by this matrix; Linux ARM64 desktop packages and WSL2 desktop GUI builds are not covered.
-  Native Windows desktop: **coming soon**.
+  Windows x64 local builds are not part of this desktop release matrix. They produce unsigned test installers,
+  not automatic update metadata.
 
 A configured workflow is not evidence that a signed installer has shipped. See
 [desktop/README.md](../desktop/README.md) for signing, notarization and update-feed requirements.

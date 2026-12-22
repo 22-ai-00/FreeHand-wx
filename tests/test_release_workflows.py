@@ -40,7 +40,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
-    assert "os: [ubuntu-latest, macos-latest]" in tests
+    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in tests
     assert 'python: ["3.10", "3.14"]' in tests
     assert "pytest -q --suite=core" in tests
     quality = job(source, "quality")
@@ -85,9 +85,9 @@ def test_desktop_build_node_requirement_matches_the_toolchain_and_docs():
         assert re.search(r"node-version: [\"']22[\"']", source)
         assert not re.search(r"node-version: [\"']20[\"']", source)
     for name in ("README.md", "README.zh-CN.md", "desktop/README.md"):
-        source = (ROOT / name).read_text()
+        source = (ROOT / name).read_text(encoding="utf-8")
         assert "Node 22.12" in source
-        assert "coming soon" in source and "Linux" in source
+        assert "coming soon" not in source and "Linux" in source and "Windows" in source and "x64" in source
 
 
 def test_workflows_declare_least_privilege_permissions_and_pin_third_party_actions():
@@ -124,7 +124,7 @@ def test_signing_secrets_reach_only_the_macos_build_and_publish_drops_checkout_c
 
 
 def test_desktop_main_ipc_handlers_validate_trusted_sender():
-    main = (ROOT / "desktop" / "main.js").read_text()
+    main = (ROOT / "desktop" / "main.js").read_text(encoding="utf-8")
     blocks = re.findall(r"(?ms)^ipcMain\.(?:handle|on)\(\"([^\"]+)\",(.*?)(?=^\}\);|(?<=\);\n)|\Z)", main)
     assert blocks
     for channel, body in blocks:
@@ -162,8 +162,11 @@ def test_packaging_uses_validated_sources_and_smoke_tests_the_native_bundle_inst
     assert "pytest" not in package and "pyflakes" not in package
     for command in ("npm_audit.py", "npm run test:build-deps", "npm run bundle:cli", "npx electron-builder"):
         assert command in package
-    bundle = (ROOT / "desktop" / "scripts" / "bundle-cli.sh").read_text()
-    assert 'FREEHAND_HOME="$(mktemp -d)" desktop/runtime/freehand/freehand --version' in bundle
+    # One script for every platform (Windows has no sh), and the bundle is started with a home of its own.
+    assert json.loads((ROOT / "desktop" / "package.json").read_text())["scripts"]["bundle:cli"] == (
+        "node scripts/bundle-cli.js")
+    bundle = (ROOT / "desktop" / "scripts" / "bundle-cli.js").read_text()
+    assert '["--version"], { FREEHAND_HOME: home }' in bundle and "mkdtempSync" in bundle
 
 
 def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload():
@@ -186,7 +189,7 @@ def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload()
 
 
 def test_desktop_checks_use_persisted_channel_and_rosetta_architecture():
-    source = (ROOT / "desktop/main.js").read_text()
+    source = (ROOT / "desktop/main.js").read_text(encoding="utf-8")
     assert 'metadata.freehandUpdateChannel' in source
     assert 'metadata.freehandMacSigned === true' in source
     assert 'app.runningUnderARM64Translation ? "arm64" : process.arch' in source
@@ -223,3 +226,41 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
     assert "--publish always" not in source
     assert "release-updates.js publish" in job(source, "publish")
     assert "npx electron-builder --publish never $extra" in packaging
+
+
+def test_windows_install_and_browser_are_part_of_the_required_jobs():
+    workflow = (WORKFLOWS / 'ci.yml').read_text()
+    install = job(workflow, 'install-script')
+    assert 'windows-latest' in install and 'install.ps1' in install
+    assert 'FREEHAND_INSTALL_SPEC' not in install.split('shell: powershell')[1] and 'UV_TOOL_DIR' in install
+    browser = job(workflow, 'browser')
+    assert 'windows-latest' in browser
+    assert 'test_drive_paths' in browser and 'test_terminal_does_not_send' in browser
+    assert 'test_image_actions_copy' in browser and '--require-browser' in browser
+
+
+def test_local_windows_desktop_builds_are_not_published_by_the_release_workflows():
+    workflow = (WORKFLOWS / 'desktop-release.yml').read_text()
+    merger = (ROOT / 'desktop/scripts/release-updates.js').read_text(encoding='utf-8')
+    assert 'windows-' not in workflow and '.exe' not in workflow
+    assert 'Freehand-Setup-' not in merger and '.exe' not in merger
+    data = json.loads((ROOT / 'desktop/package.json').read_text())
+    assert '--publish never' in data['scripts']['dist']
+    assert data['build']['win']['publish'] is None
+    assert 'Beta' in data['build']['nsis']['artifactName']
+    assert 'install.ps1' not in (WORKFLOWS / 'release.yml').read_text()
+
+
+def test_cross_platform_smoke_uses_an_isolated_home():
+    manifest = json.loads((ROOT / 'desktop/package.json').read_text())
+    assert manifest['scripts']['smoke'] == 'node scripts/smoke.js'
+    main = (ROOT / 'desktop/main.js').read_text(encoding='utf-8')
+    assert 'process.env.FREEHAND_HOME = path.join(profile,' in main
+    assert 'await callService("/api/shutdown", {})' in main.split('if (SMOKE) {', 1)[1].split('if (!SMOKE)')[0]
+
+
+def test_every_install_guide_distinguishes_the_windows_preview_from_the_existing_wheel():
+    for suffix in ("", ".zh-CN", ".es", ".fr", ".ko", ".ja"):
+        readme = (ROOT / f"README{suffix}.md").read_text(encoding="utf-8")
+        assert "docs/windows.md" in readme and "install.ps1" in readme, suffix
+        assert "0.1.6" in readme and "Git for Windows" in readme, suffix

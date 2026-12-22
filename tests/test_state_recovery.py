@@ -96,3 +96,35 @@ def test_missing_counters_with_budget_keeps_history_without_spending(tmp_path):
         assert transcript(h) == original and not server.requests
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_recovery_retries_transcript_reads_without_normalizing_bytes(tmp_path, monkeypatch, fallback):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    runtime = load_runtime(h)
+    original = runtime.Agent(h)
+    original.items = [say("original")]
+    original.save_transcript()
+    current = h / "transcript.json"
+    raw = json.dumps({"items": original.items}, indent=2).replace("\n", "\r\n").encode()
+    target = original.state_dir / "transcript.last_good.json" if fallback else current
+    target.write_bytes(raw)
+    if fallback:
+        current.write_bytes(b"{")
+    read = type(target).read_bytes
+    attempts = []
+
+    def in_use(path):
+        if path == target:
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise PermissionError("being replaced")
+        return read(path)
+
+    monkeypatch.setattr(runtime._osutil, "WINDOWS", True)
+    monkeypatch.setattr(type(target), "read_bytes", in_use)
+    agent = runtime.Agent(h)
+    assert agent.load_state() and agent.items == original.items
+    assert agent.meta["cost_known"] is False
+    assert agent.transcript_sha == ("" if fallback else runtime.sha(raw))
+    assert len(attempts) == 2

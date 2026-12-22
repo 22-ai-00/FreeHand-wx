@@ -15,6 +15,7 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
 from freehand import attachments
+from freehand.runtime import osutil
 from freehand.runtime.agent import truncate_middle
 from freehand.session import GIT
 
@@ -36,12 +37,15 @@ def existing(raw: str, cwd: Path) -> Path | None:
     before AM/PM also finds the file macOS wrote with a narrow no-break space there, and the other way round."""
     path = Path(raw).expanduser()
     path = path if path.is_absolute() else cwd / path
-    if path.is_file():
-        return path
-    for a, b in ((" ", "\u202f"), ("\u202f", " ")):
-        other = Path(re.sub(a + r"(?=[AP]M\.\w+$)", b, str(path)))
-        if other != path and other.is_file():
-            return other
+    try:
+        if path.is_file():
+            return path
+        for a, b in ((" ", "\u202f"), ("\u202f", " ")):
+            other = Path(re.sub(a + r"(?=[AP]M\.\w+$)", b, str(path)))
+            if other != path and other.is_file():
+                return other
+    except OSError:         # Windows raises for a share that cannot be reached (a \\\\server\\share path)
+        pass
     return None
 
 
@@ -50,7 +54,12 @@ def _image_file(raw: str, cwd: Path, *, shell_escaped: bool) -> Path | None:
     path = existing(raw, cwd)
     if path is not None:
         return path
+    if sys.platform == "win32" and re.match(r"^/[a-zA-Z]/", raw):
+        return _image_file(raw[1] + ":" + raw[2:], cwd, shell_escaped=shell_escaped)
     if PureWindowsPath(raw).is_absolute():
+        if sys.platform == "win32":
+            # Typed as in Git Bash, with its spaces escaped; every other backslash is a separator here.
+            return existing(raw.replace("\\ ", " "), cwd) if shell_escaped and "\\ " in raw else None
         # Terminal can paste Windows paths into WSL unchanged; wslpath knows the actual drive and UNC mounts.
         if sys.platform != "linux":
             return None
@@ -91,7 +100,7 @@ class FileIndex:
         try:
             # NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
             out = subprocess.run([*GIT, "ls-files", "-z", "-co", "--exclude-standard"],
-                                 cwd=self.root, capture_output=True, text=True, timeout=5)
+                                 cwd=self.root, capture_output=True, text=True, encoding="utf-8", timeout=5)
             if out.returncode == 0:
                 return [f for f in out.stdout.split("\0") if f and not GENERATED.search(f)][:MAX_FILES]
         except (OSError, subprocess.SubprocessError):
@@ -99,7 +108,7 @@ class FileIndex:
         found: list[str] = []
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-            rel = os.path.relpath(dirpath, self.root)
+            rel = os.path.relpath(dirpath, self.root).replace(os.sep, "/")      # as git lists them, on Windows too
             found += [p for p in (f if rel == "." else f"{rel}/{f}" for f in filenames) if not GENERATED.search(p)]
             if len(found) >= MAX_FILES:
                 break
@@ -208,8 +217,20 @@ def find_images(text: str, cwd: Path, max_bytes: int = attachments.OUTPUT_MAX, *
 
 def clipboard_image() -> bytes | None:
     """The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF converted with
-    sips); Linux with wl-paste on Wayland or xclip on X11."""
+    sips); Linux with wl-paste on Wayland or xclip on X11; Windows with PowerShell."""
     try:
+        if sys.platform == "win32":
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "clip.png")
+                # The path goes in by the environment: no quoting of a profile folder's name inside the script.
+                script = ("Add-Type -AssemblyName System.Windows.Forms, System.Drawing; "
+                          "$image = [System.Windows.Forms.Clipboard]::GetImage(); "
+                          "if ($image) { $image.Save($env:FREEHAND_CLIP_PNG, "
+                          "[System.Drawing.Imaging.ImageFormat]::Png) }")
+                subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                               capture_output=True, timeout=15, env={**os.environ, "FREEHAND_CLIP_PNG": path},
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                return (Path(path).read_bytes() or None) if os.path.exists(path) else None
         if sys.platform == "darwin":
             with tempfile.TemporaryDirectory() as tmp:
                 for cls, name in (("PNGf", "clip.png"), ("TIFF", "clip.tiff")):
@@ -257,8 +278,12 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     """Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
     *started* is given the process, so that it can be stopped (the page's Esc); it runs in a group of its own, so
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live."""
-    proc = subprocess.Popen(["bash", "-lc", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, start_new_session=True)
+    bash = osutil.find_bash()
+    if bash is None and osutil.WINDOWS:
+        return 127, f"bash: {osutil.NO_BASH}"
+    env = osutil.bash_env(dict(os.environ))
+    proc = osutil.popen(osutil.bash_argv(bash or "bash", command, env), cwd=cwd, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
     if started:
         started(proc)
     chunks = output if output is not None else []
@@ -285,12 +310,15 @@ def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
 
 def stop_shell(proc: Any) -> None:
     import signal
+    proc.stopped_by_person = True                 # Windows ends it with exit code 1, which says nothing: see stopped()
+    osutil.kill_tree(proc, signal.SIGTERM)
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
         proc.wait(2)
     except (OSError, subprocess.TimeoutExpired):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        osutil.kill_tree(proc)
     proc.wait()
+
+
+def stopped(proc: Any) -> bool:
+    """Whether the person's command ended because it was stopped: a signal on POSIX, stop_shell() on Windows."""
+    return proc.returncode is not None and (proc.returncode < 0 or getattr(proc, "stopped_by_person", False))
