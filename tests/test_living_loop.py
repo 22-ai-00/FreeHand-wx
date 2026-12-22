@@ -365,8 +365,10 @@ def test_install_living_idempotent_and_check_idle_explore(tmp_path, capsys, monk
     first = json.loads(capsys.readouterr().out)
     assert len(first["created"]) == 2
     assert all(not s["enabled"] for s in first["created"])
-    names = {s["name"] for s in first["created"]}
-    assert names == {"idle-explore", "daily-reflection"}
+    by_name = {s["name"]: s for s in first["created"]}
+    assert set(by_name) == {"idle-explore", "daily-reflection"}
+    assert by_name["idle-explore"]["handback"] == "on_error"
+    assert by_name["daily-reflection"]["handback"] == "always"
 
     # Second call is idempotent.
     assert cli.main(["cron", "install-living", "--json"]) == 0

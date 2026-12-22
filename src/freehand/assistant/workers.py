@@ -35,6 +35,17 @@ ACTIVE_STATUSES = ("queued", "running")
 TERMINAL_STATUSES = ("completed", "failed", "canceled", "interrupted")
 HANDBACK_STATUSES = ("completed", "failed", "canceled")
 ALL_STATUSES = ACTIVE_STATUSES + TERMINAL_STATUSES
+VALID_HANDBACK_MODES = ("always", "on_error", "never")
+DEFAULT_HANDBACK_MODE = "always"
+
+_PENDING_HANDBACK_WHERE = (
+    "reported_at IS NULL "
+    "AND report_attempts < ? "
+    "AND ("
+    "  (COALESCE(handback, 'always') = 'always' AND status IN ('completed', 'failed', 'canceled')) "
+    "  OR (handback = 'on_error' AND status = 'failed')"
+    ")"
+)
 
 _FAILED_TURN_STATUSES = frozenset({
     "error",
@@ -57,6 +68,7 @@ CREATE TABLE IF NOT EXISTS workers (
     origin_chat_id TEXT NOT NULL DEFAULT '',
     origin_reply_to TEXT NOT NULL DEFAULT '',
     origin_session_id TEXT NOT NULL DEFAULT '',
+    handback TEXT NOT NULL DEFAULT 'always',
     model TEXT,
     provider TEXT,
     max_turns INTEGER,
@@ -121,12 +133,45 @@ def _clip_summary(text: str, limit: int = SUMMARY_MAX_CHARS) -> str:
     return clean[: limit - 1].rstrip() + "…"
 
 
+def normalize_handback_mode(raw: Any, *, default: str = DEFAULT_HANDBACK_MODE) -> str:
+    """Validate and canonicalize a worker handback policy (always, on_error, never)."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise WorkerError(
+            f"Unsupported handback mode {raw!r}; expected one of {', '.join(VALID_HANDBACK_MODES)}."
+        )
+    text = str(raw).strip().lower()
+    if not text:
+        return default
+    if text == "on-error":
+        text = "on_error"
+    if text not in VALID_HANDBACK_MODES:
+        raise WorkerError(
+            f"Unsupported handback mode {raw!r}; expected one of {', '.join(VALID_HANDBACK_MODES)}."
+        )
+    return text
+
+
+def should_handback(handback: str | None, status: str) -> bool:
+    """Return True when a worker in `status` should trigger a foreground [worker-handback]."""
+    mode = str(handback or DEFAULT_HANDBACK_MODE).strip().lower()
+    if mode == "never":
+        return False
+    if mode == "on_error":
+        return status == "failed"
+    return status in HANDBACK_STATUSES
+
+
 def _default_title(prompt: str) -> str:
     first = " ".join((prompt or "").strip().splitlines()[0].split()) if (prompt or "").strip() else "worker"
     return first[:64] + ("…" if len(first) > 64 else "")
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    raw_hb = row["handback"] if "handback" in keys else None
+    handback = str(raw_hb or DEFAULT_HANDBACK_MODE)
     return {
         "id": row["id"],
         "title": row["title"],
@@ -139,6 +184,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "origin_chat_id": row["origin_chat_id"],
         "origin_reply_to": row["origin_reply_to"],
         "origin_session_id": row["origin_session_id"],
+        "handback": handback,
         "model": row["model"],
         "provider": row["provider"],
         "max_turns": row["max_turns"],
@@ -298,6 +344,7 @@ def _compact_row(row: dict[str, Any]) -> dict[str, Any]:
         "session_id": row["session_id"],
         "origin_platform": row["origin_platform"],
         "origin_chat_id": row["origin_chat_id"],
+        "handback": row.get("handback", DEFAULT_HANDBACK_MODE),
         "result_summary": _clip_summary(row["result_summary"], 240),
         "error": _clip_summary(row["error"], 240),
         "created_at": row["created_at"],
@@ -454,6 +501,10 @@ class WorkerManager:
                 os.chmod(path, 0o600)
         if self._initialized_path != path:
             conn.executescript(_SCHEMA_SQL)
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(workers)").fetchall()}
+            if "handback" not in cols:
+                with conn:
+                    conn.execute("ALTER TABLE workers ADD COLUMN handback TEXT NOT NULL DEFAULT 'always'")
             self._initialized_path = path
         return conn
 
@@ -527,12 +578,7 @@ class WorkerManager:
                     stats["reconciled"] += 1
                     stats[new_status] = stats.get(new_status, 0) + 1
             pending_handbacks = conn.execute(
-                """
-                SELECT COUNT(*) AS cnt FROM workers
-                WHERE status IN ('completed', 'failed', 'canceled')
-                  AND reported_at IS NULL
-                  AND report_attempts < ?
-                """,
+                f"SELECT COUNT(*) AS cnt FROM workers WHERE {_PENDING_HANDBACK_WHERE}",
                 (self.max_report_attempts,),
             ).fetchone()
             stats["handbacks"] = int(pending_handbacks["cnt"]) if pending_handbacks else 0
@@ -551,6 +597,7 @@ class WorkerManager:
         origin_chat_id: str = "",
         origin_reply_to: str = "",
         origin_session_id: str = "",
+        handback: str = DEFAULT_HANDBACK_MODE,
         model: str | None = None,
         provider: str | None = None,
         max_turns: int | None = None,
@@ -567,6 +614,8 @@ class WorkerManager:
         if not raw_cwd.is_dir():
             raise WorkerError(f"Worker working directory is not a directory: {raw_cwd}")
         resolved_cwd = str(raw_cwd.resolve())
+
+        clean_handback = normalize_handback_mode(handback)
 
         clean_provider: str | None = None
         if provider is not None and str(provider).strip():
@@ -605,9 +654,9 @@ class WorkerManager:
                     INSERT INTO workers (
                         id, title, prompt, pending_input, cwd, session_id, status,
                         origin_platform, origin_chat_id, origin_reply_to, origin_session_id,
-                        model, provider, max_turns, max_cost_usd,
+                        handback, model, provider, max_turns, max_cost_usd,
                         created_at, report_attempts, run_generation
-                    ) VALUES (?, ?, ?, '', ?, '', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
+                    ) VALUES (?, ?, ?, '', ?, '', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
                     """,
                     (
                         wid,
@@ -618,6 +667,7 @@ class WorkerManager:
                         str(origin_chat_id or ""),
                         str(origin_reply_to or ""),
                         str(origin_session_id or ""),
+                        clean_handback,
                         clean_model,
                         clean_provider,
                         clean_max_turns,
@@ -828,6 +878,7 @@ class WorkerManager:
     def _finalize_worker(self, wid: str, generation: int, status: str, summary: str, error: str) -> bool:
         now = time.time()
         hook: Callable[[dict[str, Any]], None] | None = None
+        handback_mode = DEFAULT_HANDBACK_MODE
         with self._lock, contextlib.closing(self._connect()) as conn:
             with conn:
                 cur = conn.execute(
@@ -840,13 +891,16 @@ class WorkerManager:
                 )
                 updated = cur.rowcount > 0
             if updated:
+                row = conn.execute("SELECT handback FROM workers WHERE id = ?", (wid,)).fetchone()
+                if row is not None and row["handback"]:
+                    handback_mode = str(row["handback"])
                 hook = self._finalize_hooks.pop(wid, None)
         if updated and hook is not None:
             try:
                 hook(self.get_worker(wid))
             except Exception:  # noqa: BLE001
                 pass
-        if updated and status in HANDBACK_STATUSES:
+        if updated and should_handback(handback_mode, status):
             self._schedule_handback()
         return updated
 
@@ -926,7 +980,7 @@ class WorkerManager:
                         """,
                         (time.time(), wid),
                     )
-                schedule = True
+                schedule = should_handback(rec.get("handback"), "canceled")
                 canceled_queued = True
             else:
                 schedule = False
@@ -976,11 +1030,9 @@ class WorkerManager:
                 return
             with contextlib.closing(self._connect()) as conn:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM workers
-                    WHERE status IN ('completed', 'failed', 'canceled')
-                      AND reported_at IS NULL
-                      AND report_attempts < ?
+                    WHERE {_PENDING_HANDBACK_WHERE}
                     ORDER BY finished_at ASC, created_at ASC
                     """,
                     (self.max_report_attempts,),
