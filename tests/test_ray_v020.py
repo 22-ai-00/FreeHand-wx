@@ -782,9 +782,9 @@ def test_help_config_self_config_skill_and_ray_version(tmp_path):
         ):
             assert zh_n in hc_text or en_n in hc_text, f"{zh_n}/{en_n}"
 
-        # /api/health reports ray_version 0.2.4 alongside upstream compat version.
+        # /api/health reports ray_version 0.2.5 alongside upstream compat version.
         st, hl = _hub_req(base, hub.token, "/api/health")
-        assert st == 200 and hl["ray_version"] == "0.2.4" and hl["version"] == __version__
+        assert st == 200 and hl["ray_version"] == "0.2.5" and hl["version"] == __version__
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -794,11 +794,11 @@ def test_help_config_self_config_skill_and_ray_version(tmp_path):
     assert "ray cron budget --unlimited" in skill
     assert "ray gateway secret-card" in skill
 
-    assert RAY_VERSION == "0.2.4"
-    assert 'version = "0.2.4"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert RAY_VERSION == "0.2.5"
+    assert 'version = "0.2.5"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     ver_proc = subprocess.run([os.environ.get("PYTHON", "python3"), "-m", "freehand", "--version"],
                               capture_output=True, text=True, check=True)
-    assert "0.2.4" in ver_proc.stdout and "freehand" in ver_proc.stdout.lower()
+    assert "0.2.5" in ver_proc.stdout and "freehand" in ver_proc.stdout.lower()
 
 
 def test_install_sh_version_and_upgrade_dry_runs(tmp_path):
