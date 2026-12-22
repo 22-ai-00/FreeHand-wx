@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 # Or with wget (minimal Linux / POSIX sh):
 wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 # Pin a release version or upgrade cleanly (preserves ~/.ray-fh):
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.3
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.4
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
 ```
 
@@ -101,8 +101,10 @@ containing the tool's `bin_dir`, `$HOME/.local/bin`, `/usr/local/bin`, `/usr/bin
 and zero proxy/secret/ephemeral env vars):
 
 - **Non-root with active `systemd --user`**: auto-fills `XDG_RUNTIME_DIR=/run/user/<uid>` when unset (for SSH
-  sessions), writes `~/.config/systemd/user/freehand-gateway.service`, runs `daemon-reload` + `enable --now`,
-  and tries `loginctl enable-linger <user>` (printing `sudo loginctl enable-linger $USER` if privileges are needed).
+  sessions), writes `~/.config/systemd/user/freehand-gateway.service` with a single-line `ExecStart=` (escaping
+  newlines and `%` specifiers in `ExecStart=` and `Environment=`) and without system-only `network-online.target`,
+  runs `daemon-reload` + `enable --now`, and tries `loginctl enable-linger <user>` (printing
+  `sudo loginctl enable-linger $USER` if privileges are needed).
 - **`root` or explicit `--scope system`**: writes `/etc/systemd/system/freehand-gateway.service` with
   `WantedBy=multi-user.target` and `Environment=HOME=...` (plus `User=<user>` when rendered for a non-root user),
   and runs `systemctl daemon-reload` + `systemctl enable --now`.
@@ -297,8 +299,26 @@ ray auth login agy [--no-browser] [--model gemini-4-neon --effort low --engine p
 ray auth logout agy
 ray model [--refresh|--list]
 ray model --provider agy --model gemini-4-neon --effort low --engine parked-mcp
+ray model --provider custom --protocol openai-chat --api-base https://api.example.com/v1 \
+  --api-key-env MY_API_KEY --model your-model [--profile custom]
 ray setup [--from-backup ~/ray-backup.tar.gz] [model|channels|daemon]
 ```
+
+**Custom Third-Party API & Smart Defaults (`v0.2.4`)**:
+
+- `ray setup` and `ray model` include a first-class **`custom`** option supporting `openai-chat` (default),
+  `openai-responses`, and `anthropic` protocols. Enter the **Base URL**, hidden **API Key** (blank for keyless
+  local endpoints, or `env:VAR_NAME` to store an env reference), **Model Name** (best-effort `GET <base>/models`
+  probe with loopback proxy bypass and manual fallback), and optional **Profile Name** (defaults to `custom` or a
+  sanitized host/port slug when `custom` already exists).
+- When an unconfigured built-in `api_key` preset (`openai`, `anthropic`, `deepseek`, `openrouter`, `xai`) is
+  selected interactively, Ray prompts for an optional custom **Base URL** override and hidden **API Key**
+  (or `env:VAR_NAME`), persisting both atomically in `0600` `~/.ray-fh/providers.json`.
+- When no provider profile is active yet and `agy-sub` is not ready, the interactive picker automatically
+  defaults to the first ready provider (or `custom` if none are ready) while preserving any active profile.
+- Non-interactive `ray model` accepts `--protocol`, `--api-base` (alias `--base-url`), and `--api-key-env`
+  alongside `--provider`, `--model`, and `--profile`. Raw API keys are never echoed, logged, or returned in
+  `--json`.
 
 Full `ray setup` bootstraps `~/.ray-fh` (or restores `--from-backup` and shows the missing credentials
 checklist), binds a model with optional live connectivity test, configures an optional `0600` channel, enables

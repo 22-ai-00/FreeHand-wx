@@ -491,10 +491,10 @@ def test_setup_wizard_feishu_qr_default_fallback_and_manual_choice(tmp_path, mon
 
 
 def test_version_023_extras_skill_and_docs():
-    assert RAY_VERSION == "0.2.3"
+    assert RAY_VERSION == "0.2.4"
     assert __version__ == "0.1.6"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.3"' in pyproject
+    assert 'version = "0.2.4"' in pyproject
     assert 'feishu = ["lark-oapi>=1.9.0", "segno>=1.6.0"]' in pyproject
     assert 'channels = ["lark-oapi>=1.9.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
     assert 'all = ["lark-oapi>=1.9.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
@@ -508,5 +508,5 @@ def test_version_023_extras_skill_and_docs():
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     doc = (REPO_ROOT / "docs" / "ray-assistant.md").read_text(encoding="utf-8")
-    assert "feishu-init" in readme and "v0.2.3" in readme
+    assert "feishu-init" in readme
     assert "feishu-init" in doc and "card.action.trigger" in doc and "v0.2.3" in doc

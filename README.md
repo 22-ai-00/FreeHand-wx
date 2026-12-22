@@ -56,7 +56,7 @@
 | :--- | :--- |
 | **飞书 Card 2.0 & 6 大人类通道** | 零公网 IP 接入 **飞书 WS**（支持 **`ray setup` 默认扫码一键创建飞书机器人** / `ray gateway feishu-init`：自动预配全部权限、事件与 `card.action.trigger` 回调，直写 `0600` `channels.json` 并自动配对 Owner，亦保留手动填写 App ID/Secret）、**Telegram**（纯标准库）、**Discord WS v10**、**Slack Socket Mode**、**钉钉 Stream**、**Email（IMAP/SMTP）**。飞书出站自动渲染 Schema 2.0 交互卡片：原生 `table` 表格、本地图片去重上传换 `img_key`、标题分割线、脱敏三级降级，并支持**主动密文录入卡 `/secret`**（支持 `provider` / `provider-key` / `channel` / 通用 `env` 写入 `0600` `~/.ray-fh/secrets.env` 并即时注入运行环境；仅主人单次 nonce、提交即销毁表单、不进聊天记录与记忆库，自然语言触发保存后自动发脱敏 `[secret-card-saved]` 回执续跑原任务）。全渠道 Owner 私聊汇入同一条 **主生命流 · Ray**；支持 `auto\|all` 故障转移广播、无重启热重载、硬编码 Owner 配对（LLM 之前鉴权）。 |
 | **浏览器 & 桌面操控 + 自主学技能** | 启动时只读探测本机能力（OS / GUI、`cua-driver`、Chrome / Playwright MCP、`uv`/`git`/`gh`/`node`/`brew`）。开箱预置 5 个实战技能（可改、可 `/veto` 回滚）：`problem-solving`、`browser-control`（原生 Playwright MCP 桥接真实浏览器）、`desktop-control`（`cua-driver` 与系统原生工具操控桌面 App）、`skill-learning`（自写技能与 `~/.ray-fh/bin/` 工具）、`self-config`（对话内自助配置模型、备用链、无限预算与飞书密文卡片）。 |
-| **零 API Key 编程工具订阅 & 自动降级备用链** | 提供 `ray auth` / `ray model` / `ray setup` 交互式登录、选模型与参数绑定，配置落盘 `~/.ray-fh/providers.json`（`0600`）。原生复用本机编程订阅：**`agy-sub`**（默认持久 **Parked-MCP** 引擎：`agy acp --stdio` + 本地回环 HTTP MCP）、**`codex-sub`**、**`copilot-acp`**、**`claude-sub`**、**`grok-sub`**、**`cursor-sub`**、**`dsh-sub`** 及任意 OpenAI/Anthropic 兼容端点。支持 **有序 `fallbacks` 自动降级与冷却恢复**（默认 `180s`）：主模型故障/限流/断网无感切备用（绝不覆盖 `active` 或重复写入消息，`/stop` 绝不误切），冷却到期自动探测恢复。 |
+| **零 API Key 编程工具订阅 & 自动降级备用链** | 提供 `ray auth` / `ray model` / `ray setup` 交互式登录、选模型与参数绑定，配置落盘 `~/.ray-fh/providers.json`（`0600`）。原生复用本机编程订阅：**`agy-sub`**（默认持久 **Parked-MCP** 引擎：`agy acp --stdio` + 本地回环 HTTP MCP）、**`codex-sub`**、**`copilot-acp`**、**`claude-sub`**、**`grok-sub`**、**`cursor-sub`**、**`dsh-sub`**，并支持在 `ray setup` / `ray model` 中直接选择 **`custom` 自定义第三方 API**（填写 Base URL、隐藏输入 API Key 或 `env:VAR_NAME`、协议 `openai-chat` / `openai-responses` / `anthropic` 与 Model Name，自动探测 `/models`），以及内置 API 预设未配置时的可选 Base URL 覆盖与密钥录入。支持 **有序 `fallbacks` 自动降级与冷却恢复**（默认 `180s`）：主模型故障/限流/断网无感切备用（绝不覆盖 `active` 或重复写入消息，`/stop` 绝不误切），冷却到期自动探测恢复。 |
 | **前台意识 + 后台 Worker + 无限自主预算 & 代码级 RSI** | 慢任务扔进隔离后台 **Worker 池**，前台插话不取消任务，完成后合并 `[worker-handback]` 唤醒并回推原通道。主动生命心跳包含对话后闲时回味（Savoring）、每 30 分钟零成本 `check_cmd` 预过滤 `idle-explore` 与每日自主预算守卫（支持显式 **无限模式 `unlimited` / `none` / `off` / `inf` / `∞` / `-1`** 与单轴即时生效调整；`0` 保持立即拦截，绝不限制主人前台对话）。代码级 **Level 3 RSI** 在隔离 git worktree 自改并通过门禁验收，由外部看门狗探针重启，失败自动回滚并支持 `/veto-code` 撤回。 |
 
 > **多端工作台无缝同步**：内置浏览器 **Web IDE**（`ray web`）、**Electron 桌面端**与终端 **`ray --attach`**，随时接管同一条 **主生命流 · Ray**，断开不影响后台 7×24 运行。
@@ -98,8 +98,8 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 # 或使用 wget（无需预装 curl，兼容最小化 Linux 与严格 POSIX sh / dash）
 wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 
-# 安装指定发布版本（例如 v0.2.3）或原地升级（保留 ~/.ray-fh 全部记忆与配置）
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.3
+# 安装指定发布版本（例如 v0.2.4）或原地升级（保留 ~/.ray-fh 全部记忆与配置）
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.4
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
 ```
 
@@ -113,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -
 ./install.sh                  # 默认安装全部通道依赖 ([all]: lark-oapi + segno + websockets)
 ./install.sh --feishu         # 仅安装飞书 WS + 终端扫码 ([feishu]: lark-oapi + segno)
 ./install.sh --no-channels    # 仅核心 + Telegram / Email（纯标准库）
-./install.sh --version v0.2.3 # 安装指定 Release 标签（或 RAY_VERSION=v0.2.3）
+./install.sh --version v0.2.4 # 安装指定 Release 标签（或 RAY_VERSION=v0.2.4）
 ./install.sh --upgrade        # 原地升级现有 uv tool 安装（不碰 ~/.ray-fh，跳过 setup 提示）
 ./install.sh --editable       # 本地源码可编辑安装
 ./install.sh --setup          # 安装后直接进入 ray setup
@@ -150,12 +150,14 @@ npm start          # 直接启动（不打包）
 # 交互式一站向导（家目录、模型、通道、主动心跳、常驻服务均可按需跳过）
 ray setup
 
-# 或直接查看登录态、绑定本地订阅并选择模型 / 推理档位 / 引擎
+# 或直接查看登录态、绑定本地订阅 / 自定义第三方 API（自动探测 /models）并选择模型
 ray auth status
 ray auth login agy
 ray model
 
-# 添加任意 OpenAI / Anthropic 兼容端点（密钥仅走 stdin，不落命令行历史）
+# 非交互绑定自定义第三方 OpenAI / Anthropic 兼容端点（引用环境变量或经 provider add --api-key-stdin）
+ray model --provider custom --protocol openai-chat \
+  --api-base https://api.example.com/v1 --api-key-env MY_API_KEY --model your-model
 printf '%s' "$API_KEY" | ray provider add my-proxy --protocol openai-chat \
   --base-url https://api.example.com/v1 --model your-model --api-key-stdin --use
 ```
@@ -194,7 +196,7 @@ ray doctor
 <summary>Linux 无头服务器 / SSH / 容器部署提示</summary>
 
 - **Web IDE 端口转发**：执行 `ssh -L 18790:127.0.0.1:18790 user@host`，即可在本机浏览器打开 `http://127.0.0.1:18790`。
-- **systemd 作用域与驻留（`linger`）**：非 root 且 `systemd --user` 可用时自动写入用户级 service、补齐 `XDG_RUNTIME_DIR` 并尝试启用 `loginctl enable-linger`（若提示需提权则运行 `sudo loginctl enable-linger $USER` 以在断开 SSH 后保持常驻）；`root` 或 `--scope system` 写入系统级 service；无 systemd 的容器 / WSL 自动回退为 `ray daemon start`。
+- **systemd 作用域与驻留（`linger`）**：非 root 且 `systemd --user` 可用时自动写入用户级 service（单行 `ExecStart=`、省略仅系统级存在的 `network-online.target`）、补齐 `XDG_RUNTIME_DIR` 并尝试启用 `loginctl enable-linger`（若提示需提权则运行 `sudo loginctl enable-linger $USER` 以在断开 SSH 后保持常驻）；`root` 或 `--scope system` 写入系统级 service；无 systemd 的容器 / WSL 自动回退为 `ray daemon start`。
 - **无浏览器 OAuth**：Linux 未检测到 `DISPLAY` / `WAYLAND_DISPLAY` 时，`ray auth login`、`ray model` 与 `ray setup` 会自动启用 `--no-browser` / `--device-auth`。
 
 </details>

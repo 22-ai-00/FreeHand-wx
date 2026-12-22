@@ -2027,6 +2027,9 @@ def cmd_model(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     res = auth_wizard.run_model_picker(
         provider=str(getattr(args, "provider", "") or ""),
+        protocol=str(getattr(args, "protocol", "") or ""),
+        api_base=str(getattr(args, "api_base", "") or ""),
+        api_key_env=str(getattr(args, "api_key_env", "") or ""),
         model=str(getattr(args, "model", "") or ""),
         effort=str(getattr(args, "effort", "") or ""),
         engine=str(getattr(args, "engine", "") or ""),
@@ -3842,6 +3845,15 @@ def main(argv: list[str] | None = None) -> int:
     p = _add_sub("model", "交互式模型与订阅引擎选择器（Hermes 风格）",
                  "interactive model and subscription engine picker (Hermes-style)")
     p.add_argument("--provider", default="")
+    p.add_argument("--protocol", default="", choices=["", *providers.PROVIDERS],
+                   help=t("自定义或覆盖接口协议（openai-chat / openai-responses / anthropic）",
+                          "protocol for custom or overridden endpoints (openai-chat / openai-responses / anthropic)"))
+    p.add_argument("--api-base", "--base-url", dest="api_base", default="",
+                   help=t("自定义第三方 API Base URL（如 https://api.example.com/v1）",
+                          "custom third-party API Base URL (e.g. https://api.example.com/v1)"))
+    p.add_argument("--api-key-env", default="",
+                   help=t("引用存放 API Key 的环境变量名（如 MY_API_KEY）",
+                          "environment variable name holding the API key (e.g. MY_API_KEY)"))
     p.add_argument("--model", default="")
     p.add_argument("--effort", default="")
     p.add_argument("--engine", default="", choices=["", "parked-mcp", "replay"])

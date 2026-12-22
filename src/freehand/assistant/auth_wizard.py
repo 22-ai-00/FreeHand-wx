@@ -7,17 +7,24 @@ and hot-switches the running Hub daemon when online.
 from __future__ import annotations
 
 import getpass
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from freehand import net
+from freehand.assistant import i18n
 from freehand.assistant import providers as asst_providers
 from freehand.assistant import sub_bridge
 from freehand.runtime import auth as runtime_auth
+from freehand.runtime import providers as runtime_providers
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _SECRET_RES: tuple[re.Pattern[str], ...] = (
@@ -52,6 +59,12 @@ _API_KEY_META: tuple[dict[str, str], ...] = (
 _SUB_IDS = {item["id"] for item in _SUBSCRIPTION_META}
 _DEFAULT_THOUGHT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 _ENGINE_CHOICES: tuple[str, ...] = ("parked-mcp", "replay")
+_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CUSTOM_PROTOCOLS: tuple[str, ...] = (
+    runtime_providers.CHAT,
+    runtime_providers.RESPONSES,
+    runtime_providers.ANTHROPIC,
+)
 
 _CHANNEL_TEMPLATES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "feishu": (
@@ -540,6 +553,272 @@ def _default_profile_name(canon: str) -> str:
     return canon.replace("/", "-")
 
 
+def _validate_base_url(raw: str) -> str:
+    cleaned = str(raw or "").strip().rstrip("/")
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return ""
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        return ""
+    return cleaned
+
+
+def _parse_api_key_input(raw: str, *, lang: str) -> tuple[str | None, str, str]:
+    """Parse user key input into `(literal_key, api_key_env, error_msg)`."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return None, "", ""
+    if cleaned.lower().startswith("env:"):
+        var_name = cleaned[4:].strip()
+        if not _ENV_VAR_RE.fullmatch(var_name):
+            return (
+                None,
+                "",
+                i18n.tr(
+                    "无效的环境变量名，请使用如 env:MY_API_KEY 的格式。",
+                    "Invalid env var name; use format like env:MY_API_KEY.",
+                    lang=lang,
+                ),
+            )
+        return None, var_name, ""
+    return cleaned, "", ""
+
+
+def _suggest_custom_profile_name(store: asst_providers.ProviderStore, api_base: str) -> str:
+    existing = {str(p.get("name") or "").lower() for p in store.list_profiles()}
+    if "custom" not in existing:
+        return "custom"
+    parsed = urllib.parse.urlsplit(api_base)
+    host = (parsed.hostname or "").lower()
+    if net.is_loopback_url(api_base):
+        candidate = f"local-{parsed.port}" if parsed.port else "local"
+    else:
+        if host.startswith("api."):
+            host = host[4:]
+        candidate = re.sub(r"[^a-z0-9._-]+", "-", host).strip("._-")[:32]
+    if re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", candidate) and candidate not in existing:
+        return candidate
+    idx = 2
+    while f"custom-{idx}" in existing:
+        idx += 1
+    return f"custom-{idx}"
+
+
+def probe_endpoint_models(
+    api_base: str,
+    *,
+    protocol: str = runtime_providers.CHAT,
+    api_key: str = "",
+    api_key_env: str = "",
+    timeout: float = 3.0,
+) -> list[str]:
+    """Best-effort GET `/models` probe (loopback proxy-safe, never logs credentials or raises)."""
+    base = str(api_base or "").strip().rstrip("/")
+    if not base:
+        return []
+    token = str(api_key or "").strip()
+    if not token and api_key_env.strip():
+        env_name = api_key_env.strip()
+        try:
+            token = str(runtime_providers.api_key(env_name) or "").strip()
+        except Exception:  # noqa: BLE001
+            token = str(os.environ.get(env_name) or "").strip()
+    if protocol == runtime_providers.ANTHROPIC:
+        url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        headers: dict[str, str] = {"anthropic-version": "2023-06-01"}
+        if token:
+            headers["x-api-key"] = token
+    else:
+        url = f"{base}/models"
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+    try:
+        req = urllib.request.Request(url, method="GET", headers=headers)
+        with net.urlopen(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(524_288)
+        parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except Exception:  # noqa: BLE001
+        return []
+    if isinstance(parsed, dict):
+        items = parsed.get("data")
+        if not isinstance(items, list):
+            items = parsed.get("models")
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        items = None
+    if not isinstance(items, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        mid = ""
+        if isinstance(item, dict):
+            mid = str(item.get("id") or item.get("slug") or item.get("name") or "").strip()
+        elif isinstance(item, str):
+            mid = item.strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            out.append(mid)
+            if len(out) >= 50:
+                break
+    return out
+
+
+def _run_custom_api_flow(
+    store: asst_providers.ProviderStore,
+    *,
+    lang: str,
+    protocol: str = "",
+    api_base: str = "",
+    api_key_env: str = "",
+    model: str = "",
+    effort: str = "",
+    engine: str = "",
+    profile_name: str = "",
+    input_fn: Callable[[str], str],
+    secret_fn: Callable[[str], str],
+    output_fn: Callable[[str], None],
+) -> dict[str, Any]:
+    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
+    chosen_proto = protocol.strip().lower()
+    if not chosen_proto:
+        chosen_proto = _prompt_choice(
+            t("选择接口协议：", "Select API protocol:"),
+            [
+                (
+                    runtime_providers.CHAT,
+                    t("OpenAI 兼容 Chat Completions（默认）", "OpenAI-compatible Chat Completions (default)"),
+                ),
+                (runtime_providers.RESPONSES, "OpenAI Responses API"),
+                (runtime_providers.ANTHROPIC, "Anthropic Messages API"),
+            ],
+            default_idx=0,
+            input_fn=input_fn,
+            output_fn=output_fn,
+        ).strip().lower()
+    if chosen_proto not in _CUSTOM_PROTOCOLS:
+        choices = ", ".join(_CUSTOM_PROTOCOLS)
+        return {
+            "ok": False,
+            "error": t(
+                f"不支持的协议 {chosen_proto!r}，可选：{choices}。",
+                f"Unsupported protocol {chosen_proto!r}; expected one of: {choices}.",
+            ),
+        }
+
+    if chosen_proto == runtime_providers.ANTHROPIC:
+        url_example = "https://api.example.com / http://127.0.0.1:8317"
+    else:
+        url_example = "https://api.example.com/v1 / http://127.0.0.1:8317/v1"
+    raw_base = api_base.strip() or input_fn(
+        t(f"输入 Base URL（如 {url_example}）: ", f"Enter Base URL (e.g. {url_example}): ")
+    )
+    clean_base = _validate_base_url(raw_base)
+    if not clean_base:
+        return {
+            "ok": False,
+            "error": t(
+                "Base URL 无效：请填写以 http:// 或 https:// 开头的完整地址。",
+                "Invalid Base URL: enter a full http:// or https:// URL.",
+            ),
+        }
+
+    literal_key: str | None = None
+    key_env = api_key_env.strip()
+    if key_env:
+        if key_env.lower().startswith("env:"):
+            key_env = key_env[4:].strip()
+        if not _ENV_VAR_RE.fullmatch(key_env):
+            return {
+                "ok": False,
+                "error": t(
+                    "无效的环境变量名，请使用如 env:MY_API_KEY 的格式。",
+                    "Invalid env var name; use format like env:MY_API_KEY.",
+                ),
+            }
+    else:
+        raw_key = secret_fn(
+            t(
+                "输入 API Key（不回显；本地免密直接回车，或填 env:VAR_NAME 引用环境变量）: ",
+                "Enter API key (hidden; Enter for keyless local endpoint, or env:VAR_NAME): ",
+            )
+        )
+        literal_key, key_env, key_err = _parse_api_key_input(raw_key, lang=lang)
+        if key_err:
+            return {"ok": False, "error": key_err}
+    eff_auth = "api_key" if (literal_key or key_env) else "none"
+
+    chosen_model = model.strip()
+    discovered: list[str] = []
+    if not chosen_model:
+        discovered = probe_endpoint_models(
+            clean_base,
+            protocol=chosen_proto,
+            api_key=literal_key or "",
+            api_key_env=key_env,
+            timeout=3.0,
+        )
+        if discovered:
+            chosen_model = _prompt_choice(
+                t(
+                    f"选择模型（已自动探测到 {len(discovered)} 个）：",
+                    f"Select model ({len(discovered)} discovered):",
+                ),
+                [(m, m) for m in discovered],
+                default_idx=0,
+                allow_custom=True,
+                custom_label=t("手动输入自定义模型名", "Enter custom model name"),
+                input_fn=input_fn,
+                output_fn=output_fn,
+            ).strip()
+        else:
+            chosen_model = input_fn(
+                t("输入模型名称（Model Name，必填）: ", "Enter model name (required): ")
+            ).strip()
+    if not chosen_model:
+        return {
+            "ok": False,
+            "error": t("必须填写模型名称。", "Model name is required."),
+        }
+
+    default_pname = _suggest_custom_profile_name(store, clean_base)
+    pname = profile_name.strip() or (
+        input_fn(
+            t(
+                f"配置名称（Profile Name，回车默认 {default_pname}）: ",
+                f"Profile name (Enter={default_pname}): ",
+            )
+        ).strip()
+        or default_pname
+    )
+    chosen_effort = effort.strip().lower()
+    chosen_engine = engine.strip().lower()
+    try:
+        prof = store.add_profile(
+            pname,
+            preset="custom",
+            protocol=chosen_proto,
+            api_base=clean_base,
+            model=chosen_model,
+            models=discovered or None,
+            api_key=literal_key,
+            api_key_env=key_env,
+            auth=eff_auth,
+            effort=chosen_effort,
+            engine=chosen_engine,
+            activate=True,
+        )
+    except asst_providers.ProviderError as exc:
+        return {"ok": False, "error": str(exc)}
+    hot = _hot_switch_hub(
+        prof["name"],
+        model=chosen_model,
+        effort=chosen_effort or None,
+        engine=chosen_engine or None,
+    )
+    return {"ok": True, "profile": prof, "hub": hot}
+
+
 def is_headless_linux(
     env: dict[str, str] | None = None,
     platform: str | None = None,
@@ -794,6 +1073,9 @@ def run_logout(
 def run_model_picker(
     *,
     provider: str = "",
+    protocol: str = "",
+    api_base: str = "",
+    api_key_env: str = "",
     model: str = "",
     effort: str = "",
     engine: str = "",
@@ -811,6 +1093,8 @@ def run_model_picker(
     in_fn = input_fn or _default_input
     sec_fn = secret_fn or _default_secret
     out_fn = output_fn or _default_output
+    lang = i18n.resolve_language(home_root)
+    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
     store = asst_providers.ProviderStore(home_root=home_root)
 
     if list_only:
@@ -823,7 +1107,7 @@ def run_model_picker(
         }
 
     # Non-interactive direct selection when flags are passed.
-    if provider or model:
+    if provider or model or protocol or api_base or api_key_env:
         raw_p = provider.strip()
         if not raw_p:
             summary = store.readonly_summary()
@@ -832,13 +1116,105 @@ def run_model_picker(
                 if p.get("name") == active:
                     raw_p = str(p.get("backend") or p.get("preset") or p.get("name") or "")
                     break
+        if not raw_p and (api_base.strip() or protocol.strip()):
+            raw_p = "custom"
         if not raw_p:
             return {"ok": False, "error": "Specify --provider when no active profile is configured."}
         canon = asst_providers.resolve_provider_alias(raw_p, prefer_subscription=True)
         use_preset = canon if canon in asst_providers.PROVIDER_PRESETS else raw_p.lower()
         if use_preset not in asst_providers.PROVIDER_PRESETS:
             return {"ok": False, "error": f"Unknown provider {raw_p!r}."}
+
+        if use_preset == "custom":
+            clean_proto = protocol.strip().lower() or runtime_providers.CHAT
+            if clean_proto not in _CUSTOM_PROTOCOLS:
+                choices = ", ".join(_CUSTOM_PROTOCOLS)
+                return {
+                    "ok": False,
+                    "error": t(
+                        f"不支持的协议 {clean_proto!r}，可选：{choices}。",
+                        f"Unsupported protocol {clean_proto!r}; expected one of: {choices}.",
+                    ),
+                }
+            clean_base = _validate_base_url(api_base)
+            if not clean_base:
+                return {
+                    "ok": False,
+                    "error": t(
+                        "custom 模式需要有效的 --api-base（以 http:// 或 https:// 开头）。",
+                        "Custom provider requires a valid --api-base (http:// or https:// URL).",
+                    ),
+                }
+            chosen_model = model.strip()
+            if not chosen_model:
+                return {
+                    "ok": False,
+                    "error": t(
+                        "custom 模式必须指定 --model。",
+                        "Custom provider requires --model.",
+                    ),
+                }
+            clean_key_env = api_key_env.strip()
+            if clean_key_env.lower().startswith("env:"):
+                clean_key_env = clean_key_env[4:].strip()
+            if clean_key_env and not _ENV_VAR_RE.fullmatch(clean_key_env):
+                return {
+                    "ok": False,
+                    "error": t(
+                        "无效的环境变量名，请使用如 MY_API_KEY 的格式。",
+                        "Invalid env var name; use format like MY_API_KEY.",
+                    ),
+                }
+            eff_auth = "api_key" if clean_key_env else "none"
+            chosen_effort = effort.strip().lower()
+            chosen_engine = engine.strip().lower()
+            pname = profile_name.strip() or "custom"
+            try:
+                prof = store.add_profile(
+                    pname,
+                    preset="custom",
+                    protocol=clean_proto,
+                    api_base=clean_base,
+                    model=chosen_model,
+                    api_key_env=clean_key_env,
+                    auth=eff_auth,
+                    effort=chosen_effort,
+                    engine=chosen_engine,
+                    activate=True,
+                )
+            except asst_providers.ProviderError as exc:
+                return {"ok": False, "error": str(exc)}
+            hot = _hot_switch_hub(
+                prof["name"],
+                model=chosen_model,
+                effort=chosen_effort or None,
+                engine=chosen_engine or None,
+            )
+            return {"ok": True, "profile": prof, "hub": hot}
+
         preset = asst_providers.PROVIDER_PRESETS[use_preset]
+        clean_base = ""
+        if api_base.strip():
+            clean_base = _validate_base_url(api_base)
+            if not clean_base:
+                return {
+                    "ok": False,
+                    "error": t(
+                        "Base URL 无效：请填写以 http:// 或 https:// 开头的完整地址。",
+                        "Invalid Base URL: enter a full http:// or https:// URL.",
+                    ),
+                }
+        clean_key_env = api_key_env.strip()
+        if clean_key_env.lower().startswith("env:"):
+            clean_key_env = clean_key_env[4:].strip()
+        if clean_key_env and not _ENV_VAR_RE.fullmatch(clean_key_env):
+            return {
+                "ok": False,
+                "error": t(
+                    "无效的环境变量名，请使用如 MY_API_KEY 的格式。",
+                    "Invalid env var name; use format like MY_API_KEY.",
+                ),
+            }
         chosen_model = model.strip() or str(preset.get("default_model") or "")
         chosen_effort = effort.strip().lower()
         chosen_engine = engine.strip().lower()
@@ -849,6 +1225,9 @@ def run_model_picker(
             prof = store.add_profile(
                 pname,
                 preset=use_preset,
+                protocol=protocol.strip(),
+                api_base=clean_base,
+                api_key_env=clean_key_env,
                 model=chosen_model,
                 effort=chosen_effort,
                 engine=chosen_engine,
@@ -869,14 +1248,36 @@ def run_model_picker(
     entries = list(status_data.get("providers") or [])
     if not entries:
         return {"ok": False, "error": "No providers available."}
+    active_profile = str(status_data.get("active_profile") or "")
     picker_items: list[tuple[str, str]] = []
-    default_idx = 0
+    active_idx: int | None = None
+    first_ready_idx: int | None = None
     for idx, item in enumerate(entries):
         active_mark = " *" if item.get("active") else ""
         label = f"{item.get('badge', '·')} {item['label']}{active_mark}"
         picker_items.append((item["id"], label))
         if item.get("active"):
-            default_idx = idx
+            active_idx = idx
+        if first_ready_idx is None and item.get("authenticated"):
+            first_ready_idx = idx
+    custom_idx = len(picker_items)
+    custom_active_mark = " *" if (active_profile and active_idx is None) else ""
+    custom_label = t(
+        f"· 自定义第三方 API（直接填 Base URL / API Key / Model）{custom_active_mark}",
+        f"· Custom third-party API (Base URL / API Key / Model){custom_active_mark}",
+    )
+    picker_items.append(("custom", custom_label))
+    if active_idx is not None:
+        default_idx = active_idx
+    elif active_profile:
+        default_idx = custom_idx
+    elif entries[0].get("authenticated"):
+        default_idx = 0
+    elif first_ready_idx is not None:
+        default_idx = first_ready_idx
+    else:
+        default_idx = custom_idx
+
     chosen_id = _prompt_choice(
         "Select provider:",
         picker_items,
@@ -884,6 +1285,22 @@ def run_model_picker(
         input_fn=in_fn,
         output_fn=out_fn,
     )
+    if chosen_id.strip().lower() == "custom":
+        return _run_custom_api_flow(
+            store,
+            lang=lang,
+            protocol=protocol,
+            api_base=api_base,
+            api_key_env=api_key_env,
+            model=model,
+            effort=effort,
+            engine=engine,
+            profile_name=profile_name,
+            input_fn=in_fn,
+            secret_fn=sec_fn,
+            output_fn=out_fn,
+        )
+
     chosen_entry = next((e for e in entries if e["id"] == chosen_id), None)
     if chosen_entry is None:
         chosen_id = asst_providers.resolve_provider_alias(chosen_id, prefer_subscription=True)
@@ -912,6 +1329,39 @@ def run_model_picker(
                 runner_fn=runner_fn,
             )
         return {"ok": False, "cancelled": True, "error": f"Sign in to {chosen_id} first."}
+
+    override_base = ""
+    literal_key: str | None = None
+    key_env = ""
+    if chosen_entry.get("kind") == "api_key" and not chosen_entry.get("authenticated"):
+        preset_meta = asst_providers.PROVIDER_PRESETS.get(chosen_id, {})
+        official_base = str(preset_meta.get("api_base") or "")
+        default_env = str(preset_meta.get("api_key_env") or "")
+        raw_base = in_fn(
+            t(
+                f"自定义 Base URL（回车默认官方地址 {official_base}）: ",
+                f"Custom Base URL (Enter for default {official_base}): ",
+            )
+        ).strip()
+        if raw_base:
+            override_base = _validate_base_url(raw_base)
+            if not override_base:
+                return {
+                    "ok": False,
+                    "error": t(
+                        "Base URL 无效：请填写以 http:// 或 https:// 开头的完整地址。",
+                        "Invalid Base URL: enter a full http:// or https:// URL.",
+                    ),
+                }
+        raw_key = sec_fn(
+            t(
+                f"输入 API Key（不回显；回车跳过使用环境变量 {default_env}，或填 env:VAR_NAME）: ",
+                f"Enter API key (hidden; Enter to use env {default_env}, or env:VAR_NAME): ",
+            )
+        )
+        literal_key, key_env, key_err = _parse_api_key_input(raw_key, lang=lang)
+        if key_err:
+            return {"ok": False, "error": key_err}
 
     disc = discover_provider_models(chosen_id, force_refresh=refresh)
     models = list(disc.get("models") or [])
@@ -951,6 +1401,9 @@ def run_model_picker(
     prof = store.add_profile(
         pname,
         preset=chosen_id,
+        api_base=override_base,
+        api_key=literal_key,
+        api_key_env=key_env,
         model=chosen_model,
         effort=chosen_effort,
         engine=chosen_engine,
@@ -1103,6 +1556,8 @@ def run_setup_wizard(
                         else:
                             err_msg = redact_detail(str(t_res.get("error") or "check failed"))
                             out_fn(f"Connectivity check failed for `{pname}`: {err_msg}")
+            elif not model_res.get("ok") and model_res.get("error"):
+                out_fn(redact_detail(str(model_res["error"])))
             results["model"] = model_res
         else:
             results["model"] = {"skipped": True}

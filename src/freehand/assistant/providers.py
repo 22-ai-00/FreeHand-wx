@@ -886,7 +886,13 @@ class ProviderStore:
         with self._lock:
             data = self._load()
             prev = data["profiles"].get(prof_name)
-            if isinstance(prev, dict) and prev.get("api_key") and not clean_key and not api_key_env:
+            if (
+                isinstance(prev, dict)
+                and prev.get("api_key")
+                and not clean_key
+                and not api_key_env
+                and eff_auth != "none"
+            ):
                 # Preserve existing literal key when updating unrelated fields.
                 record["api_key"] = prev["api_key"]
                 record["api_key_env"] = prev.get("api_key_env") or _profile_key_env(prof_name)

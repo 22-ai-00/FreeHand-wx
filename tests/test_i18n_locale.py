@@ -487,9 +487,9 @@ def test_install_sh_bilingual_and_macos_apple_languages(tmp_path):
 
 
 def test_version_022_and_self_config_language_skill():
-    assert RAY_VERSION == "0.2.3"
+    assert RAY_VERSION == "0.2.4"
     assert __version__ == "0.1.6"
-    assert 'version = "0.2.3"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.2.4"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     skill = assistant_home.DEFAULT_STARTER_SKILLS["self-config"]
     assert 'assistant.json["language"]' in skill
     assert "/lang auto" in skill and "/lang zh" in skill and "/lang en" in skill

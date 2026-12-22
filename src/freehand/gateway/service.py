@@ -121,9 +121,27 @@ def _is_systemd_unavailable_error(text: str) -> bool:
     return bool(_SYSTEMD_UNAVAILABLE_RE.search(str(text or "")))
 
 
+_SYSTEMD_BOOT = (
+    "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+    "import runpy; mod = sys.argv.pop(1); "
+    "runpy.run_module(mod, run_name='__main__', alter_sys=True)"
+)
+
+
 def _default_argv(port: int | None = None) -> list[str]:
     base = ([sys.executable, "daemon", "run"] if getattr(sys, "frozen", False)
             else pylaunch.module_command("freehand", "daemon", "run"))
+    if port is not None and port > 0:
+        base += ["--port", str(int(port))]
+    return base
+
+
+def _default_systemd_argv(port: int | None = None) -> list[str]:
+    base = (
+        [sys.executable, "daemon", "run"]
+        if getattr(sys, "frozen", False)
+        else [sys.executable, "-c", _SYSTEMD_BOOT, "freehand", "daemon", "run"]
+    )
     if port is not None and port > 0:
         base += ["--port", str(int(port))]
     return base
@@ -232,9 +250,30 @@ def _base_env(
 
 
 def _systemd_quote(arg: str) -> str:
-    if not arg or any(ch in arg for ch in (" ", "\t", '"', "'", "\\", "$")):
-        return '"' + arg.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$") + '"'
+    if not arg or any(ch in arg for ch in (" ", "\t", "\n", "\r", '"', "'", "\\", "$", "%")):
+        escaped = (
+            arg.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("$", "$$")
+            .replace("%", "%%")
+        )
+        return f'"{escaped}"'
     return arg
+
+
+def _systemd_env_line(key: str, val: str) -> str | None:
+    if not key or "\r" in key or "\n" in key:
+        return None
+    escaped = (
+        val.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("%", "%%")
+    )
+    return f'Environment="{key}={escaped}"'
 
 
 def _default_runner(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
@@ -321,8 +360,13 @@ def render_systemd_unit(
     """Render a Linux systemd unit (`user` or `system` scope; never embeds secrets or proxies)."""
     resolved_scope = resolve_linux_scope(scope)
     unit_base, _unit_name = _normalize_systemd_unit_name(service_name)
-    argv = list(freehand_argv or _default_argv(port))
-    workdir = str((cwd or assistant_home.workspace_dir()).resolve())
+    argv = list(freehand_argv or _default_systemd_argv(port))
+    workdir = (
+        str((cwd or assistant_home.workspace_dir()).resolve())
+        .replace("%", "%%")
+        .replace("\r", "")
+        .replace("\n", "")
+    )
     exec_start = " ".join(_systemd_quote(part) for part in argv)
     env_map = _base_env(
         env,
@@ -330,10 +374,7 @@ def render_systemd_unit(
         platform="linux",
         include_home=(resolved_scope == "system"),
     )
-    env_lines = [
-        f'Environment="{k}={v.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"'
-        for k, v in env_map.items()
-    ]
+    env_lines = [line for k, v in env_map.items() if (line := _systemd_env_line(k, v))]
     service_lines = [
         "[Service]",
         "Type=simple",
@@ -352,11 +393,17 @@ def render_systemd_unit(
         "RestartSec=3",
     ])
     wanted_by = "multi-user.target" if resolved_scope == "system" else "default.target"
-    lines = [
+    unit_lines = [
         "[Unit]",
         f"Description=FreeHand persistent gateway daemon ({unit_base})",
-        "After=network-online.target",
-        "Wants=network-online.target",
+    ]
+    if resolved_scope == "system":
+        unit_lines.extend([
+            "After=network-online.target",
+            "Wants=network-online.target",
+        ])
+    lines = [
+        *unit_lines,
         "",
         *service_lines,
         "",
