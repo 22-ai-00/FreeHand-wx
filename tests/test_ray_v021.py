@@ -74,10 +74,11 @@ def _start_hub_with_feishu(tmp_path: Path):
         sent_msgs.append((cid, msg_type, content))
         return f"om_msg_{len(sent_msgs)}"
 
-    feishu = FeishuAdapter({"app_id": "fake_id", "app_secret": "fake_sec", "bot_open_id": "ou_bot"})
+    feishu = FeishuAdapter(
+        {"app_id": "fake_id", "app_secret": "fake_sec", "bot_open_id": "ou_bot"},
+        channel=SimpleNamespace(),
+    )
     feishu._deliver_raw = _deliver_raw
-    feishu._ensure_client = lambda: SimpleNamespace()
-    feishu._load_lark = lambda: SimpleNamespace()
 
     local = LocalAdapter()
     httpd, hub = server.make_server(tmp_path, 0, persistent=True)
@@ -606,7 +607,7 @@ def test_ray_v021_version_and_help_docs(tmp_path):
     httpd, hub, local, _feishu, _store, base, _cards, _msgs = _start_hub_with_feishu(tmp_path)
     try:
         st, hl = _hub_req(base, hub.token, "/api/health")
-        assert st == 200 and hl["ray_version"] == "0.2.7" and hl["version"] == __version__
+        assert st == 200 and hl["ray_version"] == "0.2.8" and hl["version"] == __version__
 
         h1 = local.submit({"text": "/help", "chat_id": "dm-h", "sender_id": "owner-1"}, wait=True, timeout=10)
         assert "/secret [provider [name]|key <name>|channel <name>|env [VAR]]" in h1["outbox"][-1]["text"]
@@ -618,9 +619,9 @@ def test_ray_v021_version_and_help_docs(tmp_path):
         httpd.shutdown()
         httpd.server_close()
 
-    assert RAY_VERSION == "0.2.7"
+    assert RAY_VERSION == "0.2.8"
     assert __version__ == "0.1.6"
-    assert 'version = "0.2.7"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.2.8"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     doc = (REPO_ROOT / "docs" / "ray-assistant.md").read_text(encoding="utf-8")
     assert "secrets.env" in readme and "[secret-card-saved]" in readme

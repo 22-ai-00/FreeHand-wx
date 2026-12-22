@@ -1,14 +1,12 @@
-"""Feishu / Lark WebSocket long-connection adapter (optional `lark-oapi` dependency).
+"""Feishu / Lark adapter built on the official `lark-channel-sdk` package.
 
-Zero public IP required. All event parsing helpers are pure Python so they are unit-testable
-without installing `lark-oapi`; the SDK is imported lazily only when starting the adapter.
+Zero public IP required. Card JSON 2.0 builders live in `freehand.gateway.feishu_card`,
+and pure parsing helpers remain testable offline without network access.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
-import io
 import json
 import logging
 import mimetypes
@@ -18,71 +16,87 @@ import secrets
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import net
+from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
-from freehand.gateway.base import ReconnectLoop
-from freehand.gateway.chunking import _update_fence, chunk_markdown, detect_table_end, split_table_row
+from freehand.gateway.chunking import chunk_markdown
+from freehand.gateway.feishu_card import (
+    CHANNEL_SECRET_FIELDS,
+    DEFAULT_MAX_IMAGES,
+    MAX_IMAGE_BYTES,
+    MAX_MESSAGE_CHARS,
+    MAX_NATIVE_TABLES,
+    MAX_TABLE_COLUMNS,
+    STREAM_ELEMENT_ID,
+    build_collapsible_process_panel,
+    build_final_turn_card,
+    build_live_patch_card,
+    build_live_progress_markdown,
+    build_markdown_card as _card_build_markdown_card,
+    build_safe_markdown_card as _card_build_safe_markdown_card,
+    build_secret_input_card,
+    build_secret_result_card,
+    build_streaming_card_spec,
+    clean_card_summary,
+    collect_local_image_paths,
+    format_elapsed,
+    format_turn_footer,
+    has_markdown_formatting,
+    normalize_secret_kind,
+)
 from freehand.gateway.security import resolve_secret
 from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
 from freehand.runtime import osutil
 
 logger = logging.getLogger(__name__)
 
-MAX_MESSAGE_CHARS = 3800
-MAX_NATIVE_TABLES = 5
-MAX_TABLE_COLUMNS = 50
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
-DEFAULT_MAX_IMAGES = 12
 SECRET_NONCE_MAX = 64
 SECRET_NONCE_TTL_S = 15 * 60.0
 SECRET_CARD_KINDS = ("provider", "provider_key", "channel", "env")
-CHANNEL_SECRET_FIELDS: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
-    "telegram": (("bot_token", "Bot Token", True, "输入 Telegram Bot Token"),),
-    "discord": (("bot_token", "Bot Token", True, "输入 Discord Bot Token"),),
-    "feishu": (
-        ("app_id", "App ID", False, "cli_..."),
-        ("app_secret", "App Secret", True, "输入 Feishu App Secret"),
-    ),
-    "slack": (
-        ("app_token", "App Token (xapp-)", True, "xapp-..."),
-        ("bot_token", "Bot Token (xoxb-)", True, "xoxb-..."),
-    ),
-    "dingtalk": (
-        ("client_id", "Client ID", False, "输入 Client ID"),
-        ("client_secret", "Client Secret", True, "输入 Client Secret"),
-    ),
-    "email": (
-        ("imap_host", "IMAP Host", False, "imap.example.com"),
-        ("smtp_host", "SMTP Host", False, "smtp.example.com"),
-        ("address", "Email Address", False, "bot@example.com"),
-        ("password", "Email Password", True, "输入邮箱密码/授权码"),
-    ),
-}
-_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _MENTION_RE = re.compile(r"@_user_\d+\s*")
-_WS_LOOP_LOCK = threading.Lock()
-_MARKDOWN_RE = re.compile(
-    r"(```|~~~|`[^`\n]+`|^\s{0,3}#{1,6}\s+|^\s*(?:[-*+]|\d+\.)\s+"
-    r"|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?://|!\[[^\]\n]*\]\([^)\n]+\)|^\s*>\s+)",
-    re.MULTILINE,
+_REACTION_CACHE_MAX = 512
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_CARDKIT_PERMISSION_CODES = frozenset({99991672, 99991679, 99991680, 99991681, 230003, 230010})
+_CARDKIT_AUTH_URL_RE = re.compile(r"https://open\.(?:feishu\.cn|larksuite\.com)/app/[^\s\"'<>)\]}]+")
+_CARDKIT_SCOPES_QUERY = "cardkit:card:write,cardkit:card"
+_CARDKIT_PERMISSION_TOKENS = (
+    "99991672",
+    "99991679",
+    "99991680",
+    "99991681",
+    "permission",
+    "scope",
+    "cardkit",
+    "access denied",
+    "forbidden",
 )
-_FEISHU_IMG_KEY_RE = re.compile(r"^img_v\d+_[A-Za-z0-9_-]+$")
-_ATX_HEADING_RE = re.compile(r"^[ ]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
-_HR_RE = re.compile(r"^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
-_IMAGE_TITLE_RE = re.compile(r'^(.*?)\s+(?:"[^"]*"|\'[^\']*\')$')
-_BR_RE = re.compile(r"(?i)<br\s*/?>")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
-_BOLD_STRIKE_RE = re.compile(r"(\*\*|__|~~)(.+?)\1")
-_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
-_ITALIC_UNDER_RE = re.compile(r"(?<!_)_([^_\n]+)_(?!_)")
+
+
+def build_safe_markdown_card(text: str) -> dict[str, Any]:
+    """Build a safe schema 2.0 single-markdown card honoring module-level MAX_IMAGE_BYTES."""
+    return _card_build_safe_markdown_card(text, max_image_bytes=MAX_IMAGE_BYTES)
+
+
+def build_markdown_card(
+    text: str,
+    *,
+    image_uploader: Callable[[bytes], str | None] | None = None,
+    resolve_dirs: Sequence[Path | str] | None = None,
+    max_images: int = DEFAULT_MAX_IMAGES,
+    safe_degraded: bool = False,
+) -> dict[str, Any]:
+    """Convert Markdown into a Feishu Card JSON 2.0 payload honoring module-level MAX_IMAGE_BYTES."""
+    return _card_build_markdown_card(
+        text,
+        image_uploader=image_uploader,
+        resolve_dirs=resolve_dirs,
+        max_images=max_images,
+        safe_degraded=safe_degraded,
+        max_image_bytes=MAX_IMAGE_BYTES,
+    )
 
 
 def transcribe_audio_file(
@@ -124,767 +138,8 @@ def transcribe_audio_file(
     return (proc.stdout or "").strip()
 
 
-def has_markdown_formatting(text: str) -> bool:
-    """True when *text* uses Markdown syntax that benefits from Feishu interactive card rendering."""
-    if not text:
-        return False
-    if _MARKDOWN_RE.search(text):
-        return True
-    lines = text.split("\n")
-    fence: tuple[str, int, str] | None = None
-    for idx, line in enumerate(lines):
-        if fence is None and detect_table_end(lines, idx) is not None:
-            return True
-        fence = _update_fence(line, fence)
-    return False
-
-
-def _iter_markdown_images(text: str) -> list[tuple[int, int, str, str]]:
-    """Return `(start, end, alt, target)` for Markdown images outside inline backtick code spans."""
-    results: list[tuple[int, int, str, str]] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "`":
-            run = 1
-            while i + run < n and text[i + run] == "`":
-                run += 1
-            pos = i + run
-            close_at = -1
-            while pos < n:
-                if text[pos] == "`":
-                    c_run = 1
-                    while pos + c_run < n and text[pos + c_run] == "`":
-                        c_run += 1
-                    if c_run == run:
-                        close_at = pos
-                        break
-                    pos += c_run
-                else:
-                    pos += 1
-            i = (close_at + run) if close_at != -1 else (i + run)
-            continue
-        if ch == "!" and i + 1 < n and text[i + 1] == "[":
-            alt_start = i + 2
-            j = alt_start
-            close_bracket = -1
-            while j < n and text[j] != "\n":
-                if text[j] == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if text[j] == "]":
-                    close_bracket = j
-                    break
-                j += 1
-            if close_bracket != -1 and close_bracket + 1 < n and text[close_bracket + 1] == "(":
-                alt = text[alt_start:close_bracket]
-                pos = close_bracket + 2
-                while pos < n and text[pos] in (" ", "\t"):
-                    pos += 1
-                if pos < n and text[pos] == "<":
-                    gt = text.find(">", pos + 1)
-                    nl = text.find("\n", pos + 1)
-                    if gt != -1 and (nl == -1 or gt < nl):
-                        target = text[pos + 1 : gt].strip()
-                        after = gt + 1
-                        while after < n and text[after] in (" ", "\t"):
-                            after += 1
-                        if after < n and text[after] in ('"', "'"):
-                            quote = text[after]
-                            q_end = text.find(quote, after + 1)
-                            q_nl = text.find("\n", after + 1)
-                            if q_end != -1 and (q_nl == -1 or q_end < q_nl):
-                                after = q_end + 1
-                                while after < n and text[after] in (" ", "\t"):
-                                    after += 1
-                        if after < n and text[after] == ")":
-                            results.append((i, after + 1, alt, target))
-                            i = after + 1
-                            continue
-                else:
-                    k = pos
-                    depth = 0
-                    close_paren = -1
-                    while k < n and text[k] != "\n":
-                        if text[k] == "(":
-                            depth += 1
-                        elif text[k] == ")":
-                            if depth == 0:
-                                close_paren = k
-                                break
-                            depth -= 1
-                        k += 1
-                    if close_paren != -1:
-                        raw_dest = text[pos:close_paren].strip()
-                        title_match = _IMAGE_TITLE_RE.match(raw_dest)
-                        target = title_match.group(1).strip() if title_match else raw_dest
-                        results.append((i, close_paren + 1, alt, target))
-                        i = close_paren + 1
-                        continue
-        i += 1
-    return results
-
-
-def _strip_markdown_plain(text: str, *, strip_images: bool = False) -> str:
-    """Strip common inline Markdown syntax to produce crisp plain text for headers and titles."""
-    imgs = _iter_markdown_images(text)
-    if imgs:
-        parts: list[str] = []
-        cursor = 0
-        for start, end, alt, _ in imgs:
-            parts.append(text[cursor:start])
-            if not strip_images:
-                parts.append(alt)
-            cursor = end
-        parts.append(text[cursor:])
-        cleaned = "".join(parts)
-    else:
-        cleaned = text
-    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
-    cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
-    cleaned = _BOLD_STRIKE_RE.sub(r"\2", cleaned)
-    cleaned = _ITALIC_STAR_RE.sub(r"\1", cleaned)
-    cleaned = _ITALIC_UNDER_RE.sub(r"\1", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
-
-
-def _resolve_local_image(target: str, resolve_dirs: Sequence[Path]) -> Path | None:
-    """Resolve a local image path safely, enforcing extension, regular-file, and size limits."""
-    raw = (target or "").strip()
-    if not raw:
-        return None
-    parsed = urllib.parse.urlparse(raw)
-    scheme = parsed.scheme.lower()
-    if scheme == "file":
-        if parsed.netloc not in ("", "localhost"):
-            return None
-        path_str = urllib.parse.unquote(parsed.path)
-    elif scheme and len(scheme) > 1:
-        return None
-    else:
-        path_str = raw
-    if not path_str:
-        return None
-    try:
-        candidate = Path(path_str).expanduser()
-        resolved: Path | None = None
-        if candidate.is_absolute():
-            cand = candidate.resolve()
-            if cand.is_file():
-                resolved = cand
-        else:
-            for base_dir in resolve_dirs:
-                base = Path(base_dir).expanduser().resolve()
-                cand = (base / candidate).resolve()
-                if cand.is_relative_to(base) and cand.is_file():
-                    resolved = cand
-                    break
-        if resolved is None:
-            return None
-        if resolved.suffix.lower() not in _IMAGE_EXTENSIONS:
-            return None
-        size = resolved.stat().st_size
-        if size <= 0 or size > MAX_IMAGE_BYTES:
-            return None
-        return resolved
-    except (OSError, ValueError):
-        return None
-
-
-def _fallback_image_label(alt: str, target: str) -> str:
-    """Derive a path-free display label for missing or non-uploadable image targets."""
-    clean_alt = (alt or "").strip()
-    if clean_alt:
-        return clean_alt
-    raw = (target or "").strip()
-    if not raw:
-        return ""
-    parsed = urllib.parse.urlparse(raw)
-    path_part = urllib.parse.unquote(parsed.path if parsed.scheme else raw)
-    path_part = path_part.split("#", 1)[0].split("?", 1)[0]
-    name = path_part.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip()
-    if name in ("", ".", ".."):
-        return ""
-    return name
-
-
-def _sanitized_image_text(label: str) -> str:
-    return f"[图片: {label}]" if label else "[图片]"
-
-
-def _make_img_element(img_key: str, alt: str, title: str) -> dict[str, Any]:
-    elem: dict[str, Any] = {
-        "tag": "img",
-        "img_key": img_key,
-        "alt": {"tag": "plain_text", "content": alt or title or "image"},
-        "mode": "fit_horizontal",
-        "preview": True,
-    }
-    if title:
-        elem["title"] = {"tag": "plain_text", "content": title}
-    return elem
-
-
-def _format_table_as_bullets(plain_headers: list[str], processed_rows: list[list[str]]) -> list[str]:
-    """Convert a parsed table into readable pipe-free Markdown bullet lines."""
-    bullets: list[str] = []
-    if not processed_rows:
-        labels = [f"**{h}**" for h in plain_headers if h]
-        if labels:
-            bullets.append("- " + " · ".join(labels))
-        return bullets
-    for row in processed_rows:
-        parts: list[str] = []
-        for idx, value in enumerate(row):
-            cell = value.replace("\n", " / ").strip()
-            if not cell:
-                continue
-            header = plain_headers[idx] if idx < len(plain_headers) else ""
-            parts.append(f"**{header}**: {cell}" if header else cell)
-        if parts:
-            bullets.append("- " + " · ".join(parts))
-    return bullets
-
-
-def build_safe_markdown_card(text: str) -> dict[str, Any]:
-    """Build a guaranteed-safe schema 2.0 single-markdown card (tables as bullets, images sanitized)."""
-    return build_markdown_card(text, safe_degraded=True)
-
-
-def build_markdown_card(
-    text: str,
-    *,
-    image_uploader: Callable[[bytes], str | None] | None = None,
-    resolve_dirs: Sequence[Path | str] | None = None,
-    max_images: int = DEFAULT_MAX_IMAGES,
-    safe_degraded: bool = False,
-) -> dict[str, Any]:
-    """Convert Markdown into a Feishu Card JSON 2.0 payload with native tables, images, headings, and rules."""
-    norm_dirs = [Path(d) for d in (resolve_dirs or ())]
-    upload_cache: dict[str, str | None] = {}
-    emitted_img_keys: set[str] = set()
-    max_images_cap = max(0, int(max_images))
-    images_emitted = 0
-    native_tables = 0
-    elements: list[dict[str, Any]] = []
-    md_buf: list[str] = []
-
-    def flush_md() -> None:
-        if not md_buf:
-            return
-        body = "\n".join(md_buf).strip("\n")
-        md_buf.clear()
-        if body.strip():
-            elements.append({"tag": "markdown", "content": body})
-
-    def resolve_or_upload(alt: str, target: str, *, allow_upload: bool) -> tuple[str, str | None, str]:
-        dest = (target or "").strip()
-        if dest.startswith(("http://", "https://")):
-            return ("remote_url", None, alt.strip() or "图片")
-        if safe_degraded:
-            return ("sanitized", None, _fallback_image_label(alt, dest))
-        if _FEISHU_IMG_KEY_RE.match(dest):
-            return ("img_key", dest, alt.strip() or dest)
-        resolved = _resolve_local_image(dest, norm_dirs) if image_uploader is not None else None
-        if resolved is not None and image_uploader is not None:
-            cache_key = str(resolved)
-            if cache_key in upload_cache:
-                cached = upload_cache[cache_key]
-                if cached:
-                    return ("img_key", cached, alt.strip() or resolved.name)
-                return ("sanitized", None, _fallback_image_label(alt, dest))
-            if allow_upload:
-                try:
-                    data = resolved.read_bytes()
-                    raw_key = image_uploader(data)
-                    clean_key = str(raw_key).strip() if raw_key else None
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Feishu local image upload failed: %s", type(exc).__name__)
-                    clean_key = None
-                upload_cache[cache_key] = clean_key
-                if clean_key:
-                    return ("img_key", clean_key, alt.strip() or resolved.name)
-        return ("sanitized", None, _fallback_image_label(alt, dest))
-
-    def rewrite_inline_images(
-        line: str,
-        *,
-        row_label: str = "",
-        queued: list[tuple[str, str, str]] | None = None,
-    ) -> str:
-        imgs = _iter_markdown_images(line)
-        if not imgs:
-            return line
-        parts: list[str] = []
-        cursor = 0
-        for start, end, alt, target in imgs:
-            parts.append(line[cursor:start])
-            pending_count = len(queued) if queued is not None else 0
-            can_queue = (images_emitted + pending_count) < max_images_cap
-            kind, img_key, label = resolve_or_upload(alt, target, allow_upload=can_queue)
-            if kind == "img_key" and img_key:
-                parts.append(f"🖼️ {label}" if label else "🖼️")
-                if queued is not None and img_key not in emitted_img_keys and can_queue:
-                    if row_label and label and row_label != label:
-                        title = f"{row_label} · {label}"
-                    else:
-                        title = row_label or label
-                    emitted_img_keys.add(img_key)
-                    queued.append((img_key, label, title))
-            elif kind == "remote_url":
-                parts.append(f"[{label}]({target.strip()})")
-            else:
-                parts.append(_sanitized_image_text(label))
-            cursor = end
-        parts.append(line[cursor:])
-        return "".join(parts)
-
-    lines = (text or "").split("\n")
-    fence: tuple[str, int, str] | None = None
-    i = 0
-    total = len(lines)
-    while i < total:
-        line = lines[i]
-        if fence is not None:
-            md_buf.append(line)
-            fence = _update_fence(line, fence)
-            i += 1
-            continue
-        next_fence = _update_fence(line, None)
-        if next_fence is not None:
-            md_buf.append(line)
-            fence = next_fence
-            i += 1
-            continue
-
-        table = detect_table_end(lines, i)
-        if table is not None:
-            header_cells, aligns, end = table
-            col_count = len(header_cells)
-            plain_headers = [_strip_markdown_plain(h) for h in header_cells]
-            use_native = (
-                (not safe_degraded)
-                and native_tables < MAX_NATIVE_TABLES
-                and col_count <= MAX_TABLE_COLUMNS
-            )
-            queued_table_imgs: list[tuple[str, str, str]] = []
-            processed_rows: list[list[str]] = []
-            for row_idx in range(i + 2, end):
-                raw_cells = split_table_row(lines[row_idx]) or []
-                norm_cells = (raw_cells + [""] * col_count)[:col_count]
-                row_label = _strip_markdown_plain(norm_cells[0], strip_images=True)
-                out_cells: list[str] = []
-                for cell in norm_cells:
-                    cell_text = _BR_RE.sub("\n", cell)
-                    out_cells.append(
-                        rewrite_inline_images(cell_text, row_label=row_label, queued=queued_table_imgs)
-                    )
-                processed_rows.append(out_cells)
-
-            if use_native:
-                flush_md()
-                elements.append({
-                    "tag": "table",
-                    "page_size": min(10, max(1, len(processed_rows))),
-                    "row_height": "auto",
-                    "header_style": {
-                        "text_size": "normal",
-                        "background_style": "grey",
-                        "text_color": "default",
-                        "bold": True,
-                        "lines": 2,
-                    },
-                    "columns": [
-                        {
-                            "name": f"col_{idx}",
-                            "display_name": plain_headers[idx] or f"Col {idx + 1}",
-                            "data_type": "lark_md",
-                            "horizontal_align": aligns[idx],
-                            "vertical_align": "top",
-                            "width": "auto",
-                        }
-                        for idx in range(col_count)
-                    ],
-                    "rows": [
-                        {f"col_{idx}": row_vals[idx] for idx in range(col_count)}
-                        for row_vals in processed_rows
-                    ],
-                })
-                native_tables += 1
-            else:
-                md_buf.extend(_format_table_as_bullets(plain_headers, processed_rows))
-                if not safe_degraded and queued_table_imgs:
-                    flush_md()
-
-            for img_key, alt_text, title in queued_table_imgs:
-                elements.append(_make_img_element(img_key, alt_text, title))
-                images_emitted += 1
-            i = end
-            continue
-
-        if not safe_degraded and _HR_RE.match(line):
-            flush_md()
-            elements.append({"tag": "hr"})
-            i += 1
-            continue
-
-        if not safe_degraded:
-            heading_match = _ATX_HEADING_RE.match(line)
-            if heading_match:
-                level = len(heading_match.group(1))
-                if level <= 4:
-                    clean_heading = rewrite_inline_images(heading_match.group(2).strip(), queued=None)
-                    if not (
-                        clean_heading.startswith("**")
-                        and clean_heading.endswith("**")
-                        and len(clean_heading) > 4
-                    ):
-                        clean_heading = f"**{clean_heading}**"
-                    flush_md()
-                    elements.append({
-                        "tag": "markdown",
-                        "content": clean_heading,
-                        "text_size": f"heading-{level}",
-                    })
-                    i += 1
-                    continue
-
-        imgs = _iter_markdown_images(line)
-        if not imgs:
-            md_buf.append(line)
-            i += 1
-            continue
-
-        if (
-            not safe_degraded
-            and len(imgs) == 1
-            and line[: imgs[0][0]].strip() == ""
-            and line[imgs[0][1] :].strip() == ""
-        ):
-            _, _, alt, target = imgs[0]
-            kind, img_key, label = resolve_or_upload(alt, target, allow_upload=images_emitted < max_images_cap)
-            if kind == "img_key" and img_key:
-                if img_key not in emitted_img_keys and images_emitted < max_images_cap:
-                    flush_md()
-                    emitted_img_keys.add(img_key)
-                    elements.append(_make_img_element(img_key, label, label))
-                    images_emitted += 1
-                else:
-                    md_buf.append(f"🖼️ {label}" if label else "🖼️")
-            elif kind == "remote_url":
-                md_buf.append(f"[{label}]({target.strip()})")
-            else:
-                md_buf.append(_sanitized_image_text(label))
-            i += 1
-            continue
-
-        queued_inline: list[tuple[str, str, str]] = []
-        md_buf.append(rewrite_inline_images(line, queued=queued_inline))
-        if queued_inline:
-            flush_md()
-            for img_key, alt_text, title in queued_inline:
-                elements.append(_make_img_element(img_key, alt_text, title))
-                images_emitted += 1
-        i += 1
-
-    if safe_degraded:
-        content = "\n".join(md_buf).strip("\n") or (text or "")
-        elements = [{"tag": "markdown", "content": content}]
-    else:
-        flush_md()
-        if not elements:
-            elements = [{"tag": "markdown", "content": text}]
-
-    return {
-        "schema": "2.0",
-        "config": {"wide_screen_mode": True},
-        "body": {"elements": elements},
-    }
-
-
-def normalize_secret_kind(raw: str) -> str:
-    """Normalize secret card scope aliases to provider | provider_key | channel | env."""
-    key = str(raw or "").strip().lower().replace("-", "_")
-    if key == "provider":
-        return "provider"
-    if key in ("provider_key", "key"):
-        return "provider_key"
-    if key == "channel":
-        return "channel"
-    if key in ("env", "secret", "env_var", "secret_env"):
-        return "env"
-    raise ValueError(
-        f"Unsupported secret card kind {raw!r}; expected provider, provider-key, channel, or env."
-    )
-
-
-def _input_element(
-    *,
-    name: str,
-    label: str,
-    placeholder: str,
-    input_type: str = "text",
-    required: bool = False,
-    default_value: str = "",
-) -> dict[str, Any]:
-    elem: dict[str, Any] = {
-        "tag": "input",
-        "name": name,
-        "input_type": input_type,
-        "required": bool(required),
-        "width": "fill",
-        "label": {"tag": "plain_text", "content": label},
-        "placeholder": {"tag": "plain_text", "content": placeholder},
-    }
-    if input_type == "password":
-        elem["show_icon"] = True
-    elif default_value:
-        elem["default_value"] = default_value
-    return elem
-
-
-def _channel_secret_fields(channel: str, *, lang: str) -> tuple[tuple[str, str, bool, str], ...]:
-    if lang != "zh":
-        en_map: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
-            "telegram": (("bot_token", "Bot Token", True, "Enter Telegram Bot Token"),),
-            "discord": (("bot_token", "Bot Token", True, "Enter Discord Bot Token"),),
-            "feishu": (
-                ("app_id", "App ID", False, "cli_..."),
-                ("app_secret", "App Secret", True, "Enter Feishu App Secret"),
-            ),
-            "slack": (
-                ("app_token", "App Token (xapp-)", True, "xapp-..."),
-                ("bot_token", "Bot Token (xoxb-)", True, "xoxb-..."),
-            ),
-            "dingtalk": (
-                ("client_id", "Client ID", False, "Enter Client ID"),
-                ("client_secret", "Client Secret", True, "Enter Client Secret"),
-            ),
-            "email": (
-                ("imap_host", "IMAP Host", False, "imap.example.com"),
-                ("smtp_host", "SMTP Host", False, "smtp.example.com"),
-                ("address", "Email Address", False, "bot@example.com"),
-                ("password", "Email Password", True, "Enter email password or app token"),
-            ),
-        }
-        return en_map[channel]
-    return CHANNEL_SECRET_FIELDS[channel]
-
-
-def build_secret_input_card(
-    *,
-    nonce: str,
-    kind: str,
-    target: str = "",
-    defaults: dict[str, str] | None = None,
-    note: str = "",
-    lang: str | None = None,
-    home: Path | None = None,
-) -> dict[str, Any]:
-    """Build a Feishu Card JSON 2.0 password-masked form for secure credential entry."""
-    norm_kind = normalize_secret_kind(kind)
-    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(home)
-    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=eff_lang)
-    prefill = {str(k): str(v) for k, v in (defaults or {}).items() if v is not None}
-    form_elements: list[dict[str, Any]] = []
-
-    if norm_kind == "provider":
-        title = (
-            t(f"安全配置模型：{target}", f"Configure Model: {target}")
-            if target
-            else t("安全配置模型 / Provider", "Configure Model / Provider")
-        )
-        subtitle = t(
-            "密文直写 ~/.ray-fh/providers.json (0600)",
-            "Writes encrypted input to ~/.ray-fh/providers.json (0600)",
-        )
-        form_elements.extend([
-            _input_element(
-                name="profile_name",
-                label=t("Profile 名称", "Profile Name"),
-                placeholder=t("例如 deepseek-flash", "e.g. deepseek-flash"),
-                required=True,
-                default_value=target or prefill.get("profile_name", ""),
-            ),
-            _input_element(
-                name="base_url",
-                label=t("API Base URL（更新已有配置可留空）", "API Base URL (optional when updating)"),
-                placeholder="https://api.example.com/v1",
-                required=False,
-                default_value=prefill.get("base_url", ""),
-            ),
-            _input_element(
-                name="model",
-                label=t("默认模型名（可选）", "Default Model (optional)"),
-                placeholder="deepseek-chat",
-                required=False,
-                default_value=prefill.get("model", ""),
-            ),
-            _input_element(
-                name="api_key",
-                label=t("API Key（密文）", "API Key (masked)"),
-                placeholder="sk-...",
-                input_type="password",
-                required=True,
-            ),
-            {
-                "tag": "select_static",
-                "name": "activate",
-                "placeholder": {
-                    "tag": "plain_text",
-                    "content": t("保存后设为当前主模型", "Set as active primary model"),
-                },
-                "initial_option": "true",
-                "options": [
-                    {
-                        "text": {
-                            "tag": "plain_text",
-                            "content": t("保存并立即设为当前主模型", "Save and activate as primary"),
-                        },
-                        "value": "true",
-                    },
-                    {
-                        "text": {
-                            "tag": "plain_text",
-                            "content": t("仅保存，暂不切换主模型", "Save only, keep current primary"),
-                        },
-                        "value": "false",
-                    },
-                ],
-                "width": "fill",
-            },
-        ])
-    elif norm_kind == "provider_key":
-        title = t(f"更新密钥：{target}", f"Rotate API Key: {target}")
-        subtitle = t(
-            "仅轮换 API Key，直写 0600 providers.json",
-            "Rotate API key directly into 0600 providers.json",
-        )
-        form_elements.append(
-            _input_element(
-                name="api_key",
-                label=t("新 API Key（密文）", "New API Key (masked)"),
-                placeholder="sk-...",
-                input_type="password",
-                required=True,
-            )
-        )
-    elif norm_kind == "env":
-        title = (
-            t(f"安全保存环境变量：{target}", f"Save Env Secret: {target}")
-            if target
-            else t("安全保存环境变量 / 凭据", "Save Env Secret / Credential")
-        )
-        subtitle = t(
-            "密文直写 ~/.ray-fh/secrets.env (0600) 并立即注入运行环境",
-            "Writes to ~/.ray-fh/secrets.env (0600) and injects into live env",
-        )
-        form_elements.extend([
-            _input_element(
-                name="key_name",
-                label=t("环境变量名", "Environment Variable"),
-                placeholder="OPENAI_API_KEY / NOTION_TOKEN",
-                required=True,
-                default_value=target or prefill.get("key_name", ""),
-            ),
-            _input_element(
-                name="secret_value",
-                label=t("密钥值（密文）", "Secret Value (masked)"),
-                placeholder=t("输入 API Key / Token / 密码", "Enter API key / token / password"),
-                input_type="password",
-                required=True,
-            ),
-        ])
-    else:
-        chan = str(target or "").strip().lower()
-        if chan not in CHANNEL_SECRET_FIELDS:
-            choices = ", ".join(sorted(CHANNEL_SECRET_FIELDS))
-            raise ValueError(f"Unsupported channel {target!r}; expected one of: {choices}.")
-        title = t(f"安全配置通道：{chan}", f"Configure Channel: {chan}")
-        subtitle = t(
-            "密文直写 ~/.ray-fh/channels.json (0600) 并热重载",
-            "Writes to ~/.ray-fh/channels.json (0600) and hot-reloads",
-        )
-        fields = _channel_secret_fields(chan, lang=eff_lang)
-        single_secret = sum(1 for _n, _l, is_sec, _p in fields if is_sec) == 1
-        for fname, label, is_sec, placeholder in fields:
-            form_elements.append(
-                _input_element(
-                    name=fname,
-                    label=label,
-                    placeholder=placeholder,
-                    input_type="password" if is_sec else "text",
-                    required=bool(is_sec and single_secret),
-                    default_value="" if is_sec else prefill.get(fname, ""),
-                )
-            )
-
-    submit_val = {"ray_action": "secret_submit", "nonce": nonce, "kind": norm_kind, "target": target}
-    cancel_val = {"ray_action": "secret_cancel", "nonce": nonce, "kind": norm_kind, "target": target}
-    form_elements.append({
-        "tag": "button",
-        "name": "secret_submit_btn",
-        "text": {"tag": "plain_text", "content": t("🔒 安全保存", "🔒 Save Securely")},
-        "type": "primary",
-        "action_type": "form_submit",
-        "form_action_type": "submit",
-        "value": submit_val,
-        "behaviors": [{"type": "callback", "value": submit_val}],
-    })
-
-    intro_lines = []
-    if note.strip():
-        intro_lines.append(note.strip())
-    intro_lines.append(t(
-        "🔒 密文输入直写本机 `0600` 配置，不进入聊天记录、记忆库与模型上下文；卡片 15 分钟内单次有效。",
-        "🔒 Masked input writes directly to local `0600` config and never enters chat, memory, "
-        "or model context. Single-use nonce expires in 15 minutes.",
-    ))
-
-    return {
-        "schema": "2.0",
-        "config": {"wide_screen_mode": True, "update_multi": True},
-        "header": {
-            "template": "blue",
-            "title": {"tag": "plain_text", "content": title},
-            "subtitle": {"tag": "plain_text", "content": subtitle},
-        },
-        "body": {
-            "elements": [
-                {"tag": "markdown", "content": "\n".join(intro_lines)},
-                {"tag": "form", "name": "ray_secret_form", "elements": form_elements},
-                {
-                    "tag": "button",
-                    "name": "secret_cancel_btn",
-                    "text": {"tag": "plain_text", "content": t("取消", "Cancel")},
-                    "type": "default",
-                    "value": cancel_val,
-                    "behaviors": [{"type": "callback", "value": cancel_val}],
-                },
-            ]
-        },
-    }
-
-
-def build_secret_result_card(title: str, lines: Sequence[str], *, template: str = "green") -> dict[str, Any]:
-    """Build a form-free Card JSON 2.0 replacement payload so submitted inputs are destroyed."""
-    body_text = "\n".join(str(ln) for ln in lines if str(ln).strip())
-    return {
-        "schema": "2.0",
-        "config": {"wide_screen_mode": True, "update_multi": True},
-        "header": {
-            "template": template,
-            "title": {"tag": "plain_text", "content": title},
-        },
-        "body": {
-            "elements": [{"tag": "markdown", "content": body_text}],
-        },
-    }
-
-
 class FeishuApiError(RuntimeError):
-    """Raised when a Feishu Open Platform HTTP or WebSocket negotiation call fails."""
+    """Raised when a Feishu Open Platform call fails."""
 
     def __init__(self, msg: str, *, code: int | None = None) -> None:
         super().__init__(msg)
@@ -905,6 +160,56 @@ def _format_ws_error(exc: Exception) -> str:
     if code in (10003, 10014, 10200, 1000040350, 1000040351) or "app_secret" in low or "invalid app" in low:
         return f"{detail} — check FEISHU_APP_ID / FEISHU_APP_SECRET and app activation status."
     return detail
+
+
+def _is_cardkit_permission_error(exc: BaseException) -> bool:
+    """Detect missing Feishu CardKit permissions/scopes from SDK errors or raw codes."""
+    code = getattr(exc, "code", None)
+    code_val = str(getattr(code, "value", code) or "").lower()
+    if code_val == "permission_denied":
+        return True
+    raw_code = getattr(exc, "raw_code", None)
+    ctx = getattr(exc, "context", None)
+    for candidate in (code, raw_code, ctx.get("code") if isinstance(ctx, dict) else None):
+        try:
+            if candidate is not None and int(candidate) in _CARDKIT_PERMISSION_CODES:
+                return True
+        except (TypeError, ValueError):
+            pass
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _CARDKIT_PERMISSION_TOKENS)
+
+
+def _resolve_cardkit_auth_url(exc: BaseException, *, app_id: str, domain: str) -> str:
+    """Extract Feishu's console auth URL from *exc* or synthesize the direct CardKit scope-grant URL."""
+    match = _CARDKIT_AUTH_URL_RE.search(str(exc or ""))
+    if match:
+        return match.group(0).rstrip(".,;:")
+    clean_app = str(app_id or "").strip()
+    if not clean_app:
+        return ""
+    host = "open.larksuite.com" if str(domain or "").lower() == "lark" else "open.feishu.cn"
+    return f"https://{host}/app/{clean_app}/auth?q={_CARDKIT_SCOPES_QUERY}&op_from=openapi&token_type=tenant"
+
+
+def _extract_result_code_msg(res: Any) -> tuple[Any, str]:
+    err = getattr(res, "error", None)
+    raw = getattr(res, "raw", None)
+    code = getattr(err, "raw_code", None)
+    if code is None and isinstance(raw, dict):
+        code = raw.get("code")
+    msg = str(getattr(err, "hint", "") or "")
+    if not msg and isinstance(raw, dict):
+        msg = str(raw.get("msg") or "")
+    if not msg and err is not None:
+        msg = str(getattr(err, "code", "") or "")
+    return code, msg
+
+
+def _sanitize_download_name(name: str, fallback: str = "attachment") -> str:
+    base = Path(str(name or fallback)).name
+    cleaned = _SAFE_FILENAME_RE.sub("_", base).strip("._")
+    return cleaned[:100] or fallback
 
 
 def extract_post_content(raw_json: dict[str, Any]) -> tuple[str, list[Attachment]]:
@@ -989,7 +294,6 @@ def parse_feishu_event(
     message = inner.get("message") if isinstance(inner.get("message"), dict) else {}
     if not message:
         return None
-    # Ignore messages sent by apps/bots to prevent self-reply loops.
     if str(sender.get("sender_type") or "").lower() == "app":
         return None
     sender_ids = sender.get("sender_id") if isinstance(sender.get("sender_id"), dict) else {}
@@ -999,7 +303,6 @@ def parse_feishu_event(
     if not sender_id or not chat_id:
         return None
 
-    # Drop stale replayed events emitted during long-connection reconnects.
     raw_create = message.get("create_time")
     ts = time.time() if now is None else float(now)
     if raw_create is not None:
@@ -1092,20 +395,49 @@ def _emoji_type(emoji: str) -> str:
     return mapping.get(emoji.upper(), emoji)
 
 
+def _build_media_source(data: bytes, sdk: Any = None) -> Any:
+    media_cls = getattr(sdk, "MediaSource", None) if sdk is not None else None
+    if media_cls is None:
+        from lark_channel import MediaSource as media_cls  # type: ignore[import-not-found]
+    return media_cls(kind="buffer", buffer=data)
+
+
+def _resource_default_name(res_type: str, file_key: str) -> str:
+    if res_type == "image":
+        return f"{file_key}.png"
+    if res_type == "audio":
+        return f"{file_key}.opus"
+    if res_type == "video":
+        return f"{file_key}.mp4"
+    return file_key or "attachment"
+
+
+def _resource_default_mime(res_type: str, name: str) -> str:
+    guessed, _ = mimetypes.guess_type(name)
+    if guessed:
+        return guessed
+    return {
+        "image": "image/png",
+        "audio": "audio/opus",
+        "video": "video/mp4",
+    }.get(res_type, "")
+
+
 class FeishuAdapter(PlatformAdapter):
-    """Feishu / Lark WS long-connection adapter using the optional official `lark-oapi` SDK."""
+    """Feishu / Lark WS long-connection adapter backed by official `lark-channel-sdk`."""
 
     platform = "feishu"
     max_message_chars = MAX_MESSAGE_CHARS
     supports_edit = True
+    supports_live_turn_card = True
 
     def __init__(
         self,
         config: dict[str, Any] | None = None,
         *,
-        client: Any = None,
-        lark_module: Any = None,
-        opener: Any = None,
+        channel: Any = None,
+        channel_factory: Callable[..., Any] | None = None,
+        sdk_module: Any = None,
         owner_checker: Callable[[str], bool] | None = None,
         provider_store: Any = None,
         channel_store: Any = None,
@@ -1121,9 +453,10 @@ class FeishuAdapter(PlatformAdapter):
         self.require_mention_in_groups = self.config.get("require_mention_in_groups", True) is not False
         self.max_age_s = float(self.config.get("max_age_s", 300.0))
         self.bot_open_id = str(self.config.get("bot_open_id") or "")
-        self._client = client
-        self._lark = lark_module
-        self._opener = opener or net.urlopen
+        self._injected_channel = channel
+        self._channel = channel
+        self._channel_factory = channel_factory
+        self._sdk = sdk_module
         self._owner_checker = owner_checker
         self._provider_store = provider_store
         self._channel_store = channel_store
@@ -1132,16 +465,579 @@ class FeishuAdapter(PlatformAdapter):
         self._on_secret_saved = on_secret_saved
         self._home_root = Path(home_root).expanduser() if home_root is not None else None
         self._secret_nonces: dict[str, dict[str, Any]] = {}
-        self._tenant_token: str = ""
-        self._tenant_token_expires_at: float = 0.0
         self._bot_info: dict[str, Any] = {}
         self._on_message: Callable[[InboundMessage], Any] | None = None
-        self._loop: ReconnectLoop | None = None
-        self._static_state = "stopped"
-        self._static_error: str | None = None
-        self._progress_ids: dict[str, list[str]] = {}
-        self._deleted_ids: list[str] = []
-        self._lock = threading.Lock()
+        self._unsubs: list[Callable[[], Any]] = []
+        self._async_loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._start_future: Any = None
+        self._stop_event = threading.Event()
+        self._state = "stopped"
+        self._error: str | None = None
+        self._started_at: float | None = None
+        self._last_event_at: float | None = None
+        self._reconnects = 0
+        self._reaction_ids: dict[tuple[str, str], str] = {}
+        self._cardkit_available: bool | None = None
+        self._cardkit_auth_url: str = ""
+        self._cardkit_fallback_logged = False
+        self._lock = threading.RLock()
+
+    @property
+    def cardkit_mode(self) -> str:
+        """Report CardKit streaming availability for health/doctor diagnostics."""
+        with self._lock:
+            if self._cardkit_available is True:
+                return "cardkit"
+            if self._cardkit_available is False:
+                return "patch_fallback"
+            return "unknown"
+
+    def _load_sdk(self) -> Any:
+        if self._sdk is not None:
+            return self._sdk
+        import lark_channel  # type: ignore[import-not-found]
+        return lark_channel
+
+    def _domain_url(self, sdk: Any = None) -> str:
+        if self.domain == "lark":
+            return str(getattr(sdk, "LARK_DOMAIN", "https://open.larksuite.com"))
+        return str(getattr(sdk, "FEISHU_DOMAIN", "https://open.feishu.cn"))
+
+    def _build_channel_kwargs(self, sdk: Any) -> dict[str, Any]:
+        stale_ms = max(60_000, int(self.max_age_s * 1000)) if self.max_age_s > 0 else 30 * 60 * 1000
+        # GatewayManager owns pairing/owner/group gating across all platforms, and slash commands
+        # like /stop must never be debounced or queued behind an active turn.
+        return {
+            "app_id": self.app_id,
+            "app_secret": self.app_secret,
+            "domain": self._domain_url(sdk),
+            "policy": sdk.PolicyConfig(
+                dm_policy="open",
+                group_policy="open",
+                require_mention=False,
+            ),
+            "safety": sdk.SafetyConfig(
+                text_batch=sdk.TextBatchConfig(delay_ms=0),
+                chat_queue=sdk.ChatQueueConfig(enabled=False, merge_while_busy=False),
+                stale_message_window_ms=stale_ms,
+            ),
+            "inbound": sdk.InboundConfig(
+                expand_merge_forward=True,
+                fetch_interactive_card=True,
+                reaction_notifications="off",
+                drop_self_sent=True,
+                include_raw=True,
+            ),
+        }
+
+    def _ensure_channel(self) -> Any:
+        with self._lock:
+            if self._channel is not None:
+                return self._channel
+        if self._channel_factory is not None:
+            sdk = self._sdk
+            if sdk is None:
+                try:
+                    sdk = self._load_sdk()
+                except ImportError:
+                    sdk = None
+            kwargs = self._build_channel_kwargs(sdk) if sdk is not None else {
+                "app_id": self.app_id,
+                "app_secret": self.app_secret,
+                "domain": self._domain_url(None),
+            }
+            ch = self._channel_factory(**kwargs)
+        else:
+            sdk = self._load_sdk()
+            ch = sdk.FeishuChannel(**self._build_channel_kwargs(sdk))
+        with self._lock:
+            if self._channel is None:
+                self._channel = ch
+            return self._channel
+
+    def _ensure_async_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            loop = self._async_loop
+            thread = self._loop_thread
+            if loop is not None and not loop.is_closed() and thread is not None and thread.is_alive():
+                return loop
+            ready = threading.Event()
+            created: list[asyncio.AbstractEventLoop] = []
+
+            def _runner() -> None:
+                ev_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(ev_loop)
+                created.append(ev_loop)
+                ready.set()
+                try:
+                    ev_loop.run_forever()
+                finally:
+                    try:
+                        pending = [t for t in asyncio.all_tasks(ev_loop) if not t.done()]
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            ev_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    asyncio.set_event_loop(None)
+                    ev_loop.close()
+
+            new_thread = threading.Thread(target=_runner, name="freehand-feishu-loop", daemon=True)
+            new_thread.start()
+            ready.wait(timeout=2.0)
+            if not created:
+                raise RuntimeError("Failed to start Feishu asyncio loop thread.")
+            self._async_loop = created[0]
+            self._loop_thread = new_thread
+            return created[0]
+
+    def run_async(self, coro: Any, *, timeout: float = 30.0) -> Any:
+        """Execute a coroutine on the adapter's background asyncio loop thread."""
+        loop = self._ensure_async_loop()
+        if threading.current_thread() is self._loop_thread:
+            raise RuntimeError("run_async cannot be called from the Feishu asyncio loop thread.")
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        return fut.result(timeout=timeout)
+
+    def _register_channel_events(self, channel: Any) -> None:
+        self._clear_unsubs()
+        on_fn = getattr(channel, "on", None)
+        if not callable(on_fn):
+            return
+        events_cls = getattr(self._sdk, "Events", None) if self._sdk is not None else None
+        if events_cls is None:
+            try:
+                events_cls = getattr(self._load_sdk(), "Events", None)
+            except ImportError:
+                events_cls = None
+        ev_msg = getattr(events_cls, "MESSAGE", "message")
+        ev_card = getattr(events_cls, "CARD_ACTION", "cardAction")
+        ev_reconn = getattr(events_cls, "RECONNECTING", "reconnecting")
+        ev_reconned = getattr(events_cls, "RECONNECTED", "reconnected")
+        ev_err = getattr(events_cls, "ERROR", "error")
+        for ev_name, handler in (
+            (ev_msg, self._on_sdk_message),
+            (ev_card, self._on_sdk_card_action),
+            (ev_reconn, self._on_sdk_reconnecting),
+            (ev_reconned, self._on_sdk_reconnected),
+            (ev_err, self._on_sdk_error),
+        ):
+            try:
+                unsub = on_fn(ev_name, handler)
+                if callable(unsub):
+                    self._unsubs.append(unsub)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("FeishuChannel.on(%r) failed: %s", ev_name, type(exc).__name__)
+
+    def _clear_unsubs(self) -> None:
+        with self._lock:
+            unsubs = list(self._unsubs)
+            self._unsubs.clear()
+        for unsub in unsubs:
+            try:
+                unsub()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_sdk_reconnecting(self, *_args: Any) -> None:
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            self._state = "reconnecting"
+            self._reconnects += 1
+
+    def _on_sdk_reconnected(self, *_args: Any) -> None:
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            self._state = "connected"
+            self._error = None
+
+    def _on_sdk_error(self, err: Any = None) -> None:
+        if err is None:
+            return
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            if isinstance(err, Exception):
+                self._error = _format_ws_error(err)
+            else:
+                self._error = str(err)[:240]
+
+    def _sync_bot_identity_obj(self, identity: Any) -> None:
+        if identity is None:
+            return
+        open_id = str(getattr(identity, "open_id", "") or "").strip()
+        name = str(getattr(identity, "name", "") or "").strip()
+        with self._lock:
+            if open_id:
+                self.bot_open_id = open_id
+                self._bot_info["open_id"] = open_id
+            if name:
+                self._bot_info["app_name"] = name
+
+    async def _connect_channel_loop(self, channel: Any) -> None:
+        delay = 0.5
+        while not self._stop_event.is_set():
+            try:
+                if hasattr(channel, "connect_until_ready"):
+                    await channel.connect_until_ready(timeout=20.0)
+                elif hasattr(channel, "start_background"):
+                    await channel.start_background(timeout=20.0)
+                elif hasattr(channel, "connect"):
+                    await channel.connect()
+                if self._stop_event.is_set():
+                    return
+                ident_attr = getattr(channel, "bot_identity", None)
+                identity = ident_attr() if callable(ident_attr) else ident_attr
+                if identity is None and hasattr(channel, "resolve_bot_identity"):
+                    try:
+                        identity = await channel.resolve_bot_identity()
+                    except Exception:  # noqa: BLE001
+                        identity = None
+                self._sync_bot_identity_obj(identity)
+                with self._lock:
+                    if self._stop_event.is_set():
+                        return
+                    self._state = "connected"
+                    self._error = None
+                return
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                if self._stop_event.is_set():
+                    return
+                with self._lock:
+                    self._state = "reconnecting"
+                    self._error = _format_ws_error(exc)
+                    self._reconnects += 1
+                await asyncio.sleep(delay)
+                delay = min(30.0, delay * 2.0)
+
+    def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
+        self._on_message = on_message
+        if self._injected_channel is None and self._channel_factory is None:
+            if not self.app_id or not self.app_secret:
+                with self._lock:
+                    self._state = "error"
+                    self._error = "Feishu adapter requires app_id and app_secret."
+                return
+            try:
+                self._load_sdk()
+            except ImportError:
+                with self._lock:
+                    self._state = "error"
+                    self._error = (
+                        "Feishu adapter requires optional package 'lark-channel-sdk' "
+                        "(uv pip install lark-channel-sdk)."
+                    )
+                return
+        with self._lock:
+            self._stop_event.clear()
+            self._state = "starting"
+            self._error = None
+            self._started_at = time.time()
+        try:
+            channel = self._ensure_channel()
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._state = "error"
+                self._error = _format_ws_error(exc)
+            return
+        self._register_channel_events(channel)
+        loop = self._ensure_async_loop()
+        with self._lock:
+            self._state = "connecting"
+            self._start_future = asyncio.run_coroutine_threadsafe(self._connect_channel_loop(channel), loop)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_event.set()
+            start_fut = self._start_future
+            self._start_future = None
+            channel = self._channel
+            loop = self._async_loop
+            thread = self._loop_thread
+        if start_fut is not None:
+            try:
+                start_fut.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        self._clear_unsubs()
+        if channel is not None and loop is not None and not loop.is_closed() and loop.is_running():
+            async def _teardown() -> None:
+                try:
+                    if hasattr(channel, "stop_background"):
+                        await asyncio.wait_for(channel.stop_background(), timeout=0.6)
+                    elif hasattr(channel, "disconnect"):
+                        await asyncio.wait_for(channel.disconnect(), timeout=0.6)
+                    elif hasattr(channel, "stop"):
+                        await asyncio.wait_for(
+                            asyncio.get_running_loop().run_in_executor(None, channel.stop),
+                            timeout=0.5,
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+                current = asyncio.current_task()
+                pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.wait(pending, timeout=0.15)
+
+            if threading.current_thread() is not thread:
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(_teardown(), loop)
+                    fut.result(timeout=0.85)
+                except Exception:  # noqa: BLE001
+                    pass
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.35)
+        with self._lock:
+            self._async_loop = None
+            self._loop_thread = None
+            self._channel = self._injected_channel
+            self._state = "stopped"
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            st: dict[str, Any] = {
+                "platform": self.platform,
+                "state": self._state,
+                "error": self._error,
+                "started_at": self._started_at,
+                "last_event_at": self._last_event_at,
+                "reconnects": self._reconnects,
+                "cardkit_mode": self.cardkit_mode,
+            }
+            channel = self._channel
+            bot_name = str(self._bot_info.get("app_name") or "").strip()
+            bot_open_id = self.bot_open_id
+            cardkit_auth_url = self._cardkit_auth_url if self._cardkit_available is False else ""
+        if channel is not None and hasattr(channel, "connection_snapshot"):
+            try:
+                snap = channel.connection_snapshot()
+                snap_state = str(getattr(snap, "state", "") or "").lower()
+                snap_ready = bool(getattr(snap, "ready", False))
+                if st["state"] != "stopped":
+                    if snap_ready or snap_state == "connected":
+                        st["state"] = "connected"
+                    elif snap_state in ("reconnecting", "connecting", "error"):
+                        st["state"] = snap_state
+                snap_reconn = int(getattr(snap, "reconnect_attempts", 0) or 0)
+                if snap_reconn > st["reconnects"]:
+                    st["reconnects"] = snap_reconn
+                snap_err = getattr(snap, "last_error", None)
+                if snap_err and not st["error"]:
+                    st["error"] = str(snap_err)
+            except Exception:  # noqa: BLE001
+                pass
+        if bot_name:
+            st["bot_name"] = bot_name
+        if bot_open_id:
+            st["bot_open_id"] = bot_open_id
+        if cardkit_auth_url:
+            st["cardkit_auth_url"] = cardkit_auth_url
+        return st
+
+    def _inbox_dir(self) -> Path:
+        root = self._home_root if self._home_root is not None else assistant_home.assistant_home()
+        inbox = root / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return inbox
+
+    async def _download_sdk_resource(self, message_id: str, res: Any) -> Attachment | None:
+        file_key = str(getattr(res, "file_key", "") or "").strip()
+        if not file_key:
+            return None
+        res_type = str(getattr(res, "type", "file") or "file").lower()
+        kind = res_type if res_type in ("image", "audio", "video") else "file"
+        raw_name = str(getattr(res, "file_name", "") or "").strip()
+        safe_name = _sanitize_download_name(raw_name or _resource_default_name(res_type, file_key), file_key)
+        mime = _resource_default_mime(res_type, safe_name)
+        att = Attachment(kind=kind, name=safe_name, mime=mime, url=file_key)
+        channel = self._channel
+        if channel is None:
+            return att
+        dl_type = "image" if res_type == "image" else "file"
+        inbox = self._inbox_dir()
+        try:
+            if hasattr(channel, "download_resource_to_file"):
+                dl_path = await channel.download_resource_to_file(
+                    file_key,
+                    resource_type=dl_type,
+                    message_id=message_id or None,
+                    dest_dir=inbox,
+                    file_name=safe_name,
+                )
+                p = Path(dl_path)
+                if p.is_file():
+                    data = p.read_bytes()
+                    att.path = str(p)
+                    att.data = data
+                    att.size = len(data)
+                    att.mime = _resource_default_mime(res_type, p.name)
+                    return att
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu resource download_to_file failed: %s", type(exc).__name__)
+        try:
+            if hasattr(channel, "download_resource"):
+                data = await channel.download_resource(file_key, dl_type, message_id=message_id or None)
+                if isinstance(data, (bytes, bytearray)) and data:
+                    blob = bytes(data)
+                    att.data = blob
+                    att.size = len(blob)
+                    target = inbox / safe_name
+                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(blob)
+                    att.path = str(target)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu resource download failed: %s", type(exc).__name__)
+        return att
+
+    async def _on_sdk_message(self, sdk_msg: Any) -> None:
+        if self._on_message is None or sdk_msg is None:
+            return
+        sender = getattr(sdk_msg, "sender", None)
+        sender_type = str(getattr(sdk_msg, "sender_type", None) or getattr(sender, "sender_type", None) or "").lower()
+        if sender_type == "app":
+            return
+        conv = getattr(sdk_msg, "conversation", None)
+        chat_id = str(getattr(sdk_msg, "chat_id", None) or getattr(conv, "chat_id", "") or "").strip()
+        sender_id = str(
+            getattr(sdk_msg, "sender_id", None)
+            or getattr(sender, "open_id", None)
+            or getattr(sender, "user_id", None)
+            or getattr(sender, "union_id", None)
+            or ""
+        ).strip()
+        message_id = str(getattr(sdk_msg, "message_id", None) or getattr(sdk_msg, "id", "") or "").strip()
+        if not chat_id or not sender_id:
+            return
+
+        chat_type = str(getattr(sdk_msg, "chat_type", None) or getattr(conv, "chat_type", "p2p") or "p2p").lower()
+        is_dm = chat_type in ("p2p", "private")
+
+        mentions = list(getattr(sdk_msg, "mentions", None) or ())
+        mentioned_bot = bool(getattr(sdk_msg, "mentioned_bot", False))
+        bot_oid = self.bot_open_id
+        if not mentioned_bot and mentions:
+            if bot_oid:
+                mentioned_bot = any(str(getattr(m, "open_id", "") or "") == bot_oid for m in mentions)
+            elif any(bool(getattr(m, "is_bot", False)) for m in mentions):
+                mentioned_bot = False
+        if not is_dm and self.require_mention_in_groups and not mentioned_bot:
+            return
+
+        raw_body = getattr(sdk_msg, "body_text", None)
+        raw_content = getattr(sdk_msg, "content_text", None)
+        text = str(raw_body if raw_body not in (None, "") else (raw_content or ""))
+        if not is_dm and mentioned_bot:
+            text = _MENTION_RE.sub("", text).strip()
+        else:
+            text = text.strip()
+
+        raw_dict = getattr(sdk_msg, "raw", None)
+        raw_map = raw_dict if isinstance(raw_dict, dict) else {}
+        reply_to = str(
+            getattr(sdk_msg, "reply_to_message_id", None)
+            or raw_map.get("parent_id")
+            or raw_map.get("root_id")
+            or ""
+        ).strip() or None
+
+        channel = self._channel
+        if reply_to and text and not text.startswith("/") and channel is not None:
+            fetch_q = getattr(channel, "fetch_quoted_context", None)
+            if callable(fetch_q):
+                try:
+                    quoted = await asyncio.wait_for(fetch_q(reply_to), timeout=3.0)
+                    q_text = " ".join(str(getattr(quoted, "text", "") or "").split())
+                    if q_text:
+                        snippet = q_text[:240]
+                        text = f"[Quoted]: {snippet}\n\n{text}"
+                except Exception:  # noqa: BLE001
+                    pass
+
+        attachments: list[Attachment] = []
+        for res in getattr(sdk_msg, "resources", None) or ():
+            att = await self._download_sdk_resource(message_id, res)
+            if att is not None:
+                attachments.append(att)
+
+        if not text and not attachments:
+            return
+
+        raw_ts = getattr(sdk_msg, "create_time", None)
+        try:
+            ts_val = float(raw_ts) if raw_ts else time.time()
+            created_s = ts_val / 1000.0 if ts_val > 1e11 else ts_val
+        except (TypeError, ValueError):
+            created_s = time.time()
+
+        sender_name = str(getattr(sdk_msg, "sender_name", None) or getattr(sender, "display_name", "") or "")
+        msg = InboundMessage(
+            platform="feishu",
+            chat_id=chat_id,
+            sender_id=sender_id,
+            is_dm=is_dm,
+            text=text,
+            attachments=attachments,
+            reply_to=reply_to,
+            message_id=message_id,
+            sender_name=sender_name,
+            mentioned_bot=mentioned_bot,
+            timestamp=created_s,
+            raw=raw_map,
+        )
+        with self._lock:
+            self._last_event_at = time.time()
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self._on_message, msg)
+
+    async def _on_sdk_card_action(self, event: Any) -> dict[str, Any]:
+        """Bridge SDK CardActionEvent into owner-gated secret handler and immediately destroy form."""
+        raw_map = getattr(event, "raw", None)
+        raw_inner = raw_map.get("event") if isinstance(raw_map, dict) and isinstance(raw_map.get("event"), dict) else {}
+        raw_action = raw_inner.get("action") if isinstance(raw_inner.get("action"), dict) else {}
+        raw_ctx = raw_inner.get("context") if isinstance(raw_inner.get("context"), dict) else {}
+        raw_op = raw_inner.get("operator") if isinstance(raw_inner.get("operator"), dict) else {}
+
+        operator = getattr(event, "operator", None)
+        action = getattr(event, "action", None)
+        op_id = str(getattr(operator, "open_id", None) or raw_op.get("open_id") or "").strip()
+        chat_id = str(getattr(event, "chat_id", None) or raw_ctx.get("open_chat_id") or "").strip()
+        message_id = str(getattr(event, "message_id", None) or raw_ctx.get("open_message_id") or "").strip()
+        value = getattr(action, "value", None)
+        if not isinstance(value, dict):
+            value = raw_action.get("value") if isinstance(raw_action.get("value"), dict) else {}
+        form_value = getattr(action, "form_value", None)
+        if not isinstance(form_value, dict):
+            form_value = raw_action.get("form_value") if isinstance(raw_action.get("form_value"), dict) else {}
+
+        event_dict = {
+            "operator": {"open_id": op_id},
+            "context": {"open_chat_id": chat_id, "open_message_id": message_id},
+            "action": {"value": value, "form_value": form_value},
+        }
+        resp = self.handle_card_action_dict(event_dict)
+        card_wrap = resp.get("card") if isinstance(resp, dict) else None
+        card_data = card_wrap.get("data") if isinstance(card_wrap, dict) else None
+        channel = self._channel
+        if isinstance(card_data, dict) and message_id and channel is not None and hasattr(channel, "update_card"):
+            try:
+                await channel.update_card(message_id, card_data)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Feishu card action replacement update failed: %s", type(exc).__name__)
+        return resp
 
     def bind_secret_context(
         self,
@@ -1238,7 +1134,6 @@ class FeishuAdapter(PlatformAdapter):
                 choices = ", ".join(sorted(CHANNEL_SECRET_FIELDS))
                 raise ValueError(f"Unsupported channel {target!r}; expected one of: {choices}.")
         elif norm_kind == "env":
-            from freehand.assistant import home as assistant_home
             if clean_target and not assistant_home.is_valid_env_name(clean_target):
                 raise ValueError(
                     f"Invalid environment variable name {clean_target!r}; "
@@ -1401,7 +1296,6 @@ class FeishuAdapter(PlatformAdapter):
                     }
                 }
         elif kind == "env":
-            from freehand.assistant import home as assistant_home
             key_name = str(form.get("key_name") or target).strip()
             secret_value = str(form.get("secret_value") or "").strip()
             if not key_name:
@@ -1502,7 +1396,6 @@ class FeishuAdapter(PlatformAdapter):
         *,
         lang: str | None = None,
     ) -> dict[str, Any]:
-        from freehand.assistant import home as assistant_home
         from freehand.assistant import providers as asst_providers
         from freehand.gateway.security import ChannelStore
 
@@ -1646,455 +1539,60 @@ class FeishuAdapter(PlatformAdapter):
             "post_args": (),
         }
 
-    def _on_card_action(self, raw_data: Any) -> Any:
-        try:
-            if isinstance(raw_data, dict):
-                payload = raw_data
-            else:
-                lark = self._load_lark()
-                payload = json.loads(lark.JSON.marshal(raw_data))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Feishu card action parse failed: %s", type(exc).__name__)
-            resp_dict: dict[str, Any] = {
-                "toast": {
-                    "type": "error",
-                    "content": i18n.tr("卡片回调解析失败", "Failed to parse card callback.", home=self._home_root),
-                }
-            }
-        else:
-            resp_dict = self.handle_card_action_dict(payload)
-        try:
-            from lark_oapi.event.callback.model.p2_card_action_trigger import (  # type: ignore[import-not-found]
-                P2CardActionTriggerResponse,
-            )
-            return P2CardActionTriggerResponse(resp_dict)
-        except ImportError:
-            return resp_dict
-
-    def _base_url(self) -> str:
-        if self._lark is not None:
-            return self._domain_url(self._lark).rstrip("/")
-        if self.domain == "lark":
-            return "https://open.larksuite.com"
-        return "https://open.feishu.cn"
-
-    def _http_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        body: dict[str, Any] | None = None,
-        bearer: str = "",
-        timeout: float = 15.0,
-    ) -> dict[str, Any]:
-        url = f"{self._base_url()}{path}"
-        headers: dict[str, str] = {}
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json; charset=utf-8"
-        if bearer:
-            headers["Authorization"] = f"Bearer {bearer}"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with self._opener(req, timeout=timeout) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as exc:
-            raw_err = exc.read().decode("utf-8", errors="replace")
-            code: int | None = None
-            msg = raw_err[:240] or str(exc)
+    async def _async_upload_image(self, data: bytes, file_name: str = "image.png") -> str | None:
+        channel = self._ensure_channel()
+        if hasattr(channel, "upload_media"):
             try:
-                parsed_err = json.loads(raw_err)
-                if isinstance(parsed_err, dict):
-                    code = parsed_err.get("code")
-                    msg = str(parsed_err.get("msg") or msg)
-            except ValueError:
-                pass
-            raise FeishuApiError(f"Feishu HTTP {exc.code}: {msg}", code=code) from None
-        except (OSError, urllib.error.URLError) as exc:
-            raise FeishuApiError(f"Feishu request failed: {exc}") from None
-        try:
-            parsed = json.loads((raw or b"{}").decode("utf-8"))
-        except ValueError as exc:
-            raise FeishuApiError(f"Feishu returned invalid JSON: {exc}") from None
-        if not isinstance(parsed, dict):
-            raise FeishuApiError("Feishu returned unexpected non-object JSON response.")
-        code_val = parsed.get("code")
-        if code_val not in (None, 0):
-            raise FeishuApiError(str(parsed.get("msg") or f"code={code_val}"), code=int(code_val))
-        return parsed
-
-    def get_tenant_access_token(self, *, force_refresh: bool = False) -> str:
-        """Fetch and cache the app's tenant_access_token via pure stdlib HTTP."""
-        if not self.app_id or not self.app_secret:
-            raise FeishuApiError("Feishu adapter requires app_id and app_secret.")
-        now = time.time()
-        with self._lock:
-            if not force_refresh and self._tenant_token and now < self._tenant_token_expires_at:
-                return self._tenant_token
-        data = self._http_json(
-            "POST",
-            "/open-apis/auth/v3/tenant_access_token/internal",
-            body={"app_id": self.app_id, "app_secret": self.app_secret},
-        )
-        token = str(data.get("tenant_access_token") or "").strip()
-        if not token:
-            raise FeishuApiError("Feishu token response omitted tenant_access_token.")
-        try:
-            expire_s = float(data.get("expire") or 7200.0)
-        except (TypeError, ValueError):
-            expire_s = 7200.0
-        ttl = max(60.0, expire_s - 60.0)
-        with self._lock:
-            self._tenant_token = token
-            self._tenant_token_expires_at = time.time() + ttl
-        return token
-
-    def fetch_bot_info(self) -> dict[str, Any]:
-        """Fetch bot identity from GET /open-apis/bot/v3/info and populate bot_open_id when unset."""
-        token = self.get_tenant_access_token()
-        data = self._http_json("GET", "/open-apis/bot/v3/info", bearer=token)
-        bot = data.get("bot") if isinstance(data.get("bot"), dict) else {}
-        with self._lock:
-            self._bot_info = dict(bot)
-            open_id = str(bot.get("open_id") or "").strip()
-            if open_id and not self.bot_open_id:
-                self.bot_open_id = open_id
-        return dict(bot)
-
-    def _load_lark(self) -> Any:
-        if self._lark is not None:
-            return self._lark
-        import lark_oapi as lark  # type: ignore[import-not-found]
-        return lark
-
-    def _domain_url(self, lark: Any) -> str:
-        if self.domain == "lark":
-            return getattr(lark, "LARK_DOMAIN", "https://open.larksuite.com")
-        return getattr(lark, "FEISHU_DOMAIN", "https://open.feishu.cn")
-
-    def _ensure_client(self) -> Any:
-        if self._client is not None:
-            return self._client
-        lark = self._load_lark()
-        self._client = (
-            lark.Client.builder()
-            .app_id(self.app_id)
-            .app_secret(self.app_secret)
-            .domain(self._domain_url(lark))
-            .build()
-        )
-        return self._client
-
-    def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
-        self._on_message = on_message
-        if not self.app_id or not self.app_secret:
-            with self._lock:
-                self._static_state = "error"
-                self._static_error = "Feishu adapter requires app_id and app_secret."
-            return
-        try:
-            self._load_lark()
-        except ImportError:
-            with self._lock:
-                self._static_state = "error"
-                self._static_error = (
-                    "Feishu adapter requires optional package 'lark-oapi' (uv pip install lark-oapi)."
-                )
-            return
-        self._loop = ReconnectLoop(self.platform, self._run_ws)
-        self._loop.start()
-
-    def stop(self) -> None:
-        if self._loop is not None:
-            self._loop.stop()
-        with self._lock:
-            self._static_state = "stopped"
-
-    def status(self) -> dict[str, Any]:
-        if self._loop is not None:
-            st = self._loop.status()
-        else:
-            with self._lock:
-                st = {
-                    "platform": self.platform,
-                    "state": self._static_state,
-                    "error": self._static_error,
-                    "started_at": None,
-                    "last_event_at": None,
-                    "reconnects": 0,
-                }
-        with self._lock:
-            bot_name = str(self._bot_info.get("app_name") or "").strip()
-            bot_open_id = self.bot_open_id
-        if bot_name:
-            st["bot_name"] = bot_name
-        if bot_open_id:
-            st["bot_open_id"] = bot_open_id
-        return st
-
-    def _download_resource(self, message_id: str, attachment: Attachment) -> None:
-        if not attachment.url or not message_id:
-            return
-        rtype = "image" if attachment.kind == "image" else "file"
-        if self._client is not None:
-            try:
-                lark = self._load_lark()
-                req = (
-                    lark.api.im.v1.GetMessageResourceRequest.builder()
-                    .message_id(message_id)
-                    .file_key(attachment.url)
-                    .type(rtype)
-                    .build()
-                )
-                resp = self._client.im.v1.message_resource.get(req)
-                if resp.success() and resp.file is not None:
-                    data = resp.file.read()
-                    if isinstance(data, bytes):
-                        attachment.data = data
-                        attachment.size = len(data)
-                        return
-            except Exception:  # noqa: BLE001
-                pass
-        if not (self.app_id and self.app_secret):
-            return
-        try:
-            token = self.get_tenant_access_token()
-            url = f"{self._base_url()}/open-apis/im/v1/messages/{message_id}/resources/{attachment.url}?type={rtype}"
-            http_req = urllib.request.Request(url, method="GET", headers={"Authorization": f"Bearer {token}"})
-            with self._opener(http_req, timeout=20.0) as resp:
-                data = resp.read()
-                ctype = ""
-                hdrs = getattr(resp, "headers", None)
-                if hdrs is not None and hasattr(hdrs, "get"):
-                    ctype = str(hdrs.get("Content-Type") or "").split(";")[0].strip()
-            if isinstance(data, bytes) and data:
-                attachment.data = data
-                attachment.size = len(data)
-                if ctype:
-                    attachment.mime = ctype
-                    if "." not in attachment.name:
-                        ext = mimetypes.guess_extension(ctype) or ""
-                        if ext:
-                            attachment.name = f"{attachment.name}{ext}"
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _handle_raw_event(self, raw_data: Any) -> None:
-        if self._on_message is None:
-            return
-        try:
-            lark = self._load_lark()
-            if isinstance(raw_data, dict):
-                payload = raw_data
-            else:
-                payload = json.loads(lark.JSON.marshal(raw_data))
-        except Exception:  # noqa: BLE001
-            return
-        msg = parse_feishu_event(
-            payload,
-            max_age_s=self.max_age_s,
-            require_mention_in_groups=self.require_mention_in_groups,
-            bot_open_id=self.bot_open_id,
-        )
-        if msg is None:
-            return
-        for att in msg.attachments:
-            if att.data is None and att.url:
-                self._download_resource(msg.message_id, att)
-        if self._loop is not None:
-            self._loop.mark_event()
-        self._on_message(msg)
-
-    def _run_ws(self, stop_event: threading.Event, set_state: Callable[[str], None]) -> None:
-        lark = self._load_lark()
-        self._ensure_client()
-        if not self.bot_open_id or not self._bot_info:
-            try:
-                self.fetch_bot_info()
-            except FeishuApiError:
-                pass
-        builder = (
-            lark.EventDispatcherHandler.builder("", "")
-            .register_p2_im_message_receive_v1(self._handle_raw_event)
-        )
-        # Register lightweight no-op handlers so reaction events stop logging processor-not-found errors.
-        if hasattr(builder, "register_p2_im_message_reaction_created_v1"):
-            builder = builder.register_p2_im_message_reaction_created_v1(lambda _data: None)
-        if hasattr(builder, "register_p2_im_message_reaction_deleted_v1"):
-            builder = builder.register_p2_im_message_reaction_deleted_v1(lambda _data: None)
-        if hasattr(builder, "register_p2_card_action_trigger"):
-            builder = builder.register_p2_card_action_trigger(self._on_card_action)
-        handler = builder.build()
-        ws_mod = getattr(getattr(lark, "ws", None), "client", None)
-        ws_probe = lark.ws.Client
-        if not (hasattr(ws_probe, "_connect") and inspect.iscoroutinefunction(ws_probe._connect)):
-            ws_client = ws_probe(
-                self.app_id,
-                self.app_secret,
-                event_handler=handler,
-                domain=self._domain_url(lark),
-                auto_reconnect=False,
-            )
-            set_state("connected")
-            ws_client.start()
-            return
-
-        run_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(run_loop)
-        ws_client = ws_probe(
-            self.app_id,
-            self.app_secret,
-            event_handler=handler,
-            domain=self._domain_url(lark),
-            auto_reconnect=False,
-        )
-        prev_loop = None
-
-        async def _drive() -> None:
-            ping_task: asyncio.Task[Any] | None = None
-            try:
-                try:
-                    await ws_client._connect()
-                except Exception as exc:  # noqa: BLE001
-                    raise RuntimeError(_format_ws_error(exc)) from None
-                if stop_event.is_set():
-                    return
-                set_state("connected")
-                if hasattr(ws_client, "_ping_loop"):
-                    ping_task = run_loop.create_task(ws_client._ping_loop())
-                while not stop_event.is_set():
-                    if getattr(ws_client, "_conn", None) is None:
-                        raise ConnectionError("Feishu WebSocket connection closed.")
-                    await asyncio.sleep(0.1)
-            finally:
-                if ping_task is not None:
-                    ping_task.cancel()
-                if hasattr(ws_client, "_disconnect"):
-                    try:
-                        await ws_client._disconnect()
-                    except Exception:  # noqa: BLE001
-                        pass
-                current = asyncio.current_task(loop=run_loop)
-                pending = [t for t in asyncio.all_tasks(loop=run_loop) if t is not current and not t.done()]
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-
-        # Hold for the full loop lifetime because lark_oapi's receive loop references module-global `ws_mod.loop`.
-        with _WS_LOOP_LOCK:
-            if ws_mod is not None and hasattr(ws_mod, "loop"):
-                prev_loop = ws_mod.loop
-                ws_mod.loop = run_loop
-            try:
-                run_loop.run_until_complete(_drive())
-            finally:
-                if ws_mod is not None and hasattr(ws_mod, "loop") and prev_loop is not None:
-                    ws_mod.loop = prev_loop
-                asyncio.set_event_loop(None)
-                run_loop.close()
-
-    def _upload_image(self, lark: Any, client: Any, data: bytes) -> str | None:
-        req = (
-            lark.api.im.v1.CreateImageRequest.builder()
-            .request_body(
-                lark.api.im.v1.CreateImageRequestBody.builder()
-                .image_type("message")
-                .image(io.BytesIO(data))
-                .build()
-            )
-            .build()
-        )
-        resp = client.im.v1.image.create(req)
-        if resp.success() and resp.data is not None:
-            return str(resp.data.image_key)
-        logger.warning(
-            "Feishu image.create failed: code=%s msg=%s",
-            getattr(resp, "code", None),
-            getattr(resp, "msg", None),
-        )
+                source = _build_media_source(data, self._sdk)
+                key = await channel.upload_media(source, kind="image", file_name=file_name)
+                return str(key).strip() if key else None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Feishu image upload failed: %s", type(exc).__name__)
+                return None
         return None
 
-    def _upload_file(self, lark: Any, client: Any, name: str, data: bytes) -> str | None:
-        req = (
-            lark.api.im.v1.CreateFileRequest.builder()
-            .request_body(
-                lark.api.im.v1.CreateFileRequestBody.builder()
-                .file_type("stream")
-                .file_name(name)
-                .file(io.BytesIO(data))
-                .build()
-            )
-            .build()
-        )
-        resp = client.im.v1.file.create(req)
-        if resp.success() and resp.data is not None:
-            return str(resp.data.file_key)
+    async def _async_upload_file(self, name: str, data: bytes) -> str | None:
+        channel = self._ensure_channel()
+        if hasattr(channel, "upload_media"):
+            try:
+                source = _build_media_source(data, self._sdk)
+                key = await channel.upload_media(source, kind="file", file_name=name or "attachment")
+                return str(key).strip() if key else None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Feishu file upload failed: %s", type(exc).__name__)
+                return None
+        return None
+
+    async def _async_deliver_raw(
+        self,
+        chat_id: str,
+        msg_type: str,
+        content: dict[str, Any],
+        reply_to: str | None,
+    ) -> str | None:
+        channel = self._ensure_channel()
+        if msg_type == "interactive":
+            payload: dict[str, Any] = {"card": content}
+        elif msg_type == "text":
+            payload = {"text": str(content.get("text") or "")}
+        elif msg_type == "image":
+            payload = {"image": {"source": str(content.get("image_key") or "")}}
+        elif msg_type == "file":
+            payload = {"file": {"source": str(content.get("file_key") or "")}}
+        else:
+            payload = {"text": json.dumps(content, ensure_ascii=False)}
+        opts = {"reply_to": reply_to} if reply_to else {"receive_id_type": "chat_id"}
+        res = await channel.send(chat_id, payload, opts)
+        if getattr(res, "success", False):
+            mid = str(getattr(res, "message_id", "") or "").strip()
+            return mid or None
+        action = "message.reply" if reply_to else "message.create"
+        code, msg = _extract_result_code_msg(res)
+        logger.warning("Feishu %s failed (msg_type=%s): code=%s msg=%s", action, msg_type, code, msg)
         return None
 
     def _deliver_raw(self, chat_id: str, msg_type: str, content: dict[str, Any], reply_to: str | None) -> str | None:
-        lark = self._load_lark()
-        client = self._ensure_client()
-        encoded = json.dumps(content, ensure_ascii=False)
-        if reply_to:
-            req = (
-                lark.api.im.v1.ReplyMessageRequest.builder()
-                .message_id(reply_to)
-                .request_body(
-                    lark.api.im.v1.ReplyMessageRequestBody.builder()
-                    .msg_type(msg_type)
-                    .content(encoded)
-                    .build()
-                )
-                .build()
-            )
-            resp = client.im.v1.message.reply(req)
-        else:
-            req = (
-                lark.api.im.v1.CreateMessageRequest.builder()
-                .receive_id_type("chat_id")
-                .request_body(
-                    lark.api.im.v1.CreateMessageRequestBody.builder()
-                    .receive_id(chat_id)
-                    .msg_type(msg_type)
-                    .content(encoded)
-                    .build()
-                )
-                .build()
-            )
-            resp = client.im.v1.message.create(req)
-        if resp.success() and getattr(resp, "data", None) is not None:
-            return str(getattr(resp.data, "message_id", "") or "") or None
-        action = "message.reply" if reply_to else "message.create"
-        logger.warning(
-            "Feishu %s failed (msg_type=%s): code=%s msg=%s",
-            action,
-            msg_type,
-            getattr(resp, "code", None),
-            getattr(resp, "msg", None),
-        )
-        return None
-
-    def _record_progress_id(self, chat_id: str, message_id: str) -> None:
-        if not chat_id or not message_id:
-            return
-        with self._lock:
-            bucket = self._progress_ids.setdefault(chat_id, [])
-            if message_id not in bucket:
-                bucket.append(message_id)
-
-    def _pop_progress_ids(self, chat_id: str) -> list[str]:
-        with self._lock:
-            return self._progress_ids.pop(chat_id, [])
-
-    def _remove_progress_id(self, chat_id: str, message_id: str) -> None:
-        with self._lock:
-            bucket = self._progress_ids.get(chat_id)
-            if bucket and message_id in bucket:
-                bucket.remove(message_id)
-                if not bucket:
-                    self._progress_ids.pop(chat_id, None)
+        return self.run_async(self._async_deliver_raw(chat_id, msg_type, content, reply_to))
 
     def _default_resolve_dirs(self) -> list[Path]:
         dirs: list[Path] = []
@@ -2104,9 +1602,7 @@ class FeishuAdapter(PlatformAdapter):
                 if entry:
                     dirs.append(Path(str(entry)))
         try:
-            from freehand.assistant.home import AssistantHome
-
-            ah = AssistantHome()
+            ah = assistant_home.AssistantHome(self._home_root)
             for candidate in (ah.workspace_dir, ah.root):
                 if candidate not in dirs:
                     dirs.append(candidate)
@@ -2151,8 +1647,6 @@ class FeishuAdapter(PlatformAdapter):
         return self._deliver_raw(chat_id, "text", {"text": chunk}, reply_to)
 
     def send(self, message: OutboundMessage) -> str | None:
-        lark = self._load_lark()
-        client = self._ensure_client()
         upload_cache: dict[bytes, str | None] = {}
         delivered_image_keys: set[str] = set()
 
@@ -2161,7 +1655,7 @@ class FeishuAdapter(PlatformAdapter):
             if digest in upload_cache:
                 return upload_cache[digest]
             try:
-                key = self._upload_image(lark, client, data)
+                key = self.run_async(self._async_upload_image(data))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Feishu image upload failed: %s", type(exc).__name__)
                 key = None
@@ -2184,8 +1678,6 @@ class FeishuAdapter(PlatformAdapter):
                 )
                 if mid:
                     last_id = mid
-                    if message.progress:
-                        self._record_progress_id(message.chat_id, mid)
         for att in message.attachments:
             if not att.data:
                 continue
@@ -2197,110 +1689,362 @@ class FeishuAdapter(PlatformAdapter):
                 if key:
                     last_id = self._deliver_raw(message.chat_id, "image", {"image_key": key}, None) or last_id
             else:
-                key = self._upload_file(lark, client, att.name, att.data)
+                try:
+                    key = self.run_async(self._async_upload_file(att.name, att.data))
+                except Exception:  # noqa: BLE001
+                    key = None
                 if key:
                     last_id = self._deliver_raw(message.chat_id, "file", {"file_key": key}, None) or last_id
-        if not message.progress:
-            for pid in self._pop_progress_ids(message.chat_id):
-                self.delete(message.chat_id, pid)
         return last_id
 
-    def edit(self, chat_id: str, message_id: str, text: str) -> bool:
-        """Update an in-flight Feishu interactive progress card in place via PATCH."""
-        if not message_id:
-            return False
-        encoded = json.dumps(build_markdown_card(text), ensure_ascii=False)
-        try:
-            lark = self._load_lark()
-            client = self._ensure_client()
-            im_v1 = getattr(getattr(lark, "api", None), "im", None)
-            v1_mod = getattr(im_v1, "v1", None) if im_v1 is not None else None
-            msg_svc = getattr(getattr(getattr(client, "im", None), "v1", None), "message", None)
-            if (
-                v1_mod is not None
-                and hasattr(v1_mod, "PatchMessageRequest")
-                and hasattr(v1_mod, "PatchMessageRequestBody")
-                and msg_svc is not None
-                and hasattr(msg_svc, "patch")
-            ):
-                req = (
-                    v1_mod.PatchMessageRequest.builder()
-                    .message_id(message_id)
-                    .request_body(v1_mod.PatchMessageRequestBody.builder().content(encoded).build())
-                    .build()
-                )
-                resp = msg_svc.patch(req)
-                return bool(resp.success())
-            if self.app_id and self.app_secret:
-                token = self.get_tenant_access_token()
-                self._http_json(
-                    "PATCH",
-                    f"/open-apis/im/v1/messages/{message_id}",
-                    body={"content": encoded},
-                    bearer=token,
-                )
-                return True
-        except Exception:  # noqa: BLE001
-            return False
-        return False
-
-    def delete(self, chat_id: str, message_id: str) -> bool:
-        """Withdraw/delete a transient Feishu progress message, ignoring missing-scope failures."""
-        if not message_id:
-            return False
-        self._remove_progress_id(chat_id, message_id)
+    def _mark_cardkit_fallback(self, exc: BaseException) -> None:
+        auth_url = _resolve_cardkit_auth_url(exc, app_id=self.app_id, domain=self.domain)
         with self._lock:
-            if message_id in self._deleted_ids:
-                return False
-            self._deleted_ids.append(message_id)
-            if len(self._deleted_ids) > 200:
-                del self._deleted_ids[: len(self._deleted_ids) - 200]
-        try:
-            lark = self._load_lark()
-            client = self._ensure_client()
-            im_v1 = getattr(getattr(lark, "api", None), "im", None)
-            v1_mod = getattr(im_v1, "v1", None) if im_v1 is not None else None
-            msg_svc = getattr(getattr(getattr(client, "im", None), "v1", None), "message", None)
-            if (
-                v1_mod is not None
-                and hasattr(v1_mod, "DeleteMessageRequest")
-                and msg_svc is not None
-                and hasattr(msg_svc, "delete")
-            ):
-                req = v1_mod.DeleteMessageRequest.builder().message_id(message_id).build()
-                resp = msg_svc.delete(req)
-                return bool(resp.success())
-            if self.app_id and self.app_secret:
-                token = self.get_tenant_access_token()
-                self._http_json(
-                    "DELETE",
-                    f"/open-apis/im/v1/messages/{message_id}",
-                    bearer=token,
+            self._cardkit_available = False
+            if auth_url:
+                self._cardkit_auth_url = auth_url
+            should_log = not self._cardkit_fallback_logged
+            self._cardkit_fallback_logged = True
+        if should_log:
+            url_hint = f" Grant URL: {auth_url}." if auth_url else ""
+            logger.warning(
+                "CardKit scopes cardkit:card:write / cardkit:card not enabled; "
+                "falling back to in-place PATCH zero-recall cards (%s). "
+                "Upgrade via `ray gateway feishu-init --upgrade-scopes`.%s",
+                type(exc).__name__,
+                url_hint,
+            )
+
+    async def create_turn_card(
+        self,
+        chat_id: str,
+        initial_text: str,
+        *,
+        reply_to: str = "",
+        summary: str = "",
+    ) -> dict[str, Any] | None:
+        """Create a single live card via CardKit v1 streaming, auto-falling back to PATCH."""
+        channel = self._ensure_channel()
+        with self._lock:
+            try_cardkit = self._cardkit_available is not False
+        if (
+            try_cardkit
+            and hasattr(channel, "create_card_instance")
+            and hasattr(channel, "send_card_by_reference")
+        ):
+            try:
+                spec = build_streaming_card_spec(initial_text, summary=summary)
+                card_id = await channel.create_card_instance(spec)
+                res = await channel.send_card_by_reference(
+                    chat_id,
+                    card_id,
+                    receive_id_type="chat_id",
+                    reply_to=reply_to or None,
                 )
-                return True
+                mid = str(getattr(res, "message_id", "") or "").strip()
+                if getattr(res, "success", False) and mid:
+                    with self._lock:
+                        self._cardkit_available = True
+                    return {
+                        "mode": "cardkit",
+                        "card_id": str(card_id),
+                        "message_id": mid,
+                        "sequence": 0,
+                        "chat_id": chat_id,
+                    }
+                code, msg = _extract_result_code_msg(res)
+                err = FeishuApiError(msg or "send_card_by_reference failed", code=code)
+                if _is_cardkit_permission_error(err):
+                    self._mark_cardkit_fallback(err)
+                else:
+                    logger.warning("CardKit send_card_by_reference failed; falling back to PATCH: %s", err)
+            except Exception as exc:  # noqa: BLE001
+                if _is_cardkit_permission_error(exc):
+                    self._mark_cardkit_fallback(exc)
+                else:
+                    logger.warning("CardKit create_card_instance failed; falling back to PATCH: %s", exc)
+
+        patch_card = build_live_patch_card(initial_text, summary=summary)
+        mid = await self._async_deliver_raw(chat_id, "interactive", patch_card, reply_to or None)
+        if not mid:
+            return None
+        return {
+            "mode": "patch",
+            "card_id": None,
+            "message_id": mid,
+            "sequence": 0,
+            "chat_id": chat_id,
+        }
+
+    async def update_turn_card(self, handle: dict[str, Any], live_markdown: str) -> None:
+        """Stream live markdown into the existing turn card (CardKit element or PATCH fallback)."""
+        if not isinstance(handle, dict):
+            return
+        channel = self._ensure_channel()
+        message_id = str(handle.get("message_id") or "").strip()
+        if handle.get("mode") == "cardkit" and handle.get("card_id"):
+            seq = int(handle.get("sequence") or 0) + 1
+            handle["sequence"] = seq
+            try:
+                await channel.update_card_element_content(
+                    str(handle["card_id"]),
+                    STREAM_ELEMENT_ID,
+                    live_markdown,
+                    seq,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001
+                if _is_cardkit_permission_error(exc):
+                    self._mark_cardkit_fallback(exc)
+                else:
+                    logger.warning("CardKit element update failed; switching card to PATCH: %s", exc)
+                handle["mode"] = "patch"
+        if message_id and hasattr(channel, "update_card"):
+            try:
+                await channel.update_card(message_id, build_live_patch_card(live_markdown))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Feishu live PATCH card update failed: %s", type(exc).__name__)
+
+    async def _async_send_card_with_fallback(
+        self,
+        chat_id: str,
+        rich_card: dict[str, Any],
+        safe_card: dict[str, Any],
+        plain_chunk: str,
+        reply_to: str | None,
+    ) -> str | None:
+        try:
+            mid = await self._async_deliver_raw(chat_id, "interactive", rich_card, reply_to)
+            if mid:
+                return mid
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu rich card delivery failed: %s", type(exc).__name__)
+        try:
+            mid = await self._async_deliver_raw(chat_id, "interactive", safe_card, reply_to)
+            if mid:
+                return mid
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu safe card fallback failed: %s", type(exc).__name__)
+        return await self._async_deliver_raw(chat_id, "text", {"text": plain_chunk}, reply_to)
+
+    async def finalize_turn_card(
+        self,
+        handle: dict[str, Any] | None,
+        *,
+        answer_md: str,
+        process_panel: dict[str, Any] | None = None,
+        footer_text: str = "",
+        chat_id: str = "",
+        reply_to: str = "",
+        attachments: Sequence[Attachment] = (),
+    ) -> list[str]:
+        """Finalize the exact same turn card in place with ZERO recalls/deletes."""
+        channel = self._ensure_channel()
+        target_chat = str(chat_id or (handle.get("chat_id") if isinstance(handle, dict) else "") or "").strip()
+        if isinstance(handle, dict) and handle.get("mode") == "cardkit" and handle.get("card_id"):
+            seq = int(handle.get("sequence") or 0) + 1
+            handle["sequence"] = seq
+            if hasattr(channel, "finish_streaming_card"):
+                try:
+                    await channel.finish_streaming_card(str(handle["card_id"]), seq)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("CardKit finish_streaming_card skipped: %s", type(exc).__name__)
+
+        resolve_dirs = self._default_resolve_dirs()
+        upload_cache: dict[bytes, str | None] = {}
+        for img_path in collect_local_image_paths(
+            answer_md,
+            resolve_dirs=resolve_dirs,
+            max_images=DEFAULT_MAX_IMAGES,
+            max_image_bytes=MAX_IMAGE_BYTES,
+        ):
+            try:
+                blob = img_path.read_bytes()
+            except OSError:
+                continue
+            digest = hashlib.sha256(blob).digest()
+            if digest not in upload_cache:
+                upload_cache[digest] = await self._async_upload_image(blob, file_name=img_path.name)
+
+        def _cached_lookup(data: bytes) -> str | None:
+            return upload_cache.get(hashlib.sha256(data).digest())
+
+        cards, chunks = build_final_turn_card(
+            answer_md,
+            process_panel=process_panel,
+            footer_text=footer_text,
+            upload_image=_cached_lookup,
+            resolve_dirs=resolve_dirs,
+            max_chunk_chars=self.max_message_chars,
+            max_image_bytes=MAX_IMAGE_BYTES,
+        )
+        safe_cards, _ = build_final_turn_card(
+            answer_md,
+            process_panel=process_panel,
+            footer_text=footer_text,
+            safe_degraded=True,
+            max_chunk_chars=self.max_message_chars,
+            max_image_bytes=MAX_IMAGE_BYTES,
+        )
+
+        embedded_keys: set[str] = set()
+        for card in cards:
+            for elem in card.get("body", {}).get("elements", []):
+                if elem.get("tag") == "img" and elem.get("img_key"):
+                    embedded_keys.add(str(elem["img_key"]))
+
+        delivered_ids: list[str] = []
+        handle_mid = str(handle.get("message_id") or "").strip() if isinstance(handle, dict) else ""
+        if handle_mid and hasattr(channel, "update_card"):
+            updated = False
+            for candidate in (cards[0], safe_cards[0]):
+                try:
+                    res = await channel.update_card(handle_mid, candidate)
+                    if getattr(res, "success", False):
+                        delivered_ids.append(handle_mid)
+                        updated = True
+                        break
+                    code, msg = _extract_result_code_msg(res)
+                    logger.warning("Feishu final update_card failed: code=%s msg=%s", code, msg)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Feishu final update_card raised: %s", type(exc).__name__)
+            if not updated and target_chat:
+                fb_id = await self._async_deliver_raw(target_chat, "text", {"text": chunks[0]}, None)
+                if fb_id:
+                    delivered_ids.append(fb_id)
+        elif target_chat:
+            first_id = await self._async_send_card_with_fallback(
+                target_chat,
+                cards[0],
+                safe_cards[0],
+                chunks[0],
+                reply_to or None,
+            )
+            if first_id:
+                delivered_ids.append(first_id)
+
+        if target_chat:
+            for idx in range(1, len(cards)):
+                safe_i = safe_cards[idx] if idx < len(safe_cards) else build_safe_markdown_card(chunks[idx])
+                extra_id = await self._async_send_card_with_fallback(
+                    target_chat,
+                    cards[idx],
+                    safe_i,
+                    chunks[idx],
+                    None,
+                )
+                if extra_id:
+                    delivered_ids.append(extra_id)
+            for att in attachments:
+                if not att.data:
+                    continue
+                if att.kind == "image":
+                    digest = hashlib.sha256(att.data).digest()
+                    if digest in upload_cache and upload_cache[digest] in embedded_keys:
+                        continue
+                    key = upload_cache.get(digest)
+                    if key is None:
+                        key = await self._async_upload_image(att.data, file_name=att.name)
+                        upload_cache[digest] = key
+                    if key:
+                        mid = await self._async_deliver_raw(target_chat, "image", {"image_key": key}, None)
+                        if mid:
+                            delivered_ids.append(mid)
+                else:
+                    key = await self._async_upload_file(att.name, att.data)
+                    if key:
+                        mid = await self._async_deliver_raw(target_chat, "file", {"file_key": key}, None)
+                        if mid:
+                            delivered_ids.append(mid)
+        return delivered_ids
+
+    def edit(self, chat_id: str, message_id: str, text: str) -> bool:
+        """Update an in-flight Feishu interactive card in place via official SDK update_card."""
+        if not message_id:
+            return False
+        card = build_markdown_card(text)
+        try:
+            channel = self._ensure_channel()
+            res = self.run_async(channel.update_card(message_id, card))
+            return bool(getattr(res, "success", False))
         except Exception:  # noqa: BLE001
             return False
-        return False
 
     def react(self, chat_id: str, message_id: str, emoji: str) -> bool:
         if not message_id:
             return False
+        emoji_name = _emoji_type(emoji)
         try:
-            lark = self._load_lark()
-            client = self._ensure_client()
-            req = (
-                lark.api.im.v1.CreateMessageReactionRequest.builder()
-                .message_id(message_id)
-                .request_body(
-                    lark.api.im.v1.CreateMessageReactionRequestBody.builder()
-                    .reaction_type(
-                        lark.api.im.v1.Emoji.builder().emoji_type(_emoji_type(emoji)).build()
-                    )
-                    .build()
-                )
-                .build()
-            )
-            resp = client.im.v1.message_reaction.create(req)
-            return bool(resp.success())
+            channel = self._ensure_channel()
+            res = self.run_async(channel.add_reaction(message_id, emoji_name))
+            ok = bool(getattr(res, "success", False))
+            if ok:
+                raw = getattr(res, "raw", None)
+                data = raw.get("data") if isinstance(raw, dict) else None
+                rid = str(data.get("reaction_id") or "").strip() if isinstance(data, dict) else ""
+                if rid:
+                    with self._lock:
+                        while len(self._reaction_ids) >= _REACTION_CACHE_MAX:
+                            oldest = next(iter(self._reaction_ids))
+                            self._reaction_ids.pop(oldest, None)
+                        self._reaction_ids[(message_id, emoji_name)] = rid
+            return ok
         except Exception:  # noqa: BLE001
             return False
+
+    def unreact(self, chat_id: str, message_id: str, emoji: str = "THINKING", reaction_id: str = "") -> bool:
+        if not message_id:
+            return False
+        emoji_name = _emoji_type(emoji) if emoji else ""
+        rid = str(reaction_id or "").strip()
+        if not rid:
+            with self._lock:
+                if emoji_name:
+                    rid = self._reaction_ids.pop((message_id, emoji_name), "")
+                else:
+                    for key in list(self._reaction_ids):
+                        if key[0] == message_id:
+                            rid = self._reaction_ids.pop(key)
+                            break
+        if not rid:
+            return False
+        try:
+            channel = self._ensure_channel()
+            res = self.run_async(channel.remove_reaction(message_id, rid))
+            return bool(getattr(res, "success", False))
+        except Exception:  # noqa: BLE001
+            return False
+
+
+__all__ = [
+    "CHANNEL_SECRET_FIELDS",
+    "DEFAULT_MAX_IMAGES",
+    "FeishuAdapter",
+    "FeishuApiError",
+    "MAX_IMAGE_BYTES",
+    "MAX_MESSAGE_CHARS",
+    "MAX_NATIVE_TABLES",
+    "MAX_TABLE_COLUMNS",
+    "SECRET_CARD_KINDS",
+    "SECRET_NONCE_MAX",
+    "SECRET_NONCE_TTL_S",
+    "STREAM_ELEMENT_ID",
+    "build_collapsible_process_panel",
+    "build_final_turn_card",
+    "build_live_patch_card",
+    "build_live_progress_markdown",
+    "build_markdown_card",
+    "build_safe_markdown_card",
+    "build_secret_input_card",
+    "build_secret_result_card",
+    "build_streaming_card_spec",
+    "clean_card_summary",
+    "collect_local_image_paths",
+    "extract_post_content",
+    "format_elapsed",
+    "format_turn_footer",
+    "has_markdown_formatting",
+    "normalize_secret_kind",
+    "parse_feishu_event",
+    "transcribe_audio_file",
+]

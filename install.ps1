@@ -7,7 +7,7 @@
 #   & ([scriptblock]::Create((irm https://github.com/22-ai-00/ray/releases/latest/download/install.ps1))) -Version v0.2.6 -Upgrade -NoSetup
 #
 # Local checkout:
-#   .\install.ps1                 # installs all channel extras ([all]: lark-oapi + segno + websockets)
+#   .\install.ps1                 # installs all channel extras ([all]: lark-channel-sdk + lark-oapi + segno + websockets)
 #   .\install.ps1 -Feishu         # Feishu WS + QR setup only ([feishu])
 #   .\install.ps1 -NoChannels     # core + Telegram + Email only (pure stdlib)
 #   .\install.ps1 -Editable       # editable install for local development
@@ -81,8 +81,8 @@ function Show-Usage {
         Write-Host '用法：install.ps1 [选项]'
         Write-Host ''
         Write-Host '选项：'
-        Write-Host '  -All                 安装全部消息通道依赖（lark-oapi + segno + websockets）[默认]'
-        Write-Host '  -Feishu              仅安装飞书 WebSocket 与扫码依赖（lark-oapi + segno）'
+        Write-Host '  -All                 安装全部消息通道依赖（lark-channel-sdk + lark-oapi + segno + websockets）[默认]'
+        Write-Host '  -Feishu              仅安装飞书与扫码依赖（lark-channel-sdk + lark-oapi + segno）'
         Write-Host '  -NoChannels          跳过可选通道依赖（Telegram 与 Email 保持纯标准库）'
         Write-Host '  -NoFeishu            -NoChannels 的别名'
         Write-Host '  -Editable            以可编辑模式安装本地源码目录'
@@ -99,8 +99,8 @@ function Show-Usage {
         Write-Host 'Usage: install.ps1 [options]'
         Write-Host ''
         Write-Host 'Options:'
-        Write-Host '  -All                 Include all channel extras (lark-oapi + segno + websockets) [default]'
-        Write-Host '  -Feishu              Include Feishu WS + QR extras only (lark-oapi + segno)'
+        Write-Host '  -All                 Include all channel extras (lark-channel-sdk + lark-oapi + segno + websockets) [default]'
+        Write-Host '  -Feishu              Include Feishu + QR extras only (lark-channel-sdk + lark-oapi + segno)'
         Write-Host '  -NoChannels          Skip optional channel extras (Telegram + Email remain stdlib)'
         Write-Host '  -NoFeishu            Alias for -NoChannels'
         Write-Host '  -Editable            Install a local checkout in editable mode'

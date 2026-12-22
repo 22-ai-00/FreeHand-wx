@@ -10,7 +10,7 @@
 #   curl -fsSL https://github.com/22-ai-00/ray/releases/latest/download/install.sh | sh -s -- --upgrade
 #
 # Local checkout:
-#   ./install.sh                  # installs with all channel extras ([all]: lark-oapi + websockets) by default
+#   ./install.sh                  # installs with all channel extras ([all]: lark-channel-sdk + lark-oapi + websockets) by default
 #   ./install.sh --feishu         # Feishu WS only ([feishu])
 #   ./install.sh --no-channels    # core + Telegram + Email only (no extra deps)
 #   ./install.sh --editable       # editable install for local development
@@ -169,8 +169,8 @@ usage() {
 用法：install.sh [选项]
 
 选项：
-  --all                 安装全部消息通道依赖（lark-oapi + websockets）[默认]
-  --feishu              仅安装飞书 WebSocket 依赖（lark-oapi）
+  --all                 安装全部消息通道依赖（lark-channel-sdk + lark-oapi + websockets）[默认]
+  --feishu              仅安装飞书依赖（lark-channel-sdk + lark-oapi）
   --no-channels         跳过可选通道依赖（Telegram 与 Email 保持纯标准库）
   --no-feishu           --no-channels 的别名
   --editable            以可编辑模式安装本地源码目录
@@ -189,8 +189,8 @@ EOF
 Usage: install.sh [options]
 
 Options:
-  --all                 Include all channel dependencies (lark-oapi + websockets) [default]
-  --feishu              Include Feishu WebSocket support only (lark-oapi)
+  --all                 Include all channel dependencies (lark-channel-sdk + lark-oapi + websockets) [default]
+  --feishu              Include Feishu support only (lark-channel-sdk + lark-oapi)
   --no-channels         Skip optional channel dependencies (Telegram + Email remain stdlib)
   --no-feishu           Alias for --no-channels
   --editable            Install a local checkout in editable mode

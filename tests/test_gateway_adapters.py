@@ -10,7 +10,6 @@ from types import SimpleNamespace
 
 from freehand.gateway.adapters.feishu import (
     FeishuAdapter,
-    FeishuApiError,
     build_markdown_card,
     extract_post_content,
     has_markdown_formatting,
@@ -18,7 +17,6 @@ from freehand.gateway.adapters.feishu import (
 )
 from freehand.gateway.adapters.telegram import TelegramAdapter, encode_multipart_formdata, parse_telegram_update
 from freehand.gateway.types import Attachment, OutboundMessage
-import pytest
 
 
 def test_feishu_parse_text_post_image_file_mentions_and_filters():
@@ -112,163 +110,69 @@ def test_feishu_parse_text_post_image_file_mentions_and_filters():
 
 
 def test_feishu_adapter_missing_sdk_graceful_error(monkeypatch):
-    monkeypatch.setitem(sys.modules, "lark_oapi", None)
+    monkeypatch.setitem(sys.modules, "lark_channel", None)
     adapter = FeishuAdapter({"app_id": "id", "app_secret": "sec"})
     adapter.start(lambda msg: None)
     st = adapter.status()
-    assert st["state"] == "error" and "lark-oapi" in (st["error"] or "")
+    assert st["state"] == "error" and "lark-channel-sdk" in (st["error"] or "")
 
 
-def test_feishu_adapter_mocked_send_chunk_and_react():
+def test_feishu_adapter_mocked_send_chunk_react_and_unreact():
     calls = []
 
-    class _Builder:
-        def __init__(self, tag):
-            self._tag = tag
-            self._data = {}
+    class _FakeChannel:
+        async def send(self, to, payload, opts=None):
+            action = "reply" if (opts or {}).get("reply_to") else "create"
+            calls.append((action, to, payload))
+            return SimpleNamespace(success=True, message_id=f"m_{len(calls)}", error=None, raw={"code": 0})
 
-        def __getattr__(self, name):
-            def setter(val):
-                self._data[name] = val
-                return self
-            return setter
+        async def upload_media(self, source, *, kind, file_name=""):
+            calls.append(("upload", kind, source.buffer))
+            return "ik_1"
 
-        def build(self):
-            return SimpleNamespace(tag=self._tag, data=self._data)
+        async def add_reaction(self, message_id, emoji_type):
+            calls.append(("react", message_id, emoji_type))
+            return SimpleNamespace(success=True, raw={"code": 0, "data": {"reaction_id": "rx_1"}})
 
-    def _ok(data=None):
-        return SimpleNamespace(success=lambda: True, data=data)
+        async def remove_reaction(self, message_id, reaction_id):
+            calls.append(("unreact", message_id, reaction_id))
+            return SimpleNamespace(success=True, raw={"code": 0})
 
-    fake_client = SimpleNamespace(
-        im=SimpleNamespace(
-            v1=SimpleNamespace(
-                message=SimpleNamespace(
-                    reply=lambda req: (calls.append(("reply", req.data)), _ok(SimpleNamespace(message_id="m_r")))[1],
-                    create=lambda req: (calls.append(("create", req.data)), _ok(SimpleNamespace(message_id="m_c")))[1],
-                ),
-                message_reaction=SimpleNamespace(
-                    create=lambda req: (calls.append(("react", req.data)), _ok())[1],
-                ),
-                image=SimpleNamespace(
-                    create=lambda req: (calls.append(("img", req.data)), _ok(SimpleNamespace(image_key="ik_1")))[1],
-                ),
-            )
-        )
-    )
-    fake_lark = SimpleNamespace(
-        api=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(
-            ReplyMessageRequest=SimpleNamespace(builder=lambda: _Builder("reply")),
-            ReplyMessageRequestBody=SimpleNamespace(builder=lambda: _Builder("reply_body")),
-            CreateMessageRequest=SimpleNamespace(builder=lambda: _Builder("create")),
-            CreateMessageRequestBody=SimpleNamespace(builder=lambda: _Builder("create_body")),
-            CreateMessageReactionRequest=SimpleNamespace(builder=lambda: _Builder("react")),
-            CreateMessageReactionRequestBody=SimpleNamespace(builder=lambda: _Builder("react_body")),
-            Emoji=SimpleNamespace(builder=lambda: _Builder("emoji")),
-            CreateImageRequest=SimpleNamespace(builder=lambda: _Builder("img")),
-            CreateImageRequestBody=SimpleNamespace(builder=lambda: _Builder("img_body")),
-        )))
-    )
-    adapter = FeishuAdapter({"app_id": "a", "app_secret": "s"}, client=fake_client, lark_module=fake_lark)
-    adapter.max_message_chars = 60
-    mid = adapter.send(OutboundMessage(
-        chat_id="oc_1",
-        text="A" * 130,
-        reply_to="om_orig",
-        attachments=[Attachment(kind="image", name="x.png", mime="image/png", data=b"\x89PNG")],
-    ))
-    assert mid is not None
-    assert calls[0][0] == "reply"
-    assert sum(1 for k, _ in calls if k == "create") >= 2
-    assert any(k == "img" for k, _ in calls)
-    assert adapter.react("oc_1", "om_orig", "THINKING") is True
+    adapter = FeishuAdapter({"app_id": "a", "app_secret": "s"}, channel=_FakeChannel())
+    try:
+        adapter.max_message_chars = 60
+        mid = adapter.send(OutboundMessage(
+            chat_id="oc_1",
+            text="A" * 130,
+            reply_to="om_orig",
+            attachments=[Attachment(kind="image", name="x.png", mime="image/png", data=b"\x89PNG")],
+        ))
+        assert mid is not None
+        assert calls[0][0] == "reply"
+        assert sum(1 for k, _, _ in calls if k == "create") >= 2
+        assert any(k == "upload" for k, _, _ in calls)
+        assert adapter.react("oc_1", "om_orig", "THINKING") is True
+        assert adapter.unreact("oc_1", "om_orig", "THINKING") is True
+        assert ("unreact", "om_orig", "rx_1") in calls
+    finally:
+        adapter.stop()
 
 
-def test_feishu_token_cache_refresh_errors_and_bot_info():
-    calls = []
-
-    def fake_opener(req, timeout=15.0):
-        calls.append(req.full_url)
-        if req.full_url.endswith("/open-apis/auth/v3/tenant_access_token/internal"):
-            return _FakeResp(json.dumps({
-                "code": 0,
-                "msg": "ok",
-                "tenant_access_token": f"fake-tok-{len(calls)}",
-                "expire": 7200,
-            }).encode("utf-8"))
-        if req.full_url.endswith("/open-apis/bot/v3/info"):
-            return _FakeResp(json.dumps({
-                "code": 0,
-                "msg": "ok",
-                "bot": {"app_name": "lobe-test", "open_id": "ou_bot_123", "activate_status": 2},
-            }).encode("utf-8"))
-        raise urllib.error.HTTPError(req.full_url, 404, "not found", {}, None)
-
-    adapter = FeishuAdapter({"app_id": "a", "app_secret": "s"}, opener=fake_opener)
-    t1 = adapter.get_tenant_access_token()
-    t2 = adapter.get_tenant_access_token()
-    assert t1 == t2 and len(calls) == 1
-    t3 = adapter.get_tenant_access_token(force_refresh=True)
-    assert t3 != t1 and len(calls) == 2
-
-    bot = adapter.fetch_bot_info()
-    assert bot["app_name"] == "lobe-test"
-    assert adapter.bot_open_id == "ou_bot_123"
-    st = adapter.status()
-    assert st["bot_name"] == "lobe-test" and st["bot_open_id"] == "ou_bot_123"
-
-    # Non-zero code raises FeishuApiError with code attached.
-    def err_opener(req, timeout=15.0):
-        return _FakeResp(json.dumps({"code": 10014, "msg": "app secret invalid"}).encode("utf-8"))
-
-    bad = FeishuAdapter({"app_id": "a", "app_secret": "bad"}, opener=err_opener)
-    with pytest.raises(FeishuApiError) as exc_info:
-        bad.get_tenant_access_token()
-    assert exc_info.value.code == 10014 and "app secret invalid" in str(exc_info.value)
-
-
-def test_feishu_async_ws_lifecycle_error_formatting_and_restart():
-    import asyncio
-
+def test_feishu_async_sdk_lifecycle_error_formatting_and_restart():
     # 1. Connect failure must NOT report "connected" and must format actionable diagnostics.
-    class _FakeWsFail:
-        def __init__(self, *args, **kwargs):
-            self._conn = None
+    class _FailChannel:
+        def on(self, _ev, _fn):
+            return lambda: None
 
-        async def _connect(self):
+        async def connect_until_ready(self, timeout=20.0):
             exc = RuntimeError("event subscription long connection disabled")
             exc.code = 1000040350
             raise exc
 
-        async def _disconnect(self):
-            self._conn = None
+        async def stop_background(self):
+            return None
 
-    def _bot_ok(req, timeout=15.0):
-        if req.full_url.endswith("/tenant_access_token/internal"):
-            return _FakeResp(json.dumps({"code": 0, "tenant_access_token": "tok", "expire": 7200}).encode())
-        return _FakeResp(json.dumps({
-            "code": 0,
-            "bot": {"app_name": "lobe-mock", "open_id": "ou_mock", "activate_status": 2},
-        }).encode())
-
-    def _make_mock_lark(ws_cls):
-        ws_client_mod = SimpleNamespace(loop=None)
-        return SimpleNamespace(
-            FEISHU_DOMAIN="https://open.feishu.cn",
-            Client=SimpleNamespace(builder=lambda: SimpleNamespace(
-                app_id=lambda v: SimpleNamespace(
-                    app_secret=lambda v: SimpleNamespace(
-                        domain=lambda v: SimpleNamespace(build=lambda: SimpleNamespace())
-                    )
-                )
-            )),
-            EventDispatcherHandler=SimpleNamespace(builder=lambda a, b: SimpleNamespace(
-                register_p2_im_message_receive_v1=lambda fn: SimpleNamespace(build=lambda: object())
-            )),
-            ws=SimpleNamespace(Client=ws_cls, client=ws_client_mod),
-        )
-
-    fail_lark = _make_mock_lark(_FakeWsFail)
-    adapter = FeishuAdapter({"app_id": "a", "app_secret": "s"}, lark_module=fail_lark, opener=_bot_ok)
+    adapter = FeishuAdapter({"app_id": "a", "app_secret": "s"}, channel=_FailChannel())
     adapter.start(lambda m: None)
     end = time.time() + 5.0
     while time.time() < end and not adapter.status().get("error"):
@@ -280,91 +184,83 @@ def test_feishu_async_ws_lifecycle_error_formatting_and_restart():
     adapter.stop()
     assert adapter.status()["state"] == "stopped"
 
-    # 2. Successful connect transitions to connected, stops fast, and restarts cleanly.
+    # 2. Successful connect resolves bot identity, stops fast (<1s), and restarts cleanly.
     connects = []
     disconnects = []
 
-    class _FakeWsOk:
-        def __init__(self, *args, **kwargs):
-            self._conn = None
+    class _OkChannel:
+        def __init__(self):
+            self._connected = False
+            self.bot_identity = SimpleNamespace(open_id="ou_mock", name="lobe-mock")
 
-        async def _connect(self):
+        def on(self, _ev, _fn):
+            return lambda: None
+
+        async def connect_until_ready(self, timeout=20.0):
             connects.append(1)
-            self._conn = object()
+            self._connected = True
 
-        async def _ping_loop(self):
-            while True:
-                await asyncio.sleep(0.05)
-
-        async def _disconnect(self):
-            if self._conn is not None:
+        async def stop_background(self):
+            if self._connected:
                 disconnects.append(1)
-            self._conn = None
+            self._connected = False
 
-    ok_lark = _make_mock_lark(_FakeWsOk)
-    adapter2 = FeishuAdapter({"app_id": "a", "app_secret": "s"}, lark_module=ok_lark, opener=_bot_ok)
+        def connection_snapshot(self):
+            return SimpleNamespace(
+                state="connected" if self._connected else "idle",
+                ready=self._connected,
+                reconnect_attempts=0,
+                last_error=None,
+            )
+
+    adapter2 = FeishuAdapter({"app_id": "a", "app_secret": "s"}, channel=_OkChannel())
     for expected in (1, 2):
         adapter2.start(lambda m: None)
         end2 = time.time() + 5.0
         while time.time() < end2 and adapter2.status()["state"] != "connected":
             time.sleep(0.05)
-        assert adapter2.status()["state"] == "connected"
+        st2 = adapter2.status()
+        assert st2["state"] == "connected"
+        assert st2["bot_name"] == "lobe-mock" and st2["bot_open_id"] == "ou_mock"
         assert len(connects) == expected
         t0 = time.monotonic()
         adapter2.stop()
-        assert time.monotonic() - t0 < 2.0
+        assert time.monotonic() - t0 < 1.0
         assert adapter2.status()["state"] == "stopped"
         assert len(disconnects) == expected
 
 
-def test_feishu_reaction_handlers_markdown_cards_fallback_and_progress_cleanup():
-    # 1. Reaction event no-op handlers registered on EventDispatcherHandler builder.
+def test_feishu_event_registration_markdown_cards_fallback_edit_and_zero_recall():
     registered = []
+    patched = []
+    recalls = []
 
-    class _Builder:
-        def register_p2_im_message_receive_v1(self, fn):
-            registered.append("receive_v1")
-            return self
+    class _FakeChannel:
+        def on(self, event_name, _fn):
+            registered.append(event_name)
+            return lambda: None
 
-        def register_p2_im_message_reaction_created_v1(self, fn):
-            registered.append("reaction_created_v1")
-            return self
+        async def connect_until_ready(self, timeout=20.0):
+            return None
 
-        def register_p2_im_message_reaction_deleted_v1(self, fn):
-            registered.append("reaction_deleted_v1")
-            return self
+        async def stop_background(self):
+            return None
 
-        def build(self):
-            return object()
+        async def update_card(self, message_id, card):
+            patched.append((message_id, card))
+            return SimpleNamespace(success=True, message_id=message_id, error=None, raw={"code": 0})
 
-    class _FakeWsNoop:
-        def __init__(self, *args, **kwargs):
-            pass
+        async def recall_message(self, message_id):
+            recalls.append(message_id)
+            return SimpleNamespace(success=True)
 
-        def start(self):
-            pass
-
-    mock_lark = SimpleNamespace(
-        FEISHU_DOMAIN="https://open.feishu.cn",
-        Client=SimpleNamespace(builder=lambda: SimpleNamespace(
-            app_id=lambda v: SimpleNamespace(
-                app_secret=lambda v: SimpleNamespace(
-                    domain=lambda v: SimpleNamespace(build=lambda: SimpleNamespace())
-                )
-            )
-        )),
-        EventDispatcherHandler=SimpleNamespace(builder=lambda a, b: _Builder()),
-        ws=SimpleNamespace(Client=_FakeWsNoop),
-    )
-    ad_reg = FeishuAdapter({"app_id": "a", "app_secret": "s", "bot_open_id": "ou_b"}, lark_module=mock_lark)
+    ad_reg = FeishuAdapter({"app_id": "a", "app_secret": "s", "bot_open_id": "ou_b"}, channel=_FakeChannel())
     ad_reg.start(lambda m: None)
-    time.sleep(0.15)
+    time.sleep(0.1)
     ad_reg.stop()
-    assert "receive_v1" in registered
-    assert "reaction_created_v1" in registered
-    assert "reaction_deleted_v1" in registered
+    for ev in ("message", "cardAction", "reconnecting", "reconnected", "error"):
+        assert ev in registered
 
-    # 2. Markdown card detection & schema 2.0 payload + automatic plain-text fallback.
     assert has_markdown_formatting("plain text only") is False
     assert has_markdown_formatting("use `ls -la`") is True
     assert has_markdown_formatting("```py\nprint(1)\n```") is True
@@ -374,8 +270,6 @@ def test_feishu_reaction_handlers_markdown_cards_fallback_and_progress_cleanup()
     assert card["schema"] == "2.0" and card["body"]["elements"][0]["tag"] == "markdown"
 
     sent = []
-    patched = []
-    deleted = []
     fail_card = [False]
 
     def _deliver(cid, mtype, content, reply_to):
@@ -384,56 +278,27 @@ def test_feishu_reaction_handlers_markdown_cards_fallback_and_progress_cleanup()
         sent.append((cid, mtype, content, reply_to))
         return f"om_{len(sent)}"
 
-    class _ReqBuilder:
-        def __init__(self):
-            self._d = {}
-
-        def __getattr__(self, name):
-            def setter(v):
-                self._d[name] = v
-                return self
-            return setter
-
-        def build(self):
-            return SimpleNamespace(**self._d)
-
-    fake_client = SimpleNamespace(
-        im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace(
-            patch=lambda req: (patched.append(req), SimpleNamespace(success=lambda: True))[1],
-            delete=lambda req: (deleted.append(req.message_id), SimpleNamespace(success=lambda: True))[1],
-        )))
-    )
-    fake_lark = SimpleNamespace(api=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(
-        PatchMessageRequest=SimpleNamespace(builder=_ReqBuilder),
-        PatchMessageRequestBody=SimpleNamespace(builder=_ReqBuilder),
-        DeleteMessageRequest=SimpleNamespace(builder=_ReqBuilder),
-    ))))
-    ad = FeishuAdapter({"app_id": "a", "app_secret": "s"}, client=fake_client, lark_module=fake_lark)
+    ad = FeishuAdapter({"app_id": "a", "app_secret": "s"}, channel=_FakeChannel())
     ad._deliver_raw = _deliver
+    try:
+        pid = ad.send(OutboundMessage(chat_id="oc_1", text="Running `bash`…", progress=True))
+        assert pid == "om_1" and sent[0][1] == "interactive"
+        assert ad.edit("oc_1", pid, "Finished `bash`") is True
+        assert len(patched) == 1
+        assert patched[0][1]["body"]["elements"][0]["content"] == "Finished `bash`"
 
-    # Progress message sends as interactive card, records ID, and supports in-place PATCH edit.
-    pid = ad.send(OutboundMessage(chat_id="oc_1", text="Running `bash`…", progress=True))
-    assert pid == "om_1" and sent[0][1] == "interactive"
-    assert ad.edit("oc_1", pid, "Finished `bash`") is True
-    assert len(patched) == 1
-    assert json.loads(patched[0].request_body.content)["body"]["elements"][0]["content"] == "Finished `bash`"
+        # Final Markdown reply renders as interactive card with ZERO recall/delete calls.
+        final_id = ad.send(OutboundMessage(chat_id="oc_1", text="Result: `ok`", reply_to="om_user"))
+        assert final_id == "om_2" and sent[1][1] == "interactive"
+        assert ad.delete("oc_1", pid) is False
+        assert recalls == []
 
-    # Final Markdown reply renders as interactive card AND deletes the transient progress stub once!
-    final_id = ad.send(OutboundMessage(chat_id="oc_1", text="Result: `ok`", reply_to="om_user"))
-    assert final_id == "om_2" and sent[1][1] == "interactive"
-    assert deleted == ["om_1"]
-    assert ad.delete("oc_1", "om_1") is False  # deduplicated
-
-    # When card delivery fails, falls back gracefully to msg_type="text".
-    fail_card[0] = True
-    fb_id = ad.send(OutboundMessage(chat_id="oc_1", text="Fallback `code`"))
-    assert fb_id == "om_3" and sent[2][1] == "text" and sent[2][2]["text"] == "Fallback `code`"
-
-    # Delete permission error is swallowed cleanly and never raises.
-    fake_client.im.v1.message.delete = lambda req: (_ for _ in ()).throw(RuntimeError("no delete scope"))
-    p2 = ad.send(OutboundMessage(chat_id="oc_1", text="Running `bash`", progress=True))
-    assert p2 is not None
-    assert ad.send(OutboundMessage(chat_id="oc_1", text="All done")) is not None
+        # When card delivery fails, falls back gracefully to msg_type="text".
+        fail_card[0] = True
+        fb_id = ad.send(OutboundMessage(chat_id="oc_1", text="Fallback `code`"))
+        assert fb_id == "om_3" and sent[2][1] == "text" and sent[2][2]["text"] == "Fallback `code`"
+    finally:
+        ad.stop()
 
 
 def test_telegram_parse_updates_and_multipart():

@@ -1278,6 +1278,7 @@ def cmd_gateway(args: argparse.Namespace) -> int:
             bot_name=args.name,
             bot_desc=args.desc,
             app_id=args.app_id,
+            upgrade_scopes=bool(args.upgrade_scopes),
             show_qr=not bool(args.no_qr),
             reload_gateway=not bool(args.no_reload),
             output_fn=out_fn,
@@ -3041,6 +3042,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "platform": str(a.get("platform") or ""),
             "state": str(a.get("state") or ""),
             "error": auth_wizard.redact_detail(str(a.get("error") or "")) if a.get("error") else "",
+            **({"cardkit_mode": str(a["cardkit_mode"])} if a.get("cardkit_mode") else {}),
+            **({"cardkit_auth_url": str(a["cardkit_auth_url"])} if a.get("cardkit_auth_url") else {}),
         }
         for a in (gw_source.get("adapters") or [])
         if isinstance(a, dict)
@@ -3070,6 +3073,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     unpaired = [p for p in configured_channels if not safe_owners.get(p)]
     if unpaired:
         hints.append(f"freehand gateway allow {unpaired[0]} <user-id>")
+    for a in adapters_list:
+        if a["platform"] == "feishu" and a.get("cardkit_mode") == "patch_fallback":
+            grant_url = str(a.get("cardkit_auth_url") or "").strip()
+            if not grant_url:
+                fs_cfg = adapters_cfg.get("feishu") if isinstance(adapters_cfg.get("feishu"), dict) else {}
+                fs_app_id = str(fs_cfg.get("app_id") or "").strip()
+                if fs_app_id:
+                    host = "open.larksuite.com" if str(fs_cfg.get("domain") or "").lower() == "lark" else (
+                        "open.feishu.cn"
+                    )
+                    grant_url = (
+                        f"https://{host}/app/{fs_app_id}/auth"
+                        "?q=cardkit:card:write,cardkit:card&op_from=openapi&token_type=tenant"
+                    )
+            url_tail = f" or authorize directly at {grant_url}" if grant_url else ""
+            hints.append(
+                "Enable Feishu scopes cardkit:card:write and cardkit:card for CardKit v1 "
+                "typewriter streaming (auto PATCH fallback is active): run "
+                f"`ray gateway feishu-init --upgrade-scopes`{url_tail}."
+            )
+            break
 
     dedup_hints: list[str] = []
     for h in hints:
@@ -3624,6 +3648,14 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=t("可选：为已有应用通过扫码补齐权限并授权",
                "optional: authorize/upgrade an existing app via QR code"),
+    )
+    gp.add_argument(
+        "--upgrade-scopes",
+        action="store_true",
+        help=t(
+            "增量升级当前已配置飞书应用的权限（自动读取已有 App ID，补齐 CardKit 与卡片回调）",
+            "incrementally upgrade scopes on the currently configured Feishu app (CardKit & card callback)",
+        ),
     )
     gp.add_argument(
         "--no-qr",

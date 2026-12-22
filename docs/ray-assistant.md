@@ -62,6 +62,22 @@ port-qualified entries such as `10.20.30.40:8317` or `[fd00::/8]:8317`, `*`, and
 HTTP/WebSocket requests and non-runtime HTTP helpers, while remote non-bypassed calls continue respecting host
 proxy settings (including SOCKS proxies via `socksio`).
 
+### Official `lark-channel-sdk`, Zero-Recall Single-Card Streaming & Auto CardKit Scopes (`v0.2.8`)
+
+- **Official `lark-channel-sdk>=1.4.0` integration**: `FeishuAdapter` runs on Feishu's official `FeishuChannel`
+  SDK (`policy="open"` so Ray's hardcoded owner/pairing gate remains authoritative; `text_batch.delay_ms=0` and
+  `chat_queue.enabled=False` so `/stop` is never debounced or blocked). `lark-oapi>=1.10.0` stays in `[feishu]`
+  and `[all]` exclusively for official QR-code bot creation (`feishu_setup.py`).
+- **Zero-recall single-card streaming & collapsible process panel**: turns evolve ONE Feishu Card JSON 2.0
+  message in place with **zero message recalls/deletes**. When enabled, CardKit v1 streams typewriter updates via
+  `update_card_element_content`; on completion `finish_streaming_card` + `update_card` finalize the same card
+  with a collapsed `collapsible_panel` (`expanded: false`) containing thinking summary, tool steps, and retries,
+  plus native Card 2.0 tables, uploaded local images, and a subtle grey notation footer.
+- **Automatic CardKit fallback & scope-grant hint**: if `cardkit:card:write` / `cardkit:card` are not enabled
+  (e.g. error codes `99991672` / `99991679` / `99991680` / `99991681`), `FeishuAdapter` automatically falls back
+  to zero-recall in-place `PATCH` updates, exposes `cardkit_auth_url`, and `ray doctor` prints both the direct
+  console grant URL and `ray gateway feishu-init --upgrade-scopes`.
+
 ### Resilience, Failover Caps & Daemon Env Hygiene (`v0.2.7`)
 
 - **Bounded failover & gateway retries**: when a model failover chain has another candidate, Ray caps the
@@ -234,25 +250,27 @@ export EMAIL_ADDRESS=bot@example.com
 export EMAIL_PASSWORD=...
 ```
 
-### Feishu Official QR-Code One-Click Bot Creation (`v0.2.3`)
+### Feishu Official QR-Code One-Click Bot Creation (`v0.2.3`, upgraded in `v0.2.8`)
 
 Ray integrates Feishu's official QR registration flow (`lark_oapi.scene.registration.register_app`, shipped in
-`lark-oapi>=1.9.0`) with compact Unicode half-block terminal QR rendering (`segno>=1.6.0`, with automatic URL-only
+`lark-oapi>=1.10.0`) with compact Unicode half-block terminal QR rendering (`segno>=1.6.0`, with automatic URL-only
 fallback when `segno` is absent):
 
 ```sh
 # Recommended: scan a terminal QR code with mobile Feishu/Lark to create & authorize a bot
 ray gateway feishu-init
 ray gateway feishu-init --brand lark --name Ray --desc "Personal AI assistant"
-ray gateway feishu-init --app-id cli_xxx   # upgrade/authorize an existing app via QR
+ray gateway feishu-init --upgrade-scopes   # incrementally add CardKit & callback scopes to existing app
+ray gateway feishu-init --app-id cli_xxx   # upgrade/authorize a specific existing app via QR
 ray gateway feishu-init --no-qr --json     # URL only; strictly redacted JSON on stdout
 ```
 
-What it configures automatically (also the default option when picking `feishu` in `ray setup`):
+What it configures automatically via `DEFAULT_RAY_FEISHU_ADDONS` (`preset=True`; also the default option when
+picking `feishu` in `ray setup`):
 
 - **Scopes**: `im:message`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`,
-  `im:message:send_as_bot`, `im:message:update`, `im:message:recall`, `im:resource`, `im:chat:readonly`,
-  `contact:user.basic_profile:readonly`.
+  `im:message:send_as_bot`, `im:message:update`, `im:resource`, `im:chat:readonly`,
+  `contact:user.basic_profile:readonly`, **`cardkit:card:write`**, **`cardkit:card`**.
 - **Events**: `im.message.receive_v1`, `im.message.reaction.created_v1`, `im.message.reaction.deleted_v1`.
 - **Callbacks**: `card.action.trigger` (required for `/secret` masked Card 2.0 forms).
 - **Auto domain switch & Owner pairing**: switches automatically between `feishu` and `lark` if an international

@@ -1,7 +1,6 @@
 """Tests for Sprint 8 portable bundles, teach sharing, learning scorecard, fuzzy recall, mentions, and Feishu."""
 from __future__ import annotations
 
-import io
 import json
 import os
 import sqlite3
@@ -9,8 +8,8 @@ import sys
 import tarfile
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 from freehand import cli, server
@@ -337,39 +336,30 @@ def test_feishu_audio_image_file_inbound_and_transcription(tmp_path, monkeypatch
     assert audio_msg.attachments[0].kind == "audio"
     assert audio_msg.attachments[0].name == "fk_audio_1.opus"
 
-    # Mocked HTTP resource download fallback (no lark-oapi client needed).
-    seen_urls: list[str] = []
+    # SDK resource download into home inbox directory (mocked FeishuChannel, zero network).
+    dl_calls: list[tuple[str, str, str | None, str]] = []
 
-    class _FakeResp:
-        def __init__(self, body: bytes, hdrs: dict[str, str]) -> None:
-            self._buf = io.BytesIO(body)
-            self.headers = hdrs
+    class _FakeChannel:
+        async def download_resource_to_file(
+            self, file_key: str, *, resource_type: str, message_id: str | None, dest_dir: Path, file_name: str
+        ) -> Path:
+            dl_calls.append((file_key, resource_type, message_id, file_name))
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            out = dest_dir / file_name
+            out.write_bytes(b"OggS-fake-audio")
+            return out
 
-        def read(self, n: int = -1) -> bytes:
-            return self._buf.read(n)
-
-        def __enter__(self) -> "_FakeResp":
-            return self
-
-        def __exit__(self, *_a: Any) -> None:
-            return None
-
-    def fake_open(req: Any, timeout: float = 15.0) -> Any:
-        url = req.full_url if hasattr(req, "full_url") else str(req)
-        seen_urls.append(url)
-        if "tenant_access_token" in url:
-            body = json.dumps({"code": 0, "tenant_access_token": "tok_mock", "expire": 7200}).encode("utf-8")
-            hdrs = {"Content-Type": "application/json"}
-        else:
-            body = b"OggS-fake-audio"
-            hdrs = {"Content-Type": "audio/ogg"}
-        return _FakeResp(body, hdrs)
-
-    adapter = feishu_mod.FeishuAdapter({"app_id": "id", "app_secret": "sec"}, opener=fake_open)
-    att = audio_msg.attachments[0]
-    adapter._download_resource("om_aud", att)
-    assert att.data == b"OggS-fake-audio" and att.mime == "audio/ogg"
-    assert any("/resources/fk_audio_1?type=file" in u for u in seen_urls)
+    adapter = feishu_mod.FeishuAdapter(
+        {"app_id": "id", "app_secret": "sec"},
+        channel=_FakeChannel(),
+        home_root=tmp_path / "home",
+    )
+    res_desc = SimpleNamespace(type="audio", file_key="fk_audio_1", file_name="fk_audio_1.opus")
+    att = adapter.run_async(adapter._download_sdk_resource("om_aud", res_desc))
+    adapter.stop()
+    assert att is not None and att.data == b"OggS-fake-audio" and att.kind == "audio"
+    assert att.path and Path(att.path).parent == tmp_path / "home" / "inbox"
+    assert dl_calls == [("fk_audio_1", "file", "om_aud", "fk_audio_1.opus")]
 
     # Manager saves audio/image into session attachments dir and runs optional transcribe cmd.
     sdir = tmp_path / "sess-1"

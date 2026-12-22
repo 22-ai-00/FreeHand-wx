@@ -49,7 +49,7 @@
 
 ## 快速安装
 
-原生支持 **macOS、Linux 与 Windows x64（含 WSL2）**；Windows 原生环境运行代理命令需预装 **[Git for Windows](https://git-scm.com/download/win)**（提供 Git Bash，详见 [docs/windows.md](docs/windows.md)）。安装脚本均自动按需安装 `uv`、托管 **Python >= 3.11**、默认安装全部消息通道依赖 `[all]`（`lark-oapi>=1.9.0` + `segno>=1.6.0` + `websockets` + `socksio`），升级时**完整保留 `~/.ray-fh` 记忆与配置**。
+原生支持 **macOS、Linux 与 Windows x64（含 WSL2）**；Windows 原生环境运行代理命令需预装 **[Git for Windows](https://git-scm.com/download/win)**（提供 Git Bash，详见 [docs/windows.md](docs/windows.md)）。安装脚本均自动按需安装 `uv`、托管 **Python >= 3.11**、默认安装全部消息通道依赖 `[all]`（`lark-channel-sdk>=1.4.0` + `lark-oapi>=1.10.0` + `segno>=1.6.0` + `websockets` + `socksio`），升级时**完整保留 `~/.ray-fh` 记忆与配置**。飞书通道支持零撤回单卡流式演进与可折叠思考/工具执行面板（新机器人扫码自动预配 CardKit 权限，已有应用可运行 `ray gateway feishu-init --upgrade-scopes` 增量授权）。
 
 **macOS / Linux 一键安装（curl，推荐）**
 

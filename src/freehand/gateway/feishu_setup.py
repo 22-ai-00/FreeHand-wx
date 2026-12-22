@@ -1,6 +1,6 @@
 """Feishu / Lark official QR-code one-click bot registration and auto-authorization.
 
-Wraps `lark_oapi.scene.registration.register_app` (shipped in `lark-oapi>=1.9.0`) with
+Wraps `lark_oapi.scene.registration.register_app` (shipped in `lark-oapi>=1.10.0`) with
 compact Unicode half-block terminal QR rendering (optional `segno`), bilingual `zh`/`en`
 prompts, strict secret redaction, `0600` `channels.json` persistence, owner auto-pairing,
 and non-fatal live Hub gateway hot-reload.
@@ -8,7 +8,10 @@ and non-fatal live Hub gateway hot-reload.
 from __future__ import annotations
 
 import copy
+import inspect
 import io
+import json
+import os
 import re
 import threading
 from pathlib import Path
@@ -16,12 +19,12 @@ from typing import Any, Callable
 
 from freehand.assistant import i18n
 from freehand.assistant import providers as asst_providers
-from freehand.gateway.security import ChannelStore
+from freehand.gateway.security import ChannelStore, resolve_secret
 
 FEISHU_ACCOUNTS_DOMAIN = "https://accounts.feishu.cn"
 LARK_ACCOUNTS_DOMAIN = "https://accounts.larksuite.com"
 
-RAY_FEISHU_ADDONS: dict[str, Any] = {
+DEFAULT_RAY_FEISHU_ADDONS: dict[str, Any] = {
     "preset": True,
     "scopes": {
         "tenant": [
@@ -30,10 +33,11 @@ RAY_FEISHU_ADDONS: dict[str, Any] = {
             "im:message.group_at_msg:readonly",
             "im:message:send_as_bot",
             "im:message:update",
-            "im:message:recall",
             "im:resource",
             "im:chat:readonly",
             "contact:user.basic_profile:readonly",
+            "cardkit:card:write",
+            "cardkit:card",
         ]
     },
     "events": {
@@ -51,6 +55,7 @@ RAY_FEISHU_ADDONS: dict[str, Any] = {
         ]
     },
 }
+RAY_FEISHU_ADDONS = DEFAULT_RAY_FEISHU_ADDONS
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _SECRET_RES: tuple[re.Pattern[str], ...] = (
@@ -102,11 +107,11 @@ def _load_registration_sdk(lang: str) -> Callable[..., dict[str, Any]]:
         raise _SdkLoadError(
             "sdk_missing",
             t(
-                "未安装 `lark-oapi>=1.9.0`，无法使用飞书扫码一键创建。"
-                "请运行 `uv pip install \"lark-oapi>=1.9.0\" \"segno>=1.6.0\"` "
+                "未安装 `lark-oapi>=1.10.0`，无法使用飞书扫码一键创建。"
+                "请运行 `uv pip install \"lark-oapi>=1.10.0\" \"segno>=1.6.0\"` "
                 "或安装 `freehand-ai[feishu]`，也可改为手动填入 App ID / App Secret。",
-                "`lark-oapi>=1.9.0` is not installed, so Feishu QR registration is unavailable. "
-                "Install it with `uv pip install \"lark-oapi>=1.9.0\" \"segno>=1.6.0\"` "
+                "`lark-oapi>=1.10.0` is not installed, so Feishu QR registration is unavailable. "
+                "Install it with `uv pip install \"lark-oapi>=1.10.0\" \"segno>=1.6.0\"` "
                 "or `freehand-ai[feishu]`, or enter App ID / App Secret manually.",
             ),
         ) from exc
@@ -116,10 +121,10 @@ def _load_registration_sdk(lang: str) -> Callable[..., dict[str, Any]]:
         raise _SdkLoadError(
             "sdk_outdated",
             t(
-                "当前安装的 `lark-oapi` 版本过旧（需要 >=1.9.0）才能支持扫码一键创建。"
-                "请运行 `uv pip install -U \"lark-oapi>=1.9.0\"`，或改为手动填入 App ID / App Secret。",
-                "Installed `lark-oapi` is too old (requires >=1.9.0) for QR registration. "
-                "Upgrade with `uv pip install -U \"lark-oapi>=1.9.0\"`, or enter App ID / App Secret manually.",
+                "当前安装的 `lark-oapi` 版本过旧（需要 >=1.10.0）才能支持扫码一键创建与自动授权。"
+                "请运行 `uv pip install -U \"lark-oapi>=1.10.0\"`，或改为手动填入 App ID / App Secret。",
+                "Installed `lark-oapi` is too old (requires >=1.10.0) for QR registration with addons. "
+                "Upgrade with `uv pip install -U \"lark-oapi>=1.10.0\"`, or enter App ID / App Secret manually.",
             ),
         ) from exc
     return register_app
@@ -165,6 +170,47 @@ def _manual_fallback_hint(lang: str) -> str:
     )
 
 
+def _resolve_existing_feishu_app(home_root: Path | None) -> tuple[str, str]:
+    """Read existing Feishu `(app_id, domain)` from channels.json, optional gateway.json, or env."""
+    ch_path = (Path(home_root).expanduser() / "channels.json") if home_root is not None else None
+    cfg = ChannelStore(ch_path).adapter_config("feishu")
+    app_id = resolve_secret(cfg, "app_id", "app_id_env")
+    domain = str(cfg.get("domain") or "").strip().lower()
+    if not app_id and home_root is not None:
+        gw_path = Path(home_root).expanduser() / "gateway.json"
+        if gw_path.is_file():
+            try:
+                raw = json.loads(gw_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = {}
+            fs_node = (
+                (raw.get("adapters") or {}).get("feishu")
+                if isinstance(raw, dict) and isinstance(raw.get("adapters"), dict)
+                else (raw.get("feishu") if isinstance(raw, dict) else {})
+            )
+            if isinstance(fs_node, dict):
+                app_id = resolve_secret(fs_node, "app_id", "app_id_env")
+                if not domain:
+                    domain = str(fs_node.get("domain") or "").strip().lower()
+    if not app_id:
+        app_id = str(os.environ.get("FEISHU_APP_ID") or "").strip()
+    if not domain:
+        domain = str(os.environ.get("FEISHU_DOMAIN") or "").strip().lower()
+    return app_id, ("lark" if domain == "lark" else "feishu")
+
+
+def _filter_supported_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Drop optional registration kwargs unsupported by older SDK builds or test doubles."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    params = sig.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
 def run_feishu_qr_registration(
     *,
     home_root: Path | None = None,
@@ -172,6 +218,7 @@ def run_feishu_qr_registration(
     bot_name: str = "Ray",
     bot_desc: str | None = None,
     app_id: str | None = None,
+    upgrade_scopes: bool = False,
     show_qr: bool = True,
     reload_gateway: bool = True,
     output_fn: Callable[[str], None] | None = None,
@@ -192,13 +239,27 @@ def run_feishu_qr_registration(
         out_fn(msg)
         return {"ok": False, "platform": "feishu", "error_code": "invalid_brand", "error": msg}
 
+    clean_app_id = str(app_id or "").strip() or None
+    if upgrade_scopes and not clean_app_id:
+        existing_id, existing_domain = _resolve_existing_feishu_app(home_root)
+        if not existing_id:
+            msg = t(
+                "未找到已配置的飞书 App ID。请传入 `--app-id <cli_...>` 或先运行 `ray gateway feishu-init` 创建机器人。",
+                "No configured Feishu App ID found. Pass `--app-id <cli_...>` or run "
+                "`ray gateway feishu-init` first.",
+            )
+            out_fn(msg)
+            return {"ok": False, "platform": "feishu", "error_code": "missing_app_id", "error": msg}
+        clean_app_id = existing_id
+        if clean_brand == "feishu" and existing_domain == "lark":
+            clean_brand = "lark"
+
     effective_brand = clean_brand
     start_domain = LARK_ACCOUNTS_DOMAIN if clean_brand == "lark" else FEISHU_ACCOUNTS_DOMAIN
     clean_name = str(bot_name or "Ray").strip() or "Ray"
     default_desc = t("Ray（文鳐）本地个人 AI 助手", "Ray — always-on local personal AI assistant")
     clean_desc = str(bot_desc).strip() if bot_desc and str(bot_desc).strip() else default_desc
     app_preset = {"name": clean_name, "desc": clean_desc}
-    clean_app_id = str(app_id or "").strip() or None
     eff_cancel = cancel_event if cancel_event is not None else threading.Event()
 
     if register_fn is not None:
@@ -280,17 +341,21 @@ def run_feishu_qr_registration(
         out_fn(t(f"授权状态：{status}", f"Authorization status: {status}"))
 
     try:
-        result = reg_fn(
-            on_qr_code=on_qr_code,
-            on_status_change=on_status_change,
-            source="ray",
-            cancel_event=eff_cancel,
-            domain=start_domain,
-            lark_domain=LARK_ACCOUNTS_DOMAIN,
-            app_preset=app_preset,
-            addons=copy.deepcopy(RAY_FEISHU_ADDONS),
-            app_id=clean_app_id,
+        reg_kwargs = _filter_supported_kwargs(
+            reg_fn,
+            {
+                "on_qr_code": on_qr_code,
+                "on_status_change": on_status_change,
+                "source": "ray",
+                "cancel_event": eff_cancel,
+                "domain": start_domain,
+                "lark_domain": LARK_ACCOUNTS_DOMAIN,
+                "app_preset": app_preset,
+                "addons": copy.deepcopy(DEFAULT_RAY_FEISHU_ADDONS),
+                "app_id": clean_app_id,
+            },
         )
+        result = reg_fn(**reg_kwargs)
     except KeyboardInterrupt:
         eff_cancel.set()
         msg = t("已取消飞书扫码创建与授权。", "Cancelled Feishu QR registration.")
@@ -374,6 +439,9 @@ def run_feishu_qr_registration(
     if owner_open_id:
         store.allow_owner("feishu", owner_open_id)
         owner_paired = True
+    elif upgrade_scopes:
+        existing_owners = (store.redacted_status().get("owners") or {}).get("feishu") or []
+        owner_paired = bool(existing_owners)
 
     reloaded = False
     if reload_gateway and home_root is None:
@@ -428,6 +496,7 @@ def run_feishu_qr_registration(
 
 
 __all__ = [
+    "DEFAULT_RAY_FEISHU_ADDONS",
     "FEISHU_ACCOUNTS_DOMAIN",
     "LARK_ACCOUNTS_DOMAIN",
     "RAY_FEISHU_ADDONS",

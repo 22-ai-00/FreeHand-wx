@@ -32,35 +32,7 @@ def _make_png(path: Path, tag: bytes) -> bytes:
     return data
 
 
-class _ReqBuilder:
-    def __init__(self, kind: str = "") -> None:
-        self._kind = kind
-        self._data: dict[str, object] = {}
-
-    def __getattr__(self, name: str):
-        def _set(val: object) -> _ReqBuilder:
-            self._data[name] = val
-            return self
-
-        return _set
-
-    def build(self) -> SimpleNamespace:
-        return SimpleNamespace(_kind=self._kind, **self._data)
-
-
-def _make_fake_lark() -> SimpleNamespace:
-    v1 = SimpleNamespace(
-        ReplyMessageRequest=SimpleNamespace(builder=lambda: _ReqBuilder("reply")),
-        ReplyMessageRequestBody=SimpleNamespace(builder=lambda: _ReqBuilder("reply_body")),
-        CreateMessageRequest=SimpleNamespace(builder=lambda: _ReqBuilder("create")),
-        CreateMessageRequestBody=SimpleNamespace(builder=lambda: _ReqBuilder("create_body")),
-        CreateImageRequest=SimpleNamespace(builder=lambda: _ReqBuilder("img")),
-        CreateImageRequestBody=SimpleNamespace(builder=lambda: _ReqBuilder("img_body")),
-    )
-    return SimpleNamespace(api=SimpleNamespace(im=SimpleNamespace(v1=v1)))
-
-
-def _make_fake_client(
+def _make_fake_channel(
     *,
     create_results: list[tuple[bool, int, str, str]] | None = None,
     reply_results: list[tuple[bool, int, str, str]] | None = None,
@@ -71,45 +43,46 @@ def _make_fake_client(
     c_queue = list(create_results or [])
     r_queue = list(reply_results or [])
 
-    def _msg_resp(action: str, req: SimpleNamespace):
-        body = req.request_body
-        msg_type = str(body.msg_type)
-        content = json.loads(str(body.content))
-        reply_to = str(getattr(req, "message_id", "") or "") or None
-        sent.append((action, msg_type, content, reply_to))
-        queue = r_queue if action == "reply" else c_queue
-        if queue:
-            ok, code, msg, mid = queue.pop(0)
-        else:
-            ok, code, msg, mid = (True, 0, "ok", f"om_{len(sent)}")
-        data = SimpleNamespace(message_id=mid) if ok else None
-        return SimpleNamespace(success=lambda: ok, code=code, msg=msg, data=data)
-
-    def _img_resp(req: SimpleNamespace):
-        payload = req.request_body.image.read()
-        uploads.append(payload)
-        if image_fail:
-            return SimpleNamespace(success=lambda: False, code=234001, msg="upload rejected", data=None)
-        digest = hashlib.sha256(payload).hexdigest()[:8]
-        return SimpleNamespace(
-            success=lambda: True,
-            code=0,
-            msg="ok",
-            data=SimpleNamespace(image_key=f"img_v3_{digest}"),
-        )
-
-    client = SimpleNamespace(
-        im=SimpleNamespace(
-            v1=SimpleNamespace(
-                message=SimpleNamespace(
-                    create=lambda req: _msg_resp("create", req),
-                    reply=lambda req: _msg_resp("reply", req),
-                ),
-                image=SimpleNamespace(create=_img_resp),
+    class _FakeChannel:
+        async def send(self, _to: str, payload: dict[str, object], opts: dict[str, object] | None = None):
+            reply_to = str((opts or {}).get("reply_to") or "") or None
+            action = "reply" if reply_to else "create"
+            if "card" in payload:
+                msg_type = "interactive"
+                content = payload["card"]
+            elif "text" in payload:
+                msg_type = "text"
+                content = {"text": payload["text"]}
+            elif "image" in payload:
+                msg_type = "image"
+                content = {"image_key": payload["image"]["source"]}
+            else:
+                msg_type = "file"
+                content = payload
+            sent.append((action, msg_type, content, reply_to))
+            queue = r_queue if action == "reply" else c_queue
+            if queue:
+                ok, code, msg, mid = queue.pop(0)
+            else:
+                ok, code, msg, mid = (True, 0, "ok", f"om_{len(sent)}")
+            if ok:
+                return SimpleNamespace(success=True, message_id=mid, error=None, raw={"code": 0, "msg": msg})
+            return SimpleNamespace(
+                success=False,
+                message_id=None,
+                error=SimpleNamespace(raw_code=code, hint=msg, code="format_error"),
+                raw={"code": code, "msg": msg},
             )
-        )
-    )
-    return client, sent, uploads
+
+        async def upload_media(self, source, *, kind: str, file_name: str = ""):
+            payload = source.buffer
+            uploads.append(payload)
+            if image_fail:
+                raise RuntimeError("upload rejected")
+            digest = hashlib.sha256(payload).hexdigest()[:8]
+            return f"img_v3_{digest}"
+
+    return _FakeChannel(), sent, uploads
 
 
 def test_screenshot_like_table_uploads_dedups_and_avoids_plain_fallback(tmp_path):
@@ -148,20 +121,22 @@ def test_screenshot_like_table_uploads_dedups_and_avoids_plain_fallback(tmp_path
     assert has_markdown_formatting(f"![hook]({paths[0]})") is True
     assert has_markdown_formatting("plain text | not a table") is False
 
-    client, sent, uploads = _make_fake_client()
+    channel, sent, uploads = _make_fake_channel()
     adapter = FeishuAdapter(
         {"app_id": "test_id", "app_secret": "test_secret", "resolve_dirs": [str(tmp_path)]},
-        client=client,
-        lark_module=_make_fake_lark(),
+        channel=channel,
     )
-    mid = adapter.send(
-        OutboundMessage(
-            chat_id="oc_demo",
-            text=text,
-            reply_to="om_user",
-            attachments=[Attachment(kind="image", name="01-hook.png", mime="image/png", data=first_bytes)],
+    try:
+        mid = adapter.send(
+            OutboundMessage(
+                chat_id="oc_demo",
+                text=text,
+                reply_to="om_user",
+                attachments=[Attachment(kind="image", name="01-hook.png", mime="image/png", data=first_bytes)],
+            )
         )
-    )
+    finally:
+        adapter.stop()
     assert mid == "om_1"
     # Zero fallback to plain text and zero duplicate standalone image message for already-embedded PNG.
     assert len(sent) == 1
@@ -397,7 +372,7 @@ def test_diagnostics_and_three_tier_fallback(tmp_path, caplog):
     secret_marker = "super-secret-value-not-logged"
 
     # Tier 1 fails -> Tier 2 safe degraded card succeeds with warning logged and no secret/body leak.
-    client2, sent2, _ = _make_fake_client(
+    channel2, sent2, _ = _make_fake_channel(
         create_results=[
             (False, 230099, "invalid card element", ""),
             (True, 0, "ok", "om_tier2"),
@@ -405,11 +380,13 @@ def test_diagnostics_and_three_tier_fallback(tmp_path, caplog):
     )
     ad2 = FeishuAdapter(
         {"app_id": "test_id", "app_secret": secret_marker},
-        client=client2,
-        lark_module=_make_fake_lark(),
+        channel=channel2,
     )
-    with caplog.at_level(logging.WARNING, logger="freehand.gateway.adapters.feishu"):
-        mid2 = ad2.send(OutboundMessage(chat_id="oc_1", text=md))
+    try:
+        with caplog.at_level(logging.WARNING, logger="freehand.gateway.adapters.feishu"):
+            mid2 = ad2.send(OutboundMessage(chat_id="oc_1", text=md))
+    finally:
+        ad2.stop()
     assert mid2 == "om_tier2"
     assert [mtype for _, mtype, _, _ in sent2] == ["interactive", "interactive"]
     tier2_card = sent2[1][2]
@@ -426,7 +403,7 @@ def test_diagnostics_and_three_tier_fallback(tmp_path, caplog):
 
     # Tier 1 + Tier 2 fail -> Tier 3 plain text succeeds.
     caplog.clear()
-    client3, sent3, _ = _make_fake_client(
+    channel3, sent3, _ = _make_fake_channel(
         create_results=[
             (False, 230099, "tier1 fail", ""),
             (False, 230099, "tier2 fail", ""),
@@ -435,11 +412,13 @@ def test_diagnostics_and_three_tier_fallback(tmp_path, caplog):
     )
     ad3 = FeishuAdapter(
         {"app_id": "test_id", "app_secret": secret_marker},
-        client=client3,
-        lark_module=_make_fake_lark(),
+        channel=channel3,
     )
-    with caplog.at_level(logging.WARNING, logger="freehand.gateway.adapters.feishu"):
-        mid3 = ad3.send(OutboundMessage(chat_id="oc_1", text=md))
+    try:
+        with caplog.at_level(logging.WARNING, logger="freehand.gateway.adapters.feishu"):
+            mid3 = ad3.send(OutboundMessage(chat_id="oc_1", text=md))
+    finally:
+        ad3.stop()
     assert mid3 == "om_tier3"
     assert [mtype for _, mtype, _, _ in sent3] == ["interactive", "interactive", "text"]
     assert sent3[2][2] == {"text": md}

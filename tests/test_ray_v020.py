@@ -12,7 +12,6 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -469,42 +468,21 @@ def test_stop_never_triggers_fallback_and_worker_inherits_fallback(tmp_path, cap
 # ---- Deliverable 3: Feishu Password-Masked Secret-Input Card ------------------------------------------------------ #
 
 
-def _make_fake_feishu_builder():
+def _make_fake_feishu_channel():
     registered: dict[str, Any] = {}
 
-    class _Builder:
-        def register_p2_im_message_receive_v1(self, fn: Any) -> "_Builder":
-            registered["receive_v1"] = fn
-            return self
+    class _FakeChannel:
+        def on(self, event_name: str, handler: Any):
+            registered[event_name] = handler
+            return lambda: registered.pop(event_name, None)
 
-        def register_p2_card_action_trigger(self, fn: Any) -> "_Builder":
-            registered["card_action_trigger"] = fn
-            return self
+        async def connect_until_ready(self, timeout: float = 20.0) -> None:
+            return None
 
-        def build(self) -> object:
-            return object()
+        async def stop_background(self) -> None:
+            return None
 
-    class _FakeWs:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        def start(self) -> None:
-            pass
-
-    lark_mod = SimpleNamespace(
-        FEISHU_DOMAIN="https://open.feishu.cn",
-        JSON=SimpleNamespace(marshal=lambda obj: json.dumps(obj)),
-        Client=SimpleNamespace(builder=lambda: SimpleNamespace(
-            app_id=lambda _v: SimpleNamespace(
-                app_secret=lambda _v: SimpleNamespace(
-                    domain=lambda _v: SimpleNamespace(build=lambda: SimpleNamespace())
-                )
-            )
-        )),
-        EventDispatcherHandler=SimpleNamespace(builder=lambda _a, _b: _Builder()),
-        ws=SimpleNamespace(Client=_FakeWs),
-    )
-    return lark_mod, registered
+    return _FakeChannel(), registered
 
 
 def test_feishu_secret_card_schema_owner_gate_nonce_persistence_and_redaction(tmp_path, caplog):
@@ -535,13 +513,14 @@ def test_feishu_secret_card_schema_owner_gate_nonce_persistence_and_redaction(tm
     c_form = next(el for el in c_card["body"]["elements"] if el["tag"] == "form")
     assert any(el.get("input_type") == "password" and el.get("name") == "bot_token" for el in c_form["elements"])
 
-    # 2. _run_ws registers p2_card_action_trigger.
-    lark_mod, registered = _make_fake_feishu_builder()
-    ad_ws = FeishuAdapter({"app_id": "a", "app_secret": "s", "bot_open_id": "ou_b"}, lark_module=lark_mod)
+    # 2. start() registers Events.CARD_ACTION on FeishuChannel and stop() unsubscribes it cleanly.
+    fake_ch, registered = _make_fake_feishu_channel()
+    ad_ws = FeishuAdapter({"app_id": "a", "app_secret": "s", "bot_open_id": "ou_b"}, channel=fake_ch)
     ad_ws.start(lambda _m: None)
     time.sleep(0.15)
+    assert "cardAction" in registered
     ad_ws.stop()
-    assert "card_action_trigger" in registered
+    assert "cardAction" not in registered
 
     # 3. Full interactive lifecycle with fake stores & hooks.
     pstore = asst_providers.ProviderStore(home_root=tmp_path)
@@ -782,9 +761,9 @@ def test_help_config_self_config_skill_and_ray_version(tmp_path):
         ):
             assert zh_n in hc_text or en_n in hc_text, f"{zh_n}/{en_n}"
 
-        # /api/health reports ray_version 0.2.7 alongside upstream compat version.
+        # /api/health reports ray_version 0.2.8 alongside upstream compat version.
         st, hl = _hub_req(base, hub.token, "/api/health")
-        assert st == 200 and hl["ray_version"] == "0.2.7" and hl["version"] == __version__
+        assert st == 200 and hl["ray_version"] == "0.2.8" and hl["version"] == __version__
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -794,11 +773,11 @@ def test_help_config_self_config_skill_and_ray_version(tmp_path):
     assert "ray cron budget --unlimited" in skill
     assert "ray gateway secret-card" in skill
 
-    assert RAY_VERSION == "0.2.7"
-    assert 'version = "0.2.7"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert RAY_VERSION == "0.2.8"
+    assert 'version = "0.2.8"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     ver_proc = subprocess.run([os.environ.get("PYTHON", "python3"), "-m", "freehand", "--version"],
                               capture_output=True, text=True, check=True)
-    assert "0.2.7" in ver_proc.stdout and "freehand" in ver_proc.stdout.lower()
+    assert "0.2.8" in ver_proc.stdout and "freehand" in ver_proc.stdout.lower()
 
 
 def test_install_sh_version_and_upgrade_dry_runs(tmp_path):

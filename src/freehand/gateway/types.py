@@ -53,6 +53,7 @@ class PlatformAdapter(ABC):
     platform: str = ""
     max_message_chars: int = 3800
     supports_edit: bool = False
+    supports_live_turn_card: bool = False
 
     @abstractmethod
     def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
@@ -77,6 +78,38 @@ class PlatformAdapter(ABC):
     def react(self, chat_id: str, message_id: str, emoji: str) -> bool:
         """Add lightweight reaction feedback (e.g. THINKING / OK) when supported."""
         return False
+
+    def unreact(self, chat_id: str, message_id: str, emoji: str = "", reaction_id: str = "") -> bool:
+        """Remove a previously added reaction when supported."""
+        return False
+
+    async def create_turn_card(
+        self,
+        chat_id: str,
+        initial_text: str,
+        *,
+        reply_to: str = "",
+        summary: str = "",
+    ) -> dict[str, Any] | None:
+        """Create a live streaming card for a turn when supported."""
+        return None
+
+    async def update_turn_card(self, handle: dict[str, Any], live_markdown: str) -> None:
+        """Update an in-flight turn card in place when supported."""
+        return None
+
+    async def finalize_turn_card(
+        self,
+        handle: dict[str, Any] | None,
+        *,
+        answer_md: str,
+        process_panel: dict[str, Any] | None = None,
+        footer_text: str = "",
+        chat_id: str = "",
+        reply_to: str = "",
+    ) -> list[str]:
+        """Finalize a live turn card in place with the final answer and optional process panel."""
+        return []
 
     @abstractmethod
     def status(self) -> dict[str, Any]:

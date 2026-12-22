@@ -1,7 +1,9 @@
 """GatewayManager: Hub-and-spoke router linking platform adapters to FreeHand Controllers."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import json
 import os
 import queue
@@ -27,6 +29,12 @@ from freehand.gateway.adapters.slack import SlackAdapter
 from freehand.gateway.adapters.telegram import TelegramAdapter
 from freehand.gateway.chunking import chunk_markdown
 from freehand.gateway.dedup import DedupCache
+from freehand.gateway.feishu_card import (
+    build_collapsible_process_panel,
+    build_live_progress_markdown,
+    format_turn_footer,
+    sanitize_process_text,
+)
 from freehand.gateway.security import ChannelStore, resolve_secret
 from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
 
@@ -39,6 +47,9 @@ _QUIET_PHRASE_RE = re.compile(
     r"(?i)(别打扰|少推送|不要推送|太频繁|别老发|少发点|quiet down|stop nudging|fewer notifications)"
 )
 PROGRESS_INTERVAL_S = 3.0
+LIVE_CARDKIT_INTERVAL_S = 0.3
+LIVE_PATCH_INTERVAL_S = 0.8
+LIVE_INITIAL_DELAY_S = 0.5
 _RETRY_NOTICE_MIN_INTERVAL_S = 15.0
 _QUEUED_NOTICE_BUSY_S = 20.0
 _QUEUED_NOTICE_INTERVAL_S = 15.0
@@ -95,6 +106,34 @@ def _extract_controller_images(controller: Controller | None, text: str) -> list
         if len(found) >= 4:
             break
     return found
+
+
+def _call_adapter_maybe_async(adapter: PlatformAdapter, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    result = fn(*args, **kwargs)
+    if inspect.isawaitable(result):
+        runner = getattr(adapter, "run_async", None)
+        if callable(runner):
+            return runner(result)
+        return asyncio.run(result)
+    return result
+
+
+def _finalize_accepts_attachments(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "attachments" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _extract_step_summary(ev: dict[str, Any]) -> str:
+    args = ev.get("args")
+    if not isinstance(args, dict):
+        return ""
+    raw = str(args.get("description") or args.get("command") or "").strip()
+    if not raw:
+        return ""
+    return sanitize_process_text(raw.splitlines()[0], limit=100)
 
 
 class _DeliveryStream:
@@ -194,16 +233,125 @@ class _DeliveryStream:
         return _extract_controller_images(self.controller, text)
 
     def _run(self) -> None:
+        live_card = bool(getattr(self.adapter, "supports_live_turn_card", False))
         step_text = ""
         last_text = ""
         last_progress_at = 0.0
         reacted_thinking = False
         in_handback = False
+        turn_card_handle: dict[str, Any] | None = None
+        turn_card_create_failed = False
+        tool_steps: list[dict[str, Any]] = []
+        reasoning_chunks: list[str] = []
+        reasoning_chars = 0
+        retry_notes: list[str] = []
+        active_retry_text = ""
+        live_phase = "thinking"
+        last_live_update_at = 0.0
+        live_dirty = False
+        model_call_seen_at = 0.0
+
+        def _reset_turn_state() -> None:
+            nonlocal step_text, last_text, last_progress_at, reacted_thinking
+            nonlocal turn_card_handle, turn_card_create_failed, reasoning_chars
+            nonlocal active_retry_text, live_phase, last_live_update_at, live_dirty, model_call_seen_at
+            step_text = ""
+            last_text = ""
+            last_progress_at = 0.0
+            reacted_thinking = False
+            turn_card_handle = None
+            turn_card_create_failed = False
+            tool_steps.clear()
+            reasoning_chunks.clear()
+            reasoning_chars = 0
+            retry_notes.clear()
+            active_retry_text = ""
+            live_phase = "thinking"
+            last_live_update_at = 0.0
+            live_dirty = False
+            model_call_seen_at = 0.0
+            self._last_retry_notice_at = 0.0
+            with self._notice_lock:
+                self._last_queued_notice_at = 0.0
+            self.started_at = time.monotonic()
+
+        def _render_live_md(now_ts: float) -> str:
+            return build_live_progress_markdown(
+                phase=live_phase,
+                tool_steps=tool_steps,
+                reasoning_text="".join(reasoning_chunks),
+                answer_text=step_text,
+                retry_text=active_retry_text,
+                elapsed_s=max(0.0, now_ts - self.started_at),
+                lang=i18n.resolve_language(),
+            )
+
+        def _flush_live_card(*, force: bool = False) -> None:
+            nonlocal turn_card_handle, turn_card_create_failed, last_live_update_at, live_dirty
+            if not live_card or in_handback:
+                return
+            now_ts = time.monotonic()
+            if turn_card_handle is None:
+                if turn_card_create_failed:
+                    return
+                live_md = _render_live_md(now_ts)
+                try:
+                    handle = _call_adapter_maybe_async(
+                        self.adapter,
+                        self.adapter.create_turn_card,
+                        self.chat_id,
+                        live_md,
+                        reply_to=self.reply_to or "",
+                        summary=live_md,
+                    )
+                except Exception:  # noqa: BLE001
+                    handle = None
+                if isinstance(handle, dict) and handle.get("message_id"):
+                    turn_card_handle = handle
+                    last_live_update_at = now_ts
+                    live_dirty = False
+                else:
+                    turn_card_create_failed = True
+                return
+            if not live_dirty and not force:
+                return
+            interval = (
+                LIVE_CARDKIT_INTERVAL_S
+                if turn_card_handle.get("mode") == "cardkit"
+                else LIVE_PATCH_INTERVAL_S
+            )
+            if not force and (now_ts - last_live_update_at) < interval:
+                return
+            live_md = _render_live_md(now_ts)
+            try:
+                _call_adapter_maybe_async(
+                    self.adapter,
+                    self.adapter.update_turn_card,
+                    turn_card_handle,
+                    live_md,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            last_live_update_at = now_ts
+            live_dirty = False
+
         try:
             while not self._closed:
+                wait_s = 0.25 if live_card else 1.0
                 try:
-                    ev = self.inbox.get(timeout=1.0)
+                    ev = self.inbox.get(timeout=wait_s)
                 except queue.Empty:
+                    if live_card and not in_handback:
+                        now_idle = time.monotonic()
+                        if turn_card_handle is not None and live_dirty:
+                            _flush_live_card()
+                        elif (
+                            turn_card_handle is None
+                            and not turn_card_create_failed
+                            and model_call_seen_at > 0.0
+                            and (now_idle - model_call_seen_at) >= LIVE_INITIAL_DELAY_S
+                        ):
+                            _flush_live_card(force=True)
                     if not self.controller.busy and self.inbox.empty():
                         break
                     continue
@@ -214,33 +362,56 @@ class _DeliveryStream:
                 if kind == "user":
                     if ev_source.startswith(_PROACTIVE_SOURCES):
                         in_handback = True
-                        step_text = ""
-                        last_text = ""
                         self._progress_id = None
                         self._progress_ids.clear()
-                        last_progress_at = 0.0
-                        reacted_thinking = False
+                        _reset_turn_state()
                     elif not ev.get("queued"):
                         in_handback = False
                         self.started_at = time.monotonic()
                         self._retrying = False
                         self._last_retry_notice_at = 0.0
+                        if live_card:
+                            _reset_turn_state()
                 elif kind == "model_call":
                     if in_handback:
                         continue
                     if step_text.strip():
                         last_text = step_text
                     step_text = ""
+                    if live_card:
+                        live_phase = "thinking"
+                        if model_call_seen_at == 0.0:
+                            model_call_seen_at = time.monotonic()
                     if not reacted_thinking and self.reply_to:
                         reacted_thinking = True
                         try:
                             self.adapter.react(self.chat_id, self.reply_to, "THINKING")
                         except Exception:  # noqa: BLE001
                             pass
-                elif kind == "text":
+                elif kind in ("reasoning", "thinking", "thinking_delta"):
+                    if in_handback or not live_card:
+                        continue
+                    self._retrying = False
+                    active_retry_text = ""
+                    delta = str(ev.get("delta") if ev.get("delta") is not None else (ev.get("text") or ""))
+                    if delta:
+                        reasoning_chunks.append(delta)
+                        reasoning_chars += len(delta)
+                        while reasoning_chars > 4000 and len(reasoning_chunks) > 1:
+                            reasoning_chars -= len(reasoning_chunks.pop(0))
+                        live_phase = "thinking"
+                        live_dirty = True
+                        _flush_live_card(force=(turn_card_handle is None))
+                elif kind in ("text", "text_delta"):
                     self._retrying = False
                     if not in_handback:
-                        step_text += str(ev.get("delta") or "")
+                        delta = str(ev.get("delta") if ev.get("delta") is not None else (ev.get("text") or ""))
+                        step_text += delta
+                        if live_card and delta:
+                            active_retry_text = ""
+                            live_phase = "writing"
+                            live_dirty = True
+                            _flush_live_card(force=(turn_card_handle is None))
                 elif kind == "retry":
                     if in_handback:
                         continue
@@ -275,7 +446,15 @@ class _DeliveryStream:
                             f"⏳ 模型连接重试中（第 {attempt} 次{reason_zh}），如需取消可发送 /stop。",
                             f"⏳ Retrying model connection (attempt {attempt}{reason_en}). Send /stop to cancel.",
                         )
-                        self._update_progress(progress_text)
+                        if live_card:
+                            active_retry_text = progress_text
+                            if len(retry_notes) < 10:
+                                retry_notes.append(progress_text)
+                            live_phase = "retrying"
+                            live_dirty = True
+                            _flush_live_card(force=True)
+                        else:
+                            self._update_progress(progress_text)
                 elif kind == "transport_fallback":
                     if in_handback:
                         continue
@@ -284,23 +463,70 @@ class _DeliveryStream:
                     if self._last_retry_notice_at == 0.0 or now - self._last_retry_notice_at >= fb_interval:
                         self._last_retry_notice_at = now
                         last_progress_at = now
-                        self._update_progress(
-                            i18n.tr(
-                                "⏳ 连接方式已自动切换，继续尝试中…",
-                                "⏳ Switching transport and retrying…",
-                            )
+                        fb_text = i18n.tr(
+                            "⏳ 连接方式已自动切换，继续尝试中…",
+                            "⏳ Switching transport and retrying…",
                         )
+                        if live_card:
+                            active_retry_text = fb_text
+                            if len(retry_notes) < 10:
+                                retry_notes.append(fb_text)
+                            live_phase = "retrying"
+                            live_dirty = True
+                            _flush_live_card(force=True)
+                        else:
+                            self._update_progress(fb_text)
                 elif kind == "retry_end":
                     self._retrying = False
+                    if live_card:
+                        active_retry_text = ""
+                        live_dirty = True
                 elif kind in ("tool_start", "tool_end"):
                     if kind == "tool_start":
                         self._retrying = False
                     if in_handback:
                         continue
                     now = time.monotonic()
-                    if now - last_progress_at >= self.progress_interval_s:
+                    name = str(ev.get("name") or "tool")
+                    if live_card:
+                        active_retry_text = ""
+                        if kind == "tool_start":
+                            tool_steps.append({
+                                "name": name,
+                                "summary": _extract_step_summary(ev),
+                                "status": "running",
+                                "_started_at": now,
+                            })
+                            live_phase = "tool"
+                            live_dirty = True
+                            _flush_live_card(force=(turn_card_handle is None))
+                        else:
+                            ok_flag = ev.get("ok", True) is not False
+                            target_step = None
+                            for st in reversed(tool_steps):
+                                if st.get("status") == "running" and st.get("name") == name:
+                                    target_step = st
+                                    break
+                            if target_step is None:
+                                for st in reversed(tool_steps):
+                                    if st.get("status") == "running":
+                                        target_step = st
+                                        break
+                            if target_step is not None:
+                                started_ts = float(target_step.pop("_started_at", now))
+                                target_step["status"] = "done" if ok_flag else "error"
+                                target_step["elapsed_ms"] = max(0, int((now - started_ts) * 1000))
+                            else:
+                                tool_steps.append({
+                                    "name": name,
+                                    "summary": "",
+                                    "status": "done" if ok_flag else "error",
+                                })
+                            live_phase = "thinking"
+                            live_dirty = True
+                            _flush_live_card()
+                    elif now - last_progress_at >= self.progress_interval_s:
                         last_progress_at = now
-                        name = str(ev.get("name") or "tool")
                         label = (
                             i18n.tr("正在运行", "Running")
                             if kind == "tool_start"
@@ -317,16 +543,9 @@ class _DeliveryStream:
                     if in_handback or ev_source.startswith(_PROACTIVE_SOURCES):
                         # Proactive sources deliver their own replies to avoid duplicate messages.
                         in_handback = False
-                        step_text = ""
-                        last_text = ""
                         self._progress_id = None
                         self._progress_ids.clear()
-                        last_progress_at = 0.0
-                        reacted_thinking = False
-                        self._last_retry_notice_at = 0.0
-                        with self._notice_lock:
-                            self._last_queued_notice_at = 0.0
-                        self.started_at = time.monotonic()
+                        _reset_turn_state()
                         continue
                     final = step_text.strip() or last_text.strip()
                     status = str(ev.get("status") or "")
@@ -346,15 +565,79 @@ class _DeliveryStream:
                     if notice and status in ("replied", "done"):
                         body = f"{notice}\n\n{body}" if body else notice
                     attachments = self._extract_images(body)
-                    self._safe_send(
-                        OutboundMessage(
-                            chat_id=self.chat_id,
-                            text=body,
-                            attachments=attachments,
-                            reply_to=self.reply_to,
+                    if live_card:
+                        end_now = time.monotonic()
+                        for st in tool_steps:
+                            if st.get("status") == "running":
+                                started_ts = float(st.pop("_started_at", end_now))
+                                st["status"] = "error" if status == "error" else "done"
+                                st["elapsed_ms"] = max(0, int((end_now - started_ts) * 1000))
+                        raw_elapsed = ev.get("elapsed_s")
+                        try:
+                            elapsed_s = float(raw_elapsed) if raw_elapsed else max(0.0, end_now - self.started_at)
+                        except (TypeError, ValueError):
+                            elapsed_s = max(0.0, end_now - self.started_at)
+                        eff_lang = i18n.resolve_language()
+                        reasoning_full = "".join(reasoning_chunks).strip()
+                        panel = (
+                            build_collapsible_process_panel(
+                                tool_steps,
+                                reasoning_text=reasoning_full,
+                                elapsed_s=elapsed_s,
+                                lang=eff_lang,
+                                retries=retry_notes,
+                            )
+                            if (tool_steps or reasoning_full or retry_notes)
+                            else None
                         )
-                    )
-                    self._clear_progress()
+                        cfg = getattr(getattr(self.controller, "agent", None), "cfg", None)
+                        model_name = str(cfg.get("model") or "").strip() if isinstance(cfg, dict) else ""
+                        footer_text = format_turn_footer(
+                            status=status,
+                            elapsed_s=elapsed_s,
+                            model=model_name,
+                            lang=eff_lang,
+                        )
+                        fin_kwargs: dict[str, Any] = {
+                            "answer_md": body,
+                            "process_panel": panel,
+                            "footer_text": footer_text,
+                            "chat_id": self.chat_id,
+                            "reply_to": self.reply_to or "",
+                        }
+                        if _finalize_accepts_attachments(self.adapter.finalize_turn_card):
+                            fin_kwargs["attachments"] = attachments
+                        try:
+                            _call_adapter_maybe_async(
+                                self.adapter,
+                                self.adapter.finalize_turn_card,
+                                turn_card_handle,
+                                **fin_kwargs,
+                            )
+                        except Exception:  # noqa: BLE001
+                            self._safe_send(
+                                OutboundMessage(
+                                    chat_id=self.chat_id,
+                                    text=body,
+                                    attachments=attachments,
+                                    reply_to=self.reply_to,
+                                )
+                            )
+                        if reacted_thinking and self.reply_to:
+                            try:
+                                self.adapter.unreact(self.chat_id, self.reply_to, "THINKING")
+                            except Exception:  # noqa: BLE001
+                                pass
+                    else:
+                        self._safe_send(
+                            OutboundMessage(
+                                chat_id=self.chat_id,
+                                text=body,
+                                attachments=attachments,
+                                reply_to=self.reply_to,
+                            )
+                        )
+                        self._clear_progress()
                     if self.reply_to and status in ("replied", "done"):
                         try:
                             self.adapter.react(self.chat_id, self.reply_to, "OK")
@@ -362,14 +645,7 @@ class _DeliveryStream:
                             pass
                     if isinstance(self.adapter, LocalAdapter):
                         self.adapter.notify_done(self.chat_id)
-                    step_text = ""
-                    last_text = ""
-                    last_progress_at = 0.0
-                    reacted_thinking = False
-                    self._last_retry_notice_at = 0.0
-                    with self._notice_lock:
-                        self._last_queued_notice_at = 0.0
-                    self.started_at = time.monotonic()
+                    _reset_turn_state()
                 elif kind == "idle":
                     self._retrying = False
                     break

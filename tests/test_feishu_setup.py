@@ -35,7 +35,11 @@ def _decode_addons(encoded: str) -> dict[str, Any]:
 
 
 def test_ray_feishu_addons_encode_and_contain_required_items():
-    encoded = _encode_addons(feishu_setup.RAY_FEISHU_ADDONS)
+    from urllib.parse import parse_qs, urlparse
+    from lark_oapi.scene.registration import _RegistrationFlow
+
+    assert feishu_setup.RAY_FEISHU_ADDONS is feishu_setup.DEFAULT_RAY_FEISHU_ADDONS
+    encoded = _encode_addons(feishu_setup.DEFAULT_RAY_FEISHU_ADDONS)
     assert isinstance(encoded, str) and encoded
     decoded = _decode_addons(encoded)
     assert decoded["preset"] is True
@@ -46,12 +50,14 @@ def test_ray_feishu_addons_encode_and_contain_required_items():
         "im:message.group_at_msg:readonly",
         "im:message:send_as_bot",
         "im:message:update",
-        "im:message:recall",
         "im:resource",
         "im:chat:readonly",
         "contact:user.basic_profile:readonly",
+        "cardkit:card:write",
+        "cardkit:card",
     ):
         assert scope in tenant_scopes, scope
+    assert "im:message:recall" not in tenant_scopes
     tenant_events = set(decoded["events"]["items"]["tenant"])
     for event in (
         "im.message.receive_v1",
@@ -60,6 +66,25 @@ def test_ray_feishu_addons_encode_and_contain_required_items():
     ):
         assert event in tenant_events, event
     assert "card.action.trigger" in decoded["callbacks"]["items"]
+
+    # Verify real lark-oapi _RegistrationFlow._build_qr_url encodes valid gzip+base64url addons & clientID.
+    flow = _RegistrationFlow(
+        on_qr_code=lambda _i: None,
+        on_status_change=None,
+        source="ray",
+        domain=feishu_setup.FEISHU_ACCOUNTS_DOMAIN,
+        lark_domain=feishu_setup.LARK_ACCOUNTS_DOMAIN,
+        app_preset={"name": "Ray", "desc": "Ray assistant"},
+        addons=feishu_setup.DEFAULT_RAY_FEISHU_ADDONS,
+        app_id="cli_existing_upgrade",
+    )
+    qr_url = flow._build_qr_url("https://accounts.feishu.cn/oauth/v1/app/registration?user_code=DEMO")
+    qs = parse_qs(urlparse(qr_url).query)
+    assert qs["clientID"] == ["cli_existing_upgrade"]
+    url_addons = _decode_addons(qs["addons"][0])
+    assert "cardkit:card:write" in url_addons["scopes"]["tenant"]
+    assert "cardkit:card" in url_addons["scopes"]["tenant"]
+    assert "card.action.trigger" in url_addons["callbacks"]["items"]
 
 
 def test_render_terminal_qr_with_and_without_segno(monkeypatch):
@@ -311,9 +336,9 @@ def test_qr_registration_missing_and_outdated_sdk(tmp_path, monkeypatch):
         output_fn=lambda _s: None,
     )
     assert res_miss["ok"] is False and res_miss["error_code"] == "sdk_missing"
-    assert "lark-oapi>=1.9.0" in res_miss["error"]
+    assert "lark-oapi>=1.10.0" in res_miss["error"]
 
-    # Simulate pre-1.9.0 lark_oapi without scene.registration.register_app.
+    # Simulate pre-1.10.0 lark_oapi without scene.registration.register_app.
     fake_pkg = types.ModuleType("lark_oapi")
 
     def old_sdk(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -329,7 +354,81 @@ def test_qr_registration_missing_and_outdated_sdk(tmp_path, monkeypatch):
         output_fn=lambda _s: None,
     )
     assert res_old["ok"] is False and res_old["error_code"] == "sdk_outdated"
-    assert ">=1.9.0" in res_old["error"]
+    assert ">=1.10.0" in res_old["error"]
+
+
+def test_upgrade_scopes_and_legacy_register_signature_compat(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("RAY_LANG", "en")
+    home = tmp_path / "upgrade-home"
+    store = ChannelStore(home / "channels.json")
+    store.set_adapter_config(
+        "feishu",
+        {"enabled": True, "app_id": FAKE_APP_ID, "app_secret": FAKE_APP_SECRET, "domain": "lark"},
+    )
+    store.allow_owner("feishu", FAKE_OWNER_OPEN_ID)
+
+    # 1. upgrade_scopes reads existing app_id & domain automatically and preserves existing owner.
+    seen: dict[str, Any] = {}
+
+    def fake_upgrade(**kwargs: Any) -> dict[str, Any]:
+        seen.update(kwargs)
+        kwargs["on_qr_code"]({"url": FAKE_QR_URL, "expire_in": 300})
+        return {"client_id": FAKE_APP_ID, "client_secret": FAKE_APP_SECRET}
+
+    res = feishu_setup.run_feishu_qr_registration(
+        home_root=home,
+        upgrade_scopes=True,
+        output_fn=lambda _s: None,
+        register_fn=fake_upgrade,
+    )
+    assert res["ok"] is True
+    assert res["domain"] == "lark"
+    assert res["owner_paired"] is True
+    assert seen["app_id"] == FAKE_APP_ID
+    assert seen["domain"] == feishu_setup.LARK_ACCOUNTS_DOMAIN
+    assert "cardkit:card:write" in seen["addons"]["scopes"]["tenant"]
+    assert "cardkit:card" in seen["addons"]["scopes"]["tenant"]
+    assert "card.action.trigger" in seen["addons"]["callbacks"]["items"]
+    assert store.is_owner("feishu", FAKE_OWNER_OPEN_ID) is True
+
+    # 2. CLI --upgrade-scopes passes flag cleanly and errors cleanly when no app_id is configured.
+    monkeypatch.delenv("FEISHU_APP_ID", raising=False)
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    res_missing = feishu_setup.run_feishu_qr_registration(
+        home_root=empty_home,
+        upgrade_scopes=True,
+        output_fn=lambda _s: None,
+        register_fn=fake_upgrade,
+    )
+    assert res_missing["ok"] is False and res_missing["error_code"] == "missing_app_id"
+
+    import lark_oapi.scene.registration as reg_mod
+
+    cli_seen: dict[str, Any] = {}
+    monkeypatch.setenv("FREEHAND_ASSISTANT_HOME", str(home))
+    monkeypatch.setattr(
+        reg_mod,
+        "register_app",
+        lambda **kw: (cli_seen.update(kw), {"client_id": FAKE_APP_ID, "client_secret": FAKE_APP_SECRET})[1],
+    )
+    assert cli.main(["gateway", "feishu-init", "--upgrade-scopes", "--no-qr", "--no-reload", "--json"]) == 0
+    cli_data = json.loads(capsys.readouterr().out)
+    assert cli_data["ok"] is True and cli_data["app_id"] == FAKE_APP_ID
+    assert cli_seen["app_id"] == FAKE_APP_ID
+    assert "cardkit:card:write" in cli_seen["addons"]["scopes"]["tenant"]
+
+    # 3. Minimal register_fn without addons/app_id parameters does not raise TypeError.
+    def minimal_register(on_qr_code, on_status_change=None):
+        on_qr_code({"url": FAKE_QR_URL, "expire_in": 60})
+        return {"client_id": FAKE_APP_ID, "client_secret": FAKE_APP_SECRET}
+
+    res_min = feishu_setup.run_feishu_qr_registration(
+        home_root=tmp_path / "min-home",
+        output_fn=lambda _s: None,
+        register_fn=minimal_register,
+    )
+    assert res_min["ok"] is True
 
 
 def test_cli_gateway_feishu_init_json_and_bilingual_help(monkeypatch, capsys):
@@ -491,15 +590,16 @@ def test_setup_wizard_feishu_qr_default_fallback_and_manual_choice(tmp_path, mon
 
 
 def test_version_023_extras_skill_and_docs():
-    assert RAY_VERSION == "0.2.7"
+    assert RAY_VERSION == "0.2.8"
     assert __version__ == "0.1.6"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.7"' in pyproject
-    assert 'feishu = ["lark-oapi>=1.9.0", "segno>=1.6.0"]' in pyproject
-    assert 'channels = ["lark-oapi>=1.9.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
-    assert 'all = ["lark-oapi>=1.9.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
-    # Core runtime dependencies must NOT include lark-oapi or segno.
+    assert 'version = "0.2.8"' in pyproject
+    assert 'feishu = ["lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0"]' in pyproject
+    assert 'channels = ["lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
+    assert 'all = ["lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
+    # Core runtime dependencies must NOT include lark-channel-sdk, lark-oapi, or segno.
     core_block = pyproject.split("[project.optional-dependencies]", 1)[0]
+    assert "lark-channel-sdk" not in core_block
     assert "lark-oapi" not in core_block
     assert "segno" not in core_block
 
@@ -508,5 +608,5 @@ def test_version_023_extras_skill_and_docs():
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     doc = (REPO_ROOT / "docs" / "ray-assistant.md").read_text(encoding="utf-8")
-    assert "feishu-init" in readme
-    assert "feishu-init" in doc and "card.action.trigger" in doc and "v0.2.3" in doc
+    assert "feishu-init" in readme and "lark-channel-sdk" in readme
+    assert "feishu-init" in doc and "card.action.trigger" in doc and "v0.2.3" in doc and "v0.2.8" in doc
