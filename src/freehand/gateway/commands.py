@@ -18,7 +18,7 @@ HELP_TEXT_ZH = (
     "- `/help` — 显示本指令列表（`/help config` 查看配置速查）\n"
     "- `/status` — 查看守护进程、会话、模型、预算、记忆、纪元与网关状态\n"
     "- `/lang [auto|zh|en]` — 查看或切换显示语言（默认 `auto` 跟随系统，立即生效）\n"
-    "- `/display [clean|verbose]` — 查看或切换卡片最终显示模式（默认 `clean` 纯净回复）\n"
+    "- `/display [cot|clean|verbose]` — 查看或切换卡片显示模式（默认 `cot` 独立折叠思考卡 + 纯净回复）\n"
     "- `/stop` — 中断当前会话正在运行的回复\n"
     "- `/new` — 开启新会话（私聊中轮换主生命流会话）\n"
     "- `/bind <path|canonical>` / `/unbind` — 绑定或解绑群聊\n"
@@ -56,7 +56,8 @@ HELP_TEXT_EN = (
     "- `/help` — show this command list (`/help config` for config cheat sheet)\n"
     "- `/status` — daemon, session, model, budget, memory, epoch, and gateway status\n"
     "- `/lang [auto|zh|en]` — show or switch UI language (default `auto` follows OS, live update)\n"
-    "- `/display [clean|verbose]` — show or switch final card mode (default `clean` reply only)\n"
+    "- `/display [cot|clean|verbose]` — show or switch card display mode "
+    "(default `cot` separate folded CoT + pure reply)\n"
     "- `/stop` — interrupt the active turn in this chat's session\n"
     "- `/new` — start a fresh session (rotates canonical session in DM)\n"
     "- `/bind <path|canonical>` / `/unbind` — bind or unbind a group chat\n"
@@ -116,9 +117,10 @@ HELP_CONFIG_TEXT_ZH = (
     "非泛型 POSIX 环境变量 > macOS `AppleLanguages` / Linux `/etc/locale.conf` > `en`\n"
     "\n"
     "5. **卡片显示模式（Display Mode）**\n"
-    "   - 指令：`/display [clean|verbose]`（立即生效，无需重启）\n"
-    "   - 参数：`assistant.json[\"display_mode\"]`，默认 `clean`（完成后仅保留纯净正文）；"
-    "`verbose` 保留折叠执行过程面板与底部状态栏\n"
+    "   - 指令：`/display [cot|clean|verbose]`（立即生效，无需重启）\n"
+    "   - 参数：`assistant.json[\"display_mode\"]`，默认 `cot`（独立一条默认折叠的思考过程卡片 + "
+    "独立一条纯净最终回复消息）；`clean`（单卡模式，结束后原地替换为纯净正文，不留思考过程）；"
+    "`verbose`（单卡模式，结束后在回复卡片顶部保留折叠思考面板与脚注）\n"
     "\n"
     "6. **静默模式（Quiet Mode）**\n"
     "   - 自然语言：“别打扰我 12 小时”、“恢复主动提醒”\n"
@@ -172,9 +174,10 @@ HELP_CONFIG_TEXT_EN = (
     "non-generic POSIX env > macOS `AppleLanguages` / Linux `/etc/locale.conf` > `en`\n"
     "\n"
     "5. **Card Display Mode**\n"
-    "   - Commands: `/display [clean|verbose]` (applies immediately without restart)\n"
-    "   - Setting: `assistant.json[\"display_mode\"]`, default `clean` (pure final answer only); "
-    "`verbose` keeps the collapsed process panel and subtle footer\n"
+    "   - Commands: `/display [cot|clean|verbose]` (applies immediately without restart)\n"
+    "   - Setting: `assistant.json[\"display_mode\"]`, default `cot` (separate collapsed-by-default CoT card + "
+    "separate pure final reply message); `clean` (single-card mode, replaces in place with pure final reply only); "
+    "`verbose` (single-card mode, keeps collapsed process panel and footer)\n"
     "\n"
     "6. **Quiet Mode**\n"
     "   - Natural language: \"don't disturb me for 12 hours\", \"resume proactive nudges\"\n"
@@ -260,33 +263,56 @@ def _handle_display(rest: str) -> str:
     lang = i18n.resolve_language()
     t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
     arg = rest.strip().lower()
+    desc_map = {
+        "cot": t(
+            "独立一条默认折叠的思考过程卡片 + 独立一条纯净最终回复消息",
+            "separate collapsed-by-default CoT card + separate pure final reply message",
+        ),
+        "clean": t(
+            "单卡模式，结束后原地替换为纯净正文（不留思考过程）",
+            "single-card mode, replaces in place with pure final reply only",
+        ),
+        "verbose": t(
+            "单卡模式，结束后在回复卡片顶部保留折叠思考面板与脚注",
+            "single-card mode, keeps collapsed process panel and footer",
+        ),
+    }
     if not arg:
         cur = assistant_home.get_display_mode()
-        desc = (
-            t("完成后仅保留纯净正文", "pure final answer only on completion")
-            if cur == "clean"
-            else t("完成后保留折叠执行过程面板与底部状态栏", "keeps collapsed process panel and footer on completion")
-        )
+        desc = desc_map.get(cur, desc_map["cot"])
         return "\n".join([
             t(f"当前卡片显示模式：`{cur}`（{desc}）", f"Current display mode: `{cur}` ({desc})"),
-            t("用法：`/display [clean|verbose]`（立即生效，无需重启）",
-              "Usage: `/display [clean|verbose]` (applies immediately without restart)"),
+            t(
+                "可选模式：`cot`（默认：独立折叠思考卡 + 纯净回复）、`clean`（单卡纯净正文）、"
+                "`verbose`（单卡含折叠面板与脚注）",
+                "Modes: `cot` (default: separate folded CoT + pure reply), `clean` (single-card pure reply), "
+                "`verbose` (single-card with panel and footer)",
+            ),
+            t("用法：`/display [cot|clean|verbose]`（立即生效，无需重启）",
+              "Usage: `/display [cot|clean|verbose]` (applies immediately without restart)"),
         ])
     try:
         mode = assistant_home.set_display_mode(arg)
     except ValueError:
         return t(
-            "用法：`/display [clean|verbose]`（`clean` 纯净回复，`verbose` 保留执行面板与底栏）",
-            "Usage: `/display [clean|verbose]` (`clean` pure answer, `verbose` keeps panel and footer)",
+            "用法：`/display [cot|clean|verbose]`（`cot` 默认：独立折叠思考卡 + 纯净回复，"
+            "`clean` 单卡纯净正文，`verbose` 单卡含折叠面板与脚注）",
+            "Usage: `/display [cot|clean|verbose]` (`cot` default: separate folded CoT + pure reply, "
+            "`clean` single-card pure reply, `verbose` single-card with panel and footer)",
+        )
+    if mode == "cot":
+        return t(
+            "卡片显示模式已设为 `cot`（立即生效，默认：独立一条默认折叠的思考过程卡片 + 独立一条纯净最终回复消息）。",
+            "Display mode set to `cot` (applies immediately; separate folded CoT card + separate pure final reply).",
         )
     if mode == "clean":
         return t(
-            "卡片显示模式已设为 `clean`（立即生效，完成后仅保留纯净正文）。",
-            "Display mode set to `clean` (applies immediately; final cards show only the answer).",
+            "卡片显示模式已设为 `clean`（立即生效，单卡模式，结束后原地替换为纯净正文，不留思考过程）。",
+            "Display mode set to `clean` (applies immediately; single-card mode replaces in place with pure reply).",
         )
     return t(
-        "卡片显示模式已设为 `verbose`（立即生效，完成后保留折叠过程面板与底栏）。",
-        "Display mode set to `verbose` (applies immediately; final cards keep collapsed panel and footer).",
+        "卡片显示模式已设为 `verbose`（立即生效，单卡模式，结束后在回复卡片顶部保留折叠思考面板与脚注）。",
+        "Display mode set to `verbose` (applies immediately; single-card mode keeps collapsed panel and footer).",
     )
 
 

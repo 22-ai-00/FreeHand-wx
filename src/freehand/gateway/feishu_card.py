@@ -1383,6 +1383,272 @@ def build_live_turn_card_spec(
     }
 
 
+_EXIT_INT_RE = re.compile(r"^-?\d+$")
+_EXIT_WORD_RE = re.compile(r"\bexit\s+(-?\d+)\b", re.IGNORECASE)
+_DURATION_ONLY_RE = re.compile(r"^\d+(?:\.\d+)?(?:ms|s)$|^\d+m\d{2}s$")
+_PARA_SPLIT_RE = re.compile(r"\n\s*\n+")
+
+
+def format_cot_card_title(
+    *,
+    status: str,
+    tool_count: int = 0,
+    elapsed_s: float = 0.0,
+    lang: str = "zh",
+) -> str:
+    """Format the collapsible CoT card header title across running, done, stopped, and error states."""
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    st = str(status or "").strip().lower()
+    if st in ("running", "thinking", "in_progress", "streaming", ""):
+        return i18n.tr("思考中", "Thinking", lang=eff_lang)
+    if st in ("interrupted", "aborted", "stopped", "cancelled"):
+        return i18n.tr("已停止", "Stopped", lang=eff_lang)
+    if st in ("error", "failed"):
+        return i18n.tr("执行出错", "Error", lang=eff_lang)
+    if st in ("refused", "stopped_refusal"):
+        return i18n.tr("已拒绝", "Refused", lang=eff_lang)
+
+    count = max(0, int(tool_count or 0))
+    parts: list[str] = []
+    if count > 0:
+        if eff_lang == "zh":
+            parts.append(f"{count} 次工具")
+        else:
+            noun = "tool" if count == 1 else "tools"
+            parts.append(f"{count} {noun}")
+    dur = format_elapsed(elapsed_s)
+    if dur:
+        parts.append(dur)
+    if parts:
+        detail = " · ".join(parts)
+        if eff_lang == "zh":
+            return f"已思考（{detail}）"
+        return f"Thought ({detail})"
+    return i18n.tr("已思考", "Thought", lang=eff_lang)
+
+
+def _sanitize_cot_block_text(text: Any, *, limit: int = 4000) -> str:
+    """Redact credentials while keeping paragraph breaks readable inside the CoT timeline."""
+    raw = str(text or "").strip()
+    if not raw or limit <= 0:
+        return ""
+    paragraphs = [p for p in _PARA_SPLIT_RE.split(raw) if p.strip()]
+    out: list[str] = []
+    used = 0
+    for para in paragraphs:
+        sep_cost = 2 if out else 0
+        remaining = limit - used - sep_cost
+        if remaining <= 0:
+            break
+        cleaned = sanitize_process_text(para, limit=remaining)
+        if not cleaned:
+            continue
+        out.append(cleaned)
+        used += sep_cost + len(cleaned)
+    return "\n\n".join(out)
+
+
+def _format_cot_tool_step(step: dict[str, Any], *, lang: str = "zh") -> str:
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    st = str(step.get("status") or "running").strip().lower()
+    icon = _step_icon(st)
+    raw_name = str(step.get("name") or "tool")
+    name = sanitize_process_text(raw_name, limit=32) or "tool"
+    summary = sanitize_process_text(step.get("summary") or "", limit=120)
+
+    meta_parts: list[str] = []
+    raw_exit = step.get("exit_status")
+    if raw_exit is None or raw_exit == "":
+        raw_exit = step.get("exit_code")
+    if isinstance(raw_exit, int) and not isinstance(raw_exit, bool):
+        meta_parts.append(i18n.tr(f"退出码 {raw_exit}", f"exit {raw_exit}", lang=eff_lang))
+    else:
+        exit_str = str(raw_exit or "").strip()
+        exit_match = _EXIT_WORD_RE.search(exit_str) if exit_str else None
+        if exit_str and _EXIT_INT_RE.fullmatch(exit_str):
+            meta_parts.append(i18n.tr(f"退出码 {exit_str}", f"exit {exit_str}", lang=eff_lang))
+        elif exit_match:
+            code = exit_match.group(1)
+            meta_parts.append(i18n.tr(f"退出码 {code}", f"exit {code}", lang=eff_lang))
+        elif st == "running":
+            meta_parts.append(i18n.tr("执行中", "running", lang=eff_lang))
+        elif st in ("done", "ok"):
+            if raw_name.strip().lower() == "bash":
+                meta_parts.append(i18n.tr("退出码 0", "exit 0", lang=eff_lang))
+            elif exit_str and not _DURATION_ONLY_RE.fullmatch(exit_str):
+                meta_parts.append(sanitize_process_text(exit_str, limit=40))
+            else:
+                meta_parts.append(i18n.tr("完成", "ok", lang=eff_lang))
+        else:
+            if exit_str and not _DURATION_ONLY_RE.fullmatch(exit_str):
+                meta_parts.append(sanitize_process_text(exit_str, limit=40))
+            else:
+                meta_parts.append(i18n.tr("出错", "error", lang=eff_lang))
+
+    elapsed_ms = step.get("elapsed_ms")
+    if elapsed_ms is not None:
+        try:
+            ms_val = float(elapsed_ms)
+            if ms_val >= 0:
+                meta_parts.append(f"{ms_val / 1000.0:.1f}s" if ms_val >= 1000.0 else f"{int(ms_val)}ms")
+        except (TypeError, ValueError):
+            pass
+
+    line = f"- {icon} `{name}` {summary}" if summary else f"- {icon} `{name}`"
+    if meta_parts:
+        line += f" ({' · '.join(meta_parts)})"
+    out_summary = sanitize_process_text(step.get("output_summary") or "", limit=160)
+    if out_summary:
+        line += f" — {out_summary}"
+    return line
+
+
+def build_cot_timeline_markdown(
+    timeline_blocks: Sequence[dict[str, Any]],
+    *,
+    retry_notes: Sequence[str] = (),
+    lang: str = "zh",
+    max_bytes: int = 12000,
+) -> str:
+    """Render interleaved chronological reasoning, intermediate notes, tool groups, and retries."""
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    sections: list[str] = []
+    for block in timeline_blocks:
+        if not isinstance(block, dict):
+            continue
+        bkind = str(block.get("kind") or "").strip().lower()
+        if bkind == "reasoning":
+            cleaned = _sanitize_cot_block_text(block.get("text"), limit=4000)
+            if cleaned:
+                sections.append(cleaned)
+        elif bkind == "tool_group":
+            steps = [s for s in (block.get("steps") or ()) if isinstance(s, dict)]
+            if not steps:
+                continue
+            count = len(steps)
+            if eff_lang == "zh":
+                header = f"🛠 已调用 {count} 次工具"
+            else:
+                noun = "tool" if count == 1 else "tools"
+                header = f"🛠 {count} {noun} called"
+            lines = [header]
+            if count > 20:
+                offset = count - 20
+                lines.append(
+                    i18n.tr(f"… 前略 {offset} 步", f"… +{offset} earlier steps", lang=eff_lang)
+                )
+                steps = steps[-20:]
+            for st in steps:
+                lines.append(_format_cot_tool_step(st, lang=eff_lang))
+            sections.append("\n".join(lines))
+        elif bkind == "note":
+            cleaned = _sanitize_cot_block_text(block.get("text"), limit=1200)
+            if cleaned:
+                sections.append(cleaned)
+
+    norm_retries = [sanitize_process_text(r, limit=140) for r in retry_notes if str(r or "").strip()]
+    if norm_retries:
+        retry_label = i18n.tr("**重试记录**", "**Retries**", lang=eff_lang)
+        sections.append(retry_label + "\n" + "\n".join(f"- {r}" for r in norm_retries))
+
+    body = "\n\n".join(sections).strip()
+    if not body:
+        body = i18n.tr("💭 正在分析与准备执行…", "💭 Analyzing and preparing…", lang=eff_lang)
+    return _truncate_utf8(protect_markdown_urls(body), max(256, int(max_bytes)))
+
+
+def build_cot_card_spec(
+    *,
+    title: str,
+    process_md: str,
+    streaming: bool = False,
+    stop_value: dict[str, Any] | None = None,
+    summary: str = "",
+    lang: str = "zh",
+) -> dict[str, Any]:
+    """Build the live-verified single-row collapsed CoT Card JSON 2.0 (思考中 > ⏹ -> 已思考 >)."""
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    eff_title = str(title or "").strip() or format_cot_card_title(status="running", lang=eff_lang)
+    default_process = i18n.tr("💭 正在分析与准备执行…", "💭 Analyzing and preparing…", lang=eff_lang)
+    protected_process_md = _truncate_utf8(protect_markdown_urls(process_md or default_process), 24000)
+
+    columns: list[dict[str, Any]] = [
+        {
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [
+                {
+                    "tag": "collapsible_panel",
+                    "expanded": False,
+                    "header": {
+                        "title": {"tag": "plain_text", "content": eff_title},
+                        "vertical_align": "center",
+                        "padding": "2px 0px 2px 0px",
+                        "icon": {
+                            "tag": "standard_icon",
+                            "token": "right-small-ccm_outlined",
+                            "size": "16px 16px",
+                        },
+                        "icon_position": "follow_text",
+                        "icon_expanded_angle": 90,
+                    },
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "element_id": PROCESS_ELEMENT_ID,
+                            "content": protected_process_md,
+                            "text_size": "notation",
+                        }
+                    ],
+                }
+            ],
+        }
+    ]
+    if isinstance(stop_value, dict) and stop_value:
+        payload = dict(stop_value)
+        columns.append({
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [
+                {
+                    "tag": "button",
+                    "name": "ray_stop_turn_btn",
+                    "type": "text",
+                    "size": "tiny",
+                    "icon": {"tag": "standard_icon", "token": "stop-circle_outlined"},
+                    "value": payload,
+                    "behaviors": [{"type": "callback", "value": dict(payload)}],
+                }
+            ],
+        })
+
+    cfg: dict[str, Any] = {
+        "update_multi": True,
+        "wide_screen_mode": True,
+        "summary": {"content": clean_card_summary(summary or eff_title)},
+    }
+    if streaming:
+        cfg["streaming_mode"] = True
+
+    return {
+        "schema": "2.0",
+        "config": cfg,
+        "body": {
+            "elements": [
+                {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "horizontal_spacing": "8px",
+                    "horizontal_align": "left",
+                    "columns": columns,
+                }
+            ]
+        },
+    }
+
+
 def build_streaming_card_spec(initial_text: str, summary: str = "") -> dict[str, Any]:
     """Build a CardKit v1 streaming Card JSON 2.0 spec with a single stream_md element."""
     raw_content = initial_text or "💭 思考中…"
@@ -1685,6 +1951,8 @@ __all__ = [
     "STATUS_ELEMENT_ID",
     "STREAM_ELEMENT_ID",
     "build_collapsible_process_panel",
+    "build_cot_card_spec",
+    "build_cot_timeline_markdown",
     "build_final_turn_card",
     "build_live_patch_card",
     "build_live_process_markdown",
@@ -1697,6 +1965,7 @@ __all__ = [
     "build_streaming_card_spec",
     "clean_card_summary",
     "collect_local_image_paths",
+    "format_cot_card_title",
     "format_elapsed",
     "format_live_status_markdown",
     "format_turn_footer",

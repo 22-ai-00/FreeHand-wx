@@ -17,6 +17,8 @@ from freehand.gateway.adapters.feishu import (
     STATUS_ELEMENT_ID,
     STREAM_ELEMENT_ID,
     build_collapsible_process_panel,
+    build_cot_card_spec,
+    build_cot_timeline_markdown,
     build_final_turn_card,
     build_live_patch_card,
     build_live_process_markdown,
@@ -25,6 +27,7 @@ from freehand.gateway.adapters.feishu import (
     build_safe_markdown_card,
     build_streaming_card_spec,
     clean_card_summary,
+    format_cot_card_title,
     format_live_status_markdown,
     has_markdown_formatting,
     protect_markdown_urls,
@@ -664,7 +667,7 @@ def test_feishu_streaming_and_turn_cards_protect_bare_underscore_urls():
         channel=_StreamingChannel(),
     )
     try:
-        handle = adapter.run_async(adapter.create_turn_card("oc_1", f"等待授权：{oauth}"))
+        handle = adapter.run_async(adapter.create_turn_card("oc_1", f"等待授权：{oauth}", card_style="live"))
         assert handle is not None and handle["mode"] == "cardkit"
         adapter.run_async(adapter.update_turn_card(handle, f"请点击：{oauth}"))
         delivered = adapter.run_async(
@@ -769,3 +772,205 @@ def test_feishu_streaming_and_turn_cards_protect_bare_underscore_urls():
     assert patch_updates[0][1]["body"]["elements"][0]["content"] == f"实时链接：[{oauth}]({oauth})"
     assert fb_ids == ["om_fb_text"]
     assert fallback_sent == [{"text": raw_answer}]
+
+
+def test_cot_card_spec_title_timeline_and_adapter_lifecycle():
+    # Title formatting across all states and languages.
+    assert format_cot_card_title(status="running", lang="zh") == "思考中"
+    assert format_cot_card_title(status="running", lang="en") == "Thinking"
+    assert format_cot_card_title(status="replied", tool_count=3, elapsed_s=4.2, lang="zh") == "已思考（3 次工具 · 4.2s）"
+    assert format_cot_card_title(status="replied", tool_count=3, elapsed_s=4.2, lang="en") == "Thought (3 tools · 4.2s)"
+    assert format_cot_card_title(status="done", tool_count=1, elapsed_s=0.0, lang="en") == "Thought (1 tool)"
+    assert format_cot_card_title(status="done", tool_count=0, elapsed_s=2.1, lang="zh") == "已思考（2.1s）"
+    assert format_cot_card_title(status="done", tool_count=0, elapsed_s=2.1, lang="en") == "Thought (2.1s)"
+    assert format_cot_card_title(status="done", tool_count=0, elapsed_s=0.0, lang="zh") == "已思考"
+    assert format_cot_card_title(status="done", tool_count=0, elapsed_s=0.0, lang="en") == "Thought"
+    assert format_cot_card_title(status="aborted", lang="zh") == "已停止"
+    assert format_cot_card_title(status="interrupted", lang="en") == "Stopped"
+    assert format_cot_card_title(status="error", lang="zh") == "执行出错"
+    assert format_cot_card_title(status="failed", lang="en") == "Error"
+    assert format_cot_card_title(status="refused", lang="zh") == "已拒绝"
+
+    # Interleaved timeline rendering with redaction, exit codes, URL protection, and byte cap.
+    oauth = "https://accounts.example.test/verify?flow_id=abc_123&user_code=XYZ"
+    long_reason = "分析第一段 " + ("细节" * 700) + "\n\n分析第二段 http://u:p@host.test Bearer tok-secret-999 " + oauth
+    timeline = [
+        {"kind": "reasoning", "text": long_reason},
+        {"kind": "note", "text": "先检查仓库状态"},
+        {
+            "kind": "tool_group",
+            "steps": [
+                {
+                    "name": "bash",
+                    "summary": "git status",
+                    "status": "done",
+                    "exit_status": "0.1s",
+                    "elapsed_ms": 120,
+                    "output_summary": "clean tree",
+                },
+                {
+                    "name": "bash",
+                    "summary": "pytest -q",
+                    "status": "error",
+                    "exit_status": "exit 1 · 2.3s",
+                    "elapsed_ms": 2300,
+                    "output_summary": "1 failed token=sk-secret-1234567890abcdef",
+                },
+                {
+                    "name": "read",
+                    "summary": "README.md",
+                    "status": "running",
+                },
+            ],
+        },
+        {"kind": "reasoning", "text": "准备汇总结果"},
+    ]
+    md_zh = build_cot_timeline_markdown(
+        timeline,
+        retry_notes=["重试 1 http://a:b@proxy.test"],
+        lang="zh",
+    )
+    assert len(md_zh.encode("utf-8")) <= 12000
+    assert "分析第一段" in md_zh and "分析第二段" in md_zh
+    assert "u:p" not in md_zh and "tok-secret-999" not in md_zh and "a:b@proxy" not in md_zh
+    assert "sk-secret-1234567890abcdef" not in md_zh
+    assert f"[{oauth}]({oauth})" in md_zh
+    idx_r1 = md_zh.index("分析第一段")
+    idx_note = md_zh.index("先检查仓库状态")
+    idx_tools = md_zh.index("🛠 已调用 3 次工具")
+    idx_r2 = md_zh.index("准备汇总结果")
+    idx_retry = md_zh.index("**重试记录**")
+    assert idx_r1 < idx_note < idx_tools < idx_r2 < idx_retry
+    assert "退出码 0 · 120ms" in md_zh and "clean tree" in md_zh
+    assert "退出码 1 · 2.3s" in md_zh and "1 failed" in md_zh
+    assert "执行中" in md_zh
+
+    # English timeline + >20 steps cap + byte truncation.
+    many_steps = [{"name": "bash", "summary": f"step {i}", "status": "done", "exit_status": 0} for i in range(25)]
+    md_en = build_cot_timeline_markdown([{"kind": "tool_group", "steps": many_steps}], lang="en")
+    assert "🛠 25 tools called" in md_en
+    assert "… +5 earlier steps" in md_en
+    assert "exit 0" in md_en
+    capped = build_cot_timeline_markdown([{"kind": "reasoning", "text": "中" * 3000}], lang="zh", max_bytes=600)
+    assert len(capped.encode("utf-8")) <= 600 and "(已截断)" in capped
+
+    # Live-verified Card JSON 2.0 structure (running vs finalized).
+    stop_val = {"ray_action": "stop_turn", "chat_id": "oc_1", "turn_token": "tok_1"}
+    running_card = build_cot_card_spec(
+        title="思考中",
+        process_md=f"查看 {oauth}",
+        streaming=True,
+        stop_value=stop_val,
+        lang="zh",
+    )
+    assert running_card["schema"] == "2.0"
+    assert running_card["config"]["streaming_mode"] is True
+    assert running_card["config"]["update_multi"] is True
+    assert running_card["config"]["wide_screen_mode"] is True
+    assert running_card["config"]["summary"]["content"] == "思考中"
+    assert len(running_card["body"]["elements"]) == 1
+    row = running_card["body"]["elements"][0]
+    assert row["tag"] == "column_set"
+    assert row["flex_mode"] == "none"
+    assert row["horizontal_spacing"] == "8px"
+    assert row["horizontal_align"] == "left"
+    assert len(row["columns"]) == 2
+    panel = row["columns"][0]["elements"][0]
+    assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
+    assert "border" not in panel
+    assert panel["header"]["title"] == {"tag": "plain_text", "content": "思考中"}
+    assert panel["header"]["padding"] == "2px 0px 2px 0px"
+    assert panel["header"]["icon"] == {
+        "tag": "standard_icon",
+        "token": "right-small-ccm_outlined",
+        "size": "16px 16px",
+    }
+    assert panel["header"]["icon_position"] == "follow_text"
+    assert panel["header"]["icon_expanded_angle"] == 90
+    proc_el = panel["elements"][0]
+    assert proc_el["element_id"] == PROCESS_ELEMENT_ID
+    assert proc_el["text_size"] == "notation"
+    assert proc_el["content"] == f"查看 [{oauth}]({oauth})"
+    btn = row["columns"][1]["elements"][0]
+    assert btn == {
+        "tag": "button",
+        "name": "ray_stop_turn_btn",
+        "type": "text",
+        "size": "tiny",
+        "icon": {"tag": "standard_icon", "token": "stop-circle_outlined"},
+        "value": stop_val,
+        "behaviors": [{"type": "callback", "value": stop_val}],
+    }
+    assert "text" not in btn
+    assert STATUS_ELEMENT_ID not in json.dumps(running_card)
+    assert STREAM_ELEMENT_ID not in json.dumps(running_card)
+
+    done_card = build_cot_card_spec(
+        title="已思考（2 次工具 · 3.1s）",
+        process_md=md_zh,
+        streaming=False,
+        stop_value=None,
+        lang="zh",
+    )
+    assert "streaming_mode" not in done_card["config"]
+    assert len(done_card["body"]["elements"][0]["columns"]) == 1
+    assert done_card["body"]["elements"][0]["columns"][0]["elements"][0]["expanded"] is False
+
+    # Oversized direct process_md input is safely capped below Feishu 30KB limit.
+    big_card = build_cot_card_spec(title="思考中", process_md="甲" * 15000, streaming=False, lang="zh")
+    assert len(json.dumps(big_card, ensure_ascii=False).encode("utf-8")) < 28000
+
+    # FeishuAdapter CoT lifecycle (CardKit & PATCH) protects URLs, deduplicates updates, zero recalls.
+    events: list[tuple[str, object]] = []
+
+    class _CoTChannel:
+        async def create_card_instance(self, spec_payload: dict[str, object]) -> str:
+            events.append(("create", spec_payload))
+            return "card_cot_1"
+
+        async def send_card_by_reference(self, _chat_id: str, card_id: str, **_kwargs):
+            events.append(("send_ref", card_id))
+            return SimpleNamespace(success=True, message_id="om_cot_1", error=None, raw={"code": 0})
+
+        async def update_card_element_content(self, card_id: str, element_id: str, content: str, seq: int):
+            events.append(("elem", (card_id, element_id, content, seq)))
+
+        async def finish_streaming_card(self, card_id: str, seq: int):
+            events.append(("finish", (card_id, seq)))
+
+        async def update_card(self, message_id: str, card_payload: dict[str, object]):
+            events.append(("update", (message_id, card_payload)))
+            return SimpleNamespace(success=True, error=None, raw={"code": 0})
+
+    adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=_CoTChannel())
+    try:
+        h = adapter.run_async(
+            adapter.create_turn_card(
+                "oc_1",
+                process_md=f"init {oauth}",
+                reply_to="om_u1",
+                stop_value=stop_val,
+                lang="zh",
+                card_style="cot",
+            )
+        )
+        assert h is not None and h["mode"] == "cardkit" and h["card_style"] == "cot"
+        # Duplicate content skipped; changed content increments sequence on PROCESS_ELEMENT_ID.
+        adapter.run_async(adapter.update_turn_card(h, process_md=f"init {oauth}"))
+        assert not any(k == "elem" for k, _ in events)
+        adapter.run_async(adapter.update_turn_card(h, process_md=f"step {oauth}"))
+        adapter.run_async(
+            adapter.finalize_cot_card(h, title="已思考（1 次工具 · 1.2s）", process_md=f"done {oauth}", lang="zh")
+        )
+    finally:
+        adapter.stop()
+
+    elem_evs = [v for k, v in events if k == "elem"]
+    assert elem_evs == [("card_cot_1", PROCESS_ELEMENT_ID, f"step [{oauth}]({oauth})", 1)]
+    finish_evs = [v for k, v in events if k == "finish"]
+    assert finish_evs == [("card_cot_1", 2)]
+    upd_mid, upd_card = next(v for k, v in events if k == "update")
+    assert upd_mid == "om_cot_1"
+    assert len(upd_card["body"]["elements"][0]["columns"]) == 1
+    assert upd_card["body"]["elements"][0]["columns"][0]["elements"][0]["expanded"] is False
+    assert f"done [{oauth}]({oauth})" in json.dumps(upd_card, ensure_ascii=False)

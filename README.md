@@ -263,7 +263,7 @@ ray web
 
 | 分类 | CLI 命令 | 网关斜杠指令 |
 | :--- | :--- | :--- |
-| 安装与体检 | `ray setup` · `ray doctor [--json]` · `ray daemon start\|stop\|restart\|status` | `/status`, `/lang [auto\|zh\|en]`, `/display [clean\|verbose]`, `/help [config]` |
+| 安装与体检 | `ray setup` · `ray doctor [--json]` · `ray daemon start\|stop\|restart\|status` | `/status`, `/lang [auto\|zh\|en]`, `/display [cot\|clean\|verbose]`, `/help [config]` |
 | 认证与模型 | `ray auth status\|login\|logout` · `ray model` · `ray provider detect\|add\|test\|use\|fallback` | `/auth`, `/providers`, `/model [profile\|fallback]` |
 | 网关与通道 | `ray gateway feishu-init\|approve\|allow\|bind\|add-channel\|remove-channel\|reload\|secret-card\|service-config` | `/secret`, `/bind`, `/unbind`, `/new`, `/stop` |
 | 记忆与回滚 | `ray memory search\|recent\|history\|veto\|rollover` | `/veto`, `/rollover` |

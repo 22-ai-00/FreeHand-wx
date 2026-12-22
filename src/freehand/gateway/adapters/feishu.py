@@ -35,6 +35,8 @@ from freehand.gateway.feishu_card import (
     STATUS_ELEMENT_ID,
     STREAM_ELEMENT_ID,
     build_collapsible_process_panel,
+    build_cot_card_spec,
+    build_cot_timeline_markdown,
     build_final_turn_card,
     build_live_patch_card,
     build_live_process_markdown,
@@ -47,6 +49,7 @@ from freehand.gateway.feishu_card import (
     build_streaming_card_spec,
     clean_card_summary,
     collect_local_image_paths,
+    format_cot_card_title,
     format_elapsed,
     format_live_status_markdown,
     format_turn_footer,
@@ -1816,23 +1819,193 @@ class FeishuAdapter(PlatformAdapter):
         answer_md: str | None = None,
         stop_value: dict[str, Any] | None = None,
         lang: str = "",
+        card_style: str = "cot",
     ) -> dict[str, Any] | None:
-        """Create a compact live execution card via CardKit v1, falling back cleanly on schema or scope errors."""
+        """Create a streaming CoT or live execution card via CardKit v1 with clean fallbacks."""
         channel = self._ensure_channel()
         eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(self._home_root)
+        style = str(card_style or "cot").strip().lower()
+        eff_stop = dict(stop_value) if isinstance(stop_value, dict) and stop_value else None
+
+        with self._lock:
+            try_cardkit = self._cardkit_available is not False
+            try_structured = self._cardkit_structured_supported is not False
+
+        if style == "cot":
+            cot_title = format_cot_card_title(status="running", lang=eff_lang)
+            eff_process = process_md or initial_text or build_cot_timeline_markdown((), lang=eff_lang)
+            eff_summary = summary or cot_title
+            if (
+                try_cardkit
+                and hasattr(channel, "create_card_instance")
+                and hasattr(channel, "send_card_by_reference")
+            ):
+                if try_structured:
+                    try:
+                        spec = build_cot_card_spec(
+                            title=cot_title,
+                            process_md=eff_process,
+                            streaming=True,
+                            stop_value=eff_stop,
+                            summary=eff_summary,
+                            lang=eff_lang,
+                        )
+                        panel = spec["body"]["elements"][0]["columns"][0]["elements"][0]
+                        cached_proc = str(panel["elements"][0]["content"])
+                        card_id = await channel.create_card_instance(spec)
+                        res = await channel.send_card_by_reference(
+                            chat_id,
+                            card_id,
+                            receive_id_type="chat_id",
+                            reply_to=reply_to or None,
+                        )
+                        mid = str(getattr(res, "message_id", "") or "").strip()
+                        if getattr(res, "success", False) and mid:
+                            with self._lock:
+                                self._cardkit_available = True
+                                self._cardkit_structured_supported = True
+                            return {
+                                "mode": "cardkit",
+                                "card_style": "cot",
+                                "structured": True,
+                                "card_id": str(card_id),
+                                "message_id": mid,
+                                "sequence": 0,
+                                "chat_id": chat_id,
+                                "stop_value": eff_stop,
+                                "title": cot_title,
+                                "lang": eff_lang,
+                                "_elements": {PROCESS_ELEMENT_ID: cached_proc},
+                            }
+                        code, msg = _extract_result_code_msg(res)
+                        err = FeishuApiError(msg or "send_card_by_reference failed", code=code)
+                        if _is_cardkit_permission_error(err):
+                            self._mark_cardkit_fallback(err)
+                            try_cardkit = False
+                        elif _is_cardkit_schema_error(err):
+                            with self._lock:
+                                self._cardkit_structured_supported = False
+                                should_log = not self._cardkit_schema_fallback_logged
+                                self._cardkit_schema_fallback_logged = True
+                            if should_log:
+                                logger.warning(
+                                    "CardKit rejected CoT card; falling back to single-element stream: %s",
+                                    err,
+                                )
+                            try_structured = False
+                        else:
+                            logger.warning("CardKit send_card_by_reference failed; falling back to PATCH: %s", err)
+                            try_cardkit = False
+                    except Exception as exc:  # noqa: BLE001
+                        if _is_cardkit_permission_error(exc):
+                            self._mark_cardkit_fallback(exc)
+                            try_cardkit = False
+                        elif _is_cardkit_schema_error(exc):
+                            with self._lock:
+                                self._cardkit_structured_supported = False
+                                should_log = not self._cardkit_schema_fallback_logged
+                                self._cardkit_schema_fallback_logged = True
+                            if should_log:
+                                logger.warning(
+                                    "CardKit rejected CoT card; falling back to single-element stream: %s",
+                                    exc,
+                                )
+                            try_structured = False
+                        else:
+                            logger.warning("CardKit create_card_instance failed; falling back to PATCH: %s", exc)
+                            try_cardkit = False
+
+                if try_cardkit and not try_structured:
+                    try:
+                        simple_spec = build_streaming_card_spec(eff_process, summary=eff_summary)
+                        card_id = await channel.create_card_instance(simple_spec)
+                        res = await channel.send_card_by_reference(
+                            chat_id,
+                            card_id,
+                            receive_id_type="chat_id",
+                            reply_to=reply_to or None,
+                        )
+                        mid = str(getattr(res, "message_id", "") or "").strip()
+                        if getattr(res, "success", False) and mid:
+                            with self._lock:
+                                self._cardkit_available = True
+                            return {
+                                "mode": "cardkit",
+                                "card_style": "cot",
+                                "structured": False,
+                                "card_id": str(card_id),
+                                "message_id": mid,
+                                "sequence": 0,
+                                "chat_id": chat_id,
+                                "stop_value": eff_stop,
+                                "title": cot_title,
+                                "lang": eff_lang,
+                                "_elements": {STREAM_ELEMENT_ID: simple_spec["body"]["elements"][0]["content"]},
+                            }
+                        code, msg = _extract_result_code_msg(res)
+                        err = FeishuApiError(msg or "send_card_by_reference failed", code=code)
+                        if _is_cardkit_permission_error(err):
+                            self._mark_cardkit_fallback(err)
+                        else:
+                            logger.warning("CardKit send_card_by_reference failed; falling back to PATCH: %s", err)
+                    except Exception as exc:  # noqa: BLE001
+                        if _is_cardkit_permission_error(exc):
+                            self._mark_cardkit_fallback(exc)
+                        else:
+                            logger.warning("CardKit create_card_instance failed; falling back to PATCH: %s", exc)
+
+            cot_patch = build_cot_card_spec(
+                title=cot_title,
+                process_md=eff_process,
+                streaming=False,
+                stop_value=eff_stop,
+                summary=eff_summary,
+                lang=eff_lang,
+            )
+            panel_patch = cot_patch["body"]["elements"][0]["columns"][0]["elements"][0]
+            cached_patch = str(panel_patch["elements"][0]["content"])
+            mid = await self._async_deliver_raw(chat_id, "interactive", cot_patch, reply_to or None)
+            if mid:
+                return {
+                    "mode": "patch",
+                    "card_style": "cot",
+                    "structured": True,
+                    "card_id": None,
+                    "message_id": mid,
+                    "sequence": 0,
+                    "chat_id": chat_id,
+                    "stop_value": eff_stop,
+                    "title": cot_title,
+                    "lang": eff_lang,
+                    "_elements": {PROCESS_ELEMENT_ID: cached_patch},
+                }
+            patch_card = build_live_patch_card(eff_process, summary=eff_summary)
+            mid = await self._async_deliver_raw(chat_id, "interactive", patch_card, reply_to or None)
+            if not mid:
+                return None
+            return {
+                "mode": "patch",
+                "card_style": "cot",
+                "structured": False,
+                "card_id": None,
+                "message_id": mid,
+                "sequence": 0,
+                "chat_id": chat_id,
+                "stop_value": eff_stop,
+                "title": cot_title,
+                "lang": eff_lang,
+                "_elements": {STREAM_ELEMENT_ID: patch_card["body"]["elements"][0]["content"]},
+            }
+
         eff_status = status_md or format_live_status_markdown(tool_count=0, lang=eff_lang)
         eff_process = process_md or build_live_process_markdown(lang=eff_lang)
         eff_answer = initial_text if answer_md is None else answer_md
-        eff_stop = dict(stop_value) if isinstance(stop_value, dict) and stop_value else None
         protected_ans = protect_markdown_urls(eff_answer) if str(eff_answer or "").strip() else "\u200b"
         base_elements = {
             STATUS_ELEMENT_ID: protect_markdown_urls(eff_status),
             PROCESS_ELEMENT_ID: protect_markdown_urls(eff_process),
             STREAM_ELEMENT_ID: protected_ans,
         }
-        with self._lock:
-            try_cardkit = self._cardkit_available is not False
-            try_structured = self._cardkit_structured_supported is not False
         if (
             try_cardkit
             and hasattr(channel, "create_card_instance")
@@ -1863,6 +2036,7 @@ class FeishuAdapter(PlatformAdapter):
                             self._cardkit_structured_supported = True
                         return {
                             "mode": "cardkit",
+                            "card_style": "live",
                             "structured": True,
                             "card_id": str(card_id),
                             "message_id": mid,
@@ -1926,6 +2100,7 @@ class FeishuAdapter(PlatformAdapter):
                             self._cardkit_available = True
                         return {
                             "mode": "cardkit",
+                            "card_style": "live",
                             "structured": False,
                             "card_id": str(card_id),
                             "message_id": mid,
@@ -1960,6 +2135,7 @@ class FeishuAdapter(PlatformAdapter):
         if mid:
             return {
                 "mode": "patch",
+                "card_style": "live",
                 "structured": True,
                 "card_id": None,
                 "message_id": mid,
@@ -1975,6 +2151,7 @@ class FeishuAdapter(PlatformAdapter):
             return None
         return {
             "mode": "patch",
+            "card_style": "live",
             "structured": False,
             "card_id": None,
             "message_id": mid,
@@ -1988,21 +2165,72 @@ class FeishuAdapter(PlatformAdapter):
     async def update_turn_card(
         self,
         handle: dict[str, Any],
-        live_markdown: str,
+        live_markdown: str = "",
         *,
         status_md: str | None = None,
         process_md: str | None = None,
         answer_md: str | None = None,
+        card_style: str | None = None,
     ) -> None:
-        """Stream live markdown (or structured elements) into the existing turn card."""
+        """Stream live markdown (or CoT process_md / structured elements) into the existing turn card."""
         if not isinstance(handle, dict):
             return
         channel = self._ensure_channel()
         message_id = str(handle.get("message_id") or "").strip()
         is_structured = bool(handle.get("structured"))
-        legacy_only = status_md is None and process_md is None and answer_md is None
         eff_lang = str(handle.get("lang") or "") or i18n.resolve_language(self._home_root)
+        eff_style = str(card_style or handle.get("card_style") or "live").strip().lower()
         elems_cache = handle.setdefault("_elements", {})
+
+        if eff_style == "cot":
+            raw_process = process_md if process_md is not None else live_markdown
+            protected = protect_markdown_urls(str(raw_process))
+            target_eid = PROCESS_ELEMENT_ID if is_structured else STREAM_ELEMENT_ID
+            if handle.get("mode") == "cardkit" and handle.get("card_id"):
+                if elems_cache.get(target_eid) == protected:
+                    return
+                try:
+                    seq = int(handle.get("sequence") or 0) + 1
+                    handle["sequence"] = seq
+                    await channel.update_card_element_content(
+                        str(handle["card_id"]),
+                        target_eid,
+                        protected,
+                        seq,
+                    )
+                    elems_cache[target_eid] = protected
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    if _is_cardkit_permission_error(exc):
+                        self._mark_cardkit_fallback(exc)
+                    else:
+                        logger.warning("CardKit CoT element update failed; switching card to PATCH: %s", exc)
+                    handle["mode"] = "patch"
+
+            if message_id and hasattr(channel, "update_card"):
+                if elems_cache.get(target_eid) == protected:
+                    return
+                try:
+                    if is_structured:
+                        cot_title = str(handle.get("title") or "") or format_cot_card_title(
+                            status="running", lang=eff_lang
+                        )
+                        card = build_cot_card_spec(
+                            title=cot_title,
+                            process_md=protected,
+                            streaming=False,
+                            stop_value=handle.get("stop_value"),
+                            lang=eff_lang,
+                        )
+                    else:
+                        card = build_live_patch_card(protected)
+                    await channel.update_card(message_id, card)
+                    elems_cache[target_eid] = protected
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Feishu CoT PATCH card update failed: %s", type(exc).__name__)
+            return
+
+        legacy_only = status_md is None and process_md is None and answer_md is None
 
         updates: list[tuple[str, str]] = []
         if is_structured:
@@ -2091,6 +2319,52 @@ class FeishuAdapter(PlatformAdapter):
         except Exception as exc:  # noqa: BLE001
             logger.warning("Feishu safe card fallback failed: %s", type(exc).__name__)
         return await self._async_deliver_raw(chat_id, "text", {"text": plain_chunk}, reply_to)
+
+    async def finalize_cot_card(
+        self,
+        handle: dict[str, Any] | None,
+        *,
+        title: str,
+        process_md: str,
+        lang: str = "zh",
+    ) -> None:
+        """Finalize the separate collapsed CoT card in place (removes Stop button, zero recalls)."""
+        if not isinstance(handle, dict):
+            return
+        channel = self._ensure_channel()
+        eff_lang = (
+            lang
+            if lang in i18n.SUPPORTED_LANGUAGES
+            else (str(handle.get("lang") or "") or i18n.resolve_language(self._home_root))
+        )
+        if handle.get("mode") == "cardkit" and handle.get("card_id"):
+            seq = int(handle.get("sequence") or 0) + 1
+            handle["sequence"] = seq
+            if hasattr(channel, "finish_streaming_card"):
+                try:
+                    await channel.finish_streaming_card(str(handle["card_id"]), seq)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("CardKit finish_streaming_card skipped: %s", type(exc).__name__)
+
+        final_cot_card = build_cot_card_spec(
+            title=title,
+            process_md=process_md,
+            streaming=False,
+            stop_value=None,
+            summary=title,
+            lang=eff_lang,
+        )
+        message_id = str(handle.get("message_id") or "").strip()
+        if message_id and hasattr(channel, "update_card"):
+            try:
+                res = await channel.update_card(message_id, final_cot_card)
+                if res is not None and not getattr(res, "success", True):
+                    code, msg = _extract_result_code_msg(res)
+                    logger.warning("Feishu CoT final update_card failed: code=%s msg=%s", code, msg)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Feishu CoT final update_card raised: %s", type(exc).__name__)
+        handle["stop_value"] = None
+        handle["title"] = title
 
     async def finalize_turn_card(
         self,
@@ -2352,6 +2626,8 @@ __all__ = [
     "STATUS_ELEMENT_ID",
     "STREAM_ELEMENT_ID",
     "build_collapsible_process_panel",
+    "build_cot_card_spec",
+    "build_cot_timeline_markdown",
     "build_final_turn_card",
     "build_live_patch_card",
     "build_live_process_markdown",
@@ -2365,6 +2641,7 @@ __all__ = [
     "clean_card_summary",
     "collect_local_image_paths",
     "extract_post_content",
+    "format_cot_card_title",
     "format_elapsed",
     "format_live_status_markdown",
     "format_turn_footer",

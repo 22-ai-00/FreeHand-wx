@@ -442,6 +442,7 @@ def test_feishu_channel_wiring_inbound_normalization_card_action_and_fast_stop(t
 
 def test_cardkit_streaming_happy_path_clean_default_table_image_typing_zero_recall(tmp_path, monkeypatch):
     monkeypatch.setenv("RAY_LANG", "zh")
+    assistant_home.set_display_mode("clean")
     img_path = tmp_path / "chart.png"
     img_path.write_bytes(_PNG_1X1)
     oauth = "https://accounts.example.test/verify?flow_id=abc_123&user_code=XYZ-789"
@@ -554,24 +555,25 @@ def test_display_command_and_verbose_mode_preserves_panel_and_footer(tmp_path, m
     def _msg(txt: str) -> InboundMessage:
         return InboundMessage(platform="feishu", chat_id="oc_v", sender_id="ou_owner", is_dm=True, text=txt)
 
-    assert assistant_home.get_display_mode() == "clean"
+    assert assistant_home.get_display_mode() == "cot"
     r_show = commands.handle_command(mgr, _msg("/display"))
-    assert "clean" in (r_show or "")
+    assert "cot" in (r_show or "")
     r_bad = commands.handle_command(mgr, _msg("/display bogus"))
-    assert "/display [clean|verbose]" in (r_bad or "")
-    assert assistant_home.get_display_mode() == "clean"
+    assert "/display [cot|clean|verbose]" in (r_bad or "")
+    assert assistant_home.get_display_mode() == "cot"
 
     r_help = commands.handle_command(mgr, _msg("/help"))
-    assert "/display [clean|verbose]" in (r_help or "")
+    assert "/display [cot|clean|verbose]" in (r_help or "")
     r_help_cfg = commands.handle_command(mgr, _msg("/help config"))
-    assert "/display [clean|verbose]" in (r_help_cfg or "")
+    assert "/display [cot|clean|verbose]" in (r_help_cfg or "")
+    assert "cot" in (r_help_cfg or "") and "clean" in (r_help_cfg or "") and "verbose" in (r_help_cfg or "")
 
     r_verb = commands.handle_command(mgr, _msg("/display verbose"))
     assert "verbose" in (r_verb or "") and assistant_home.get_display_mode() == "verbose"
 
     monkeypatch.setenv("RAY_LANG", "en")
     assert "verbose" in (commands.handle_command(mgr, _msg("/display")) or "")
-    assert "/display [clean|verbose]" in (commands.handle_command(mgr, _msg("/help")) or "")
+    assert "/display [cot|clean|verbose]" in (commands.handle_command(mgr, _msg("/help")) or "")
 
     stream = _DeliveryStream(mgr, (sdir.name, "feishu", "oc_v"), ctrl, adapter, "oc_v", "om_v1")
     stream.start()
@@ -596,6 +598,271 @@ def test_display_command_and_verbose_mode_preserves_panel_and_footer(tmp_path, m
 
     r_clean = commands.handle_command(mgr, _msg("/display clean"))
     assert "clean" in (r_clean or "") and assistant_home.get_display_mode() == "clean"
+    r_cot = commands.handle_command(mgr, _msg("/display cot"))
+    assert "cot" in (r_cot or "") and assistant_home.get_display_mode() == "cot"
+
+
+@pytest.mark.parametrize("use_patch", [False, True])
+def test_cot_mode_default_interleaved_timeline_separate_pure_reply_and_zero_recall(tmp_path, monkeypatch, use_patch):
+    monkeypatch.setenv("RAY_LANG", "zh")
+    img_path = tmp_path / "cot_chart.png"
+    img_path.write_bytes(_PNG_1X1)
+    oauth = "https://accounts.example.test/verify?flow_id=cot_123&user_code=XYZ-789"
+    perm_err = RuntimeError("code=99991672 missing cardkit:card:write") if use_patch else None
+    ch = _RecordingChannel(create_card_error=perm_err)
+    adapter = FeishuAdapter(
+        {"app_id": "cli_demo", "app_secret": "sec_demo", "resolve_dirs": [str(tmp_path)]},
+        channel=ch,
+        home_root=tmp_path,
+    )
+    sdir = tmp_path / "sess_cot"
+    sdir.mkdir()
+    ctrl = _DummyController(sdir, model="demo-reasoner")
+    mgr = GatewayManager(_DummyHub(ctrl), store=ChannelStore(tmp_path / "ch.json"), adapters={"feishu": adapter})
+    assert assistant_home.get_display_mode() == "cot"
+    stream = _DeliveryStream(mgr, (sdir.name, "feishu", "oc_cot"), ctrl, adapter, "oc_cot", "om_user_cot")
+    stream.start()
+    try:
+        stream.inbox.put({"type": "model_call", "turn": 1})
+        stream.inbox.put({"type": "reasoning", "delta": "First reasoning step"})
+        _wait_for(lambda: (len(ch.sent) == 1 if use_patch else len(ch.sent_by_ref) == 1))
+        cot_spec = ch.sent[0][1]["card"] if use_patch else ch.created_cards[0]
+        assert cot_spec["schema"] == "2.0"
+        assert cot_spec["config"].get("streaming_mode") is (None if use_patch else True)
+        assert len(cot_spec["body"]["elements"]) == 1
+        row = cot_spec["body"]["elements"][0]
+        assert row["tag"] == "column_set" and len(row["columns"]) == 2
+        panel = row["columns"][0]["elements"][0]
+        assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
+        assert "border" not in panel
+        assert panel["header"]["title"]["content"] == "思考中"
+        assert panel["header"]["icon"]["token"] == "right-small-ccm_outlined"
+        assert panel["header"]["icon_expanded_angle"] == 90
+        stop_btn = row["columns"][1]["elements"][0]
+        assert stop_btn["tag"] == "button" and "text" not in stop_btn
+        assert stop_btn["icon"]["token"] == "stop-circle_outlined"
+        assert stop_btn["value"]["ray_action"] == "stop_turn"
+        if use_patch:
+            assert ch.sent[0][2]["reply_to"] == "om_user_cot"
+        else:
+            assert ch.sent_by_ref[0][2]["reply_to"] == "om_user_cot"
+
+        # Intermediate narration text before a tool call becomes a note block, NOT mixed into final answer.
+        stream.inbox.put({"type": "text", "delta": "先检查测试状态。"})
+        stream.inbox.put({
+            "type": "tool_start",
+            "name": "bash",
+            "args": {"command": "pytest -q http://user:pass@proxy.test/"},
+        })
+        time.sleep(0.05)
+        stream.inbox.put({
+            "type": "tool_end",
+            "name": "bash",
+            "ok": True,
+            "status": "0.1s",
+            "output": "12 passed in 0.1s\n[exit 0, 0.1s]",
+        })
+        time.sleep(0.9 if use_patch else 0.35)
+        stream.inbox.put({"type": "model_call", "turn": 2})
+        stream.inbox.put({"type": "reasoning", "delta": f"Second reasoning check {oauth}"})
+        time.sleep(0.9 if use_patch else 0.35)
+        final_answer = (
+            f"## 结论\n\n授权：{oauth}\n\n| 项 | 值 |\n|---|---|\n| 状态 | OK |\n\n![chart]({img_path})"
+        )
+        stream.inbox.put({"type": "text", "delta": final_answer})
+        stream.inbox.put({"type": "turn_end", "status": "replied", "elapsed_s": 3.4})
+        expected_sent = 2 if use_patch else 1
+        _wait_for(lambda: len(ch.sent) >= expected_sent and len(ch.typing_removed) == 1 and ch.updated_cards)
+
+        if not use_patch:
+            seqs = [seq for _cid, _eid, _content, seq in ch.element_updates]
+            assert seqs and seqs == sorted(seqs) and len(seqs) == len(set(seqs))
+            assert {eid for _cid, eid, _c, _s in ch.element_updates} == {PROCESS_ELEMENT_ID}
+            assert len(ch.finished_cards) == 1 and ch.finished_cards[0][1] > seqs[-1]
+
+        # Message 1 finalized IN PLACE: collapsed, no Stop button, chronological interleaved CoT timeline.
+        final_cot_mid, final_cot_card = ch.updated_cards[-1]
+        assert final_cot_mid == ("om_msg_1" if use_patch else "om_live_1")
+        assert "streaming_mode" not in final_cot_card["config"]
+        assert len(final_cot_card["body"]["elements"]) == 1
+        final_row = final_cot_card["body"]["elements"][0]
+        assert len(final_row["columns"]) == 1
+        final_panel = final_row["columns"][0]["elements"][0]
+        assert final_panel["expanded"] is False
+        assert final_panel["header"]["title"]["content"] == "已思考（1 次工具 · 3.4s）"
+        cot_md = final_panel["elements"][0]["content"]
+        assert "user:pass" not in cot_md
+        assert "结论" not in cot_md
+        assert "First reasoning step" in cot_md
+        assert "先检查测试状态" in cot_md
+        assert "🛠 已调用 1 次工具" in cot_md
+        assert "退出码 0" in cot_md and "12 passed in 0.1s" in cot_md
+        assert f"Second reasoning check [{oauth}]({oauth})" in cot_md
+        assert (
+            cot_md.index("First reasoning step")
+            < cot_md.index("先检查测试状态")
+            < cot_md.index("🛠 已调用 1 次工具")
+            < cot_md.index("Second reasoning check")
+        )
+
+        # Message 2 sent separately with ONLY pure final answer (table, image, protected URL, zero CoT/footer).
+        msg2_to, msg2_payload, msg2_opts = ch.sent[-1]
+        assert msg2_to == "oc_cot"
+        assert msg2_opts == {"reply_to": "om_user_cot"}
+        ans_card = msg2_payload["card"]
+        ans_json = json.dumps(ans_card, ensure_ascii=False)
+        ans_elems = ans_card["body"]["elements"]
+        assert all(el["tag"] not in ("collapsible_panel", "column_set", "button") for el in ans_elems)
+        assert "First reasoning step" not in ans_json
+        assert "已思考" not in ans_json and "demo-reasoner" not in ans_json
+        assert f"[{oauth}]({oauth})" in ans_json
+        assert any(el["tag"] == "table" for el in ans_elems)
+        assert any(el["tag"] == "img" and el["img_key"].startswith("img_v3_demo_") for el in ans_elems)
+
+        assert ch.typing_added == ["om_user_cot"]
+        assert ch.typing_removed == [("om_user_cot", "typ_1")]
+        assert ("om_user_cot", "OK") in ch.reactions_added
+        assert ch.recalled == []
+    finally:
+        stream.inbox.put({"type": "idle"})
+        if stream.thread:
+            stream.thread.join(2.0)
+        adapter.stop()
+
+
+def test_cot_mode_fast_direct_reply_skips_empty_cot_card(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAY_LANG", "zh")
+    ch = _RecordingChannel()
+    adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=ch, home_root=tmp_path)
+    sdir = tmp_path / "sess_fast"
+    sdir.mkdir()
+    ctrl = _DummyController(sdir, model="demo-m")
+    mgr = GatewayManager(_DummyHub(ctrl), store=ChannelStore(tmp_path / "ch.json"), adapters={"feishu": adapter})
+    stream = _DeliveryStream(mgr, (sdir.name, "feishu", "oc_fast"), ctrl, adapter, "oc_fast", "om_fast_1")
+    stream.start()
+    try:
+        stream.inbox.put({"type": "model_call", "turn": 1})
+        stream.inbox.put({"type": "text", "delta": "你好，有什么可以帮你？"})
+        stream.inbox.put({"type": "turn_end", "status": "replied", "elapsed_s": 0.4})
+        _wait_for(lambda: len(ch.sent) == 1 and len(ch.typing_removed) == 1)
+        assert ch.created_cards == []
+        assert ch.sent_by_ref == []
+        assert ch.updated_cards == []
+        assert ch.recalled == []
+        assert ch.sent[0][1] == {"text": "你好，有什么可以帮你？"}
+        assert ch.sent[0][2] == {"reply_to": "om_fast_1"}
+    finally:
+        stream.inbox.put({"type": "idle"})
+        if stream.thread:
+            stream.thread.join(2.0)
+        adapter.stop()
+
+
+def test_cot_mode_stop_button_owner_gate_abort_and_partial_answer(tmp_path, caplog, monkeypatch):
+    monkeypatch.setenv("RAY_LANG", "zh")
+    sdir = tmp_path / "sess_cot_stop"
+    sdir.mkdir()
+    ctrl = _DummyController(sdir, model="demo-m")
+    store = ChannelStore(tmp_path / "ch.json")
+    store.allow_owner("feishu", "ou_owner")
+    ch = _RecordingChannel()
+    adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=ch, home_root=tmp_path)
+    mgr = GatewayManager(_DummyHub(ctrl), store=store, adapters={"feishu": adapter})
+    mgr._bind_adapter_hooks("feishu", adapter)
+
+    stream = _DeliveryStream(mgr, (sdir.name, "feishu", "oc_cs"), ctrl, adapter, "oc_cs", "om_cs_1")
+    mgr._deliveries[(sdir.name, "feishu", "oc_cs")] = stream
+    stream.start()
+    try:
+        # Case A: abort with NO partial answer -> Message 1 becomes 已停止, zero redundant Message 2.
+        stream.inbox.put({"type": "model_call", "turn": 1})
+        stream.inbox.put({"type": "reasoning", "delta": "Thinking before stop"})
+        _wait_for(lambda: len(ch.sent_by_ref) == 1)
+        stop_val = ch.created_cards[0]["body"]["elements"][0]["columns"][1]["elements"][0]["value"]
+
+        with caplog.at_level(logging.WARNING):
+            bad_ev = SimpleNamespace(
+                message_id="om_live_1",
+                chat_id="oc_cs",
+                operator=SimpleNamespace(open_id="ou_stranger"),
+                action=SimpleNamespace(value=stop_val, form_value={}),
+                raw={},
+            )
+            bad_resp = adapter.run_async(adapter._on_sdk_card_action(bad_ev))
+        assert bad_resp["toast"]["type"] == "error" and ctrl.interrupted_count == 0
+        assert any("unauthorized" in rec.getMessage().lower() for rec in caplog.records)
+
+        ok_ev = SimpleNamespace(
+            message_id="om_live_1",
+            chat_id="oc_cs",
+            operator=SimpleNamespace(open_id="ou_owner"),
+            action=SimpleNamespace(value=stop_val, form_value={}),
+            raw={},
+        )
+        ok_resp = adapter.run_async(adapter._on_sdk_card_action(ok_ev))
+        assert ok_resp["toast"]["type"] == "info" and ctrl.interrupted_count == 1
+
+        stream.inbox.put({"type": "turn_end", "status": "aborted"})
+        _wait_for(lambda: len(ch.updated_cards) == 1 and len(ch.typing_removed) == 1)
+        stopped_card = ch.updated_cards[0][1]
+        assert len(stopped_card["body"]["elements"][0]["columns"]) == 1
+        panel = stopped_card["body"]["elements"][0]["columns"][0]["elements"][0]
+        assert panel["expanded"] is False and panel["header"]["title"]["content"] == "已停止"
+        assert ch.sent == []
+        assert ch.recalled == []
+
+        # Case B: abort WITH partial answer -> Message 1 becomes 已停止 AND Message 2 sends partial + [已停止].
+        stream.inbox.put({"type": "user", "queued": False})
+        stream.inbox.put({"type": "model_call", "turn": 2})
+        stream.inbox.put({"type": "reasoning", "delta": "Second attempt"})
+        stream.inbox.put({"type": "text", "delta": "Partial answer"})
+        stream.inbox.put({"type": "turn_end", "status": "aborted"})
+        _wait_for(lambda: len(ch.updated_cards) == 2 and len(ch.sent) == 1)
+        panel2 = ch.updated_cards[1][1]["body"]["elements"][0]["columns"][0]["elements"][0]
+        assert panel2["header"]["title"]["content"] == "已停止"
+        assert ch.sent[0][1] == {"text": "Partial answer\n\n[已停止]"}
+        assert ch.recalled == []
+    finally:
+        stream.inbox.put({"type": "idle"})
+        if stream.thread:
+            stream.thread.join(2.0)
+        adapter.stop()
+
+
+def test_cot_mode_error_and_retry_finalizes_cot_and_sends_error_message(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAY_LANG", "zh")
+    ch = _RecordingChannel()
+    adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=ch, home_root=tmp_path)
+    sdir = tmp_path / "sess_cot_err"
+    sdir.mkdir()
+    ctrl = _DummyController(sdir, model="demo-m")
+    mgr = GatewayManager(_DummyHub(ctrl), store=ChannelStore(tmp_path / "ch.json"), adapters={"feishu": adapter})
+    stream = _DeliveryStream(mgr, (sdir.name, "feishu", "oc_ce"), ctrl, adapter, "oc_ce", "om_ce_1")
+    stream.start()
+    try:
+        stream.inbox.put({"type": "model_call", "turn": 1})
+        stream.inbox.put({
+            "type": "retry",
+            "attempt": 2,
+            "wait_s": 5.0,
+            "reason": "http://u:p@proxy.local:8118 Bearer tok-secret-9999 broken pipe",
+        })
+        _wait_for(lambda: len(ch.sent_by_ref) == 1)
+        init_proc = ch.created_cards[0]["body"]["elements"][0]["columns"][0]["elements"][0]["elements"][0]["content"]
+        assert "重试中" in init_proc and "u:p" not in init_proc and "tok-secret-9999" not in init_proc
+
+        stream.inbox.put({"type": "turn_end", "status": "error", "summary": "upstream timeout"})
+        _wait_for(lambda: len(ch.updated_cards) == 1 and len(ch.sent) == 1 and len(ch.typing_removed) == 1)
+        err_row = ch.updated_cards[0][1]["body"]["elements"][0]
+        assert len(err_row["columns"]) == 1
+        assert err_row["columns"][0]["elements"][0]["header"]["title"]["content"] == "执行出错"
+        assert ch.sent[0][1] == {"text": "错误：upstream timeout"}
+        assert ch.recalled == []
+    finally:
+        stream.inbox.put({"type": "idle"})
+        if stream.thread:
+            stream.thread.join(2.0)
+        adapter.stop()
 
 
 @pytest.mark.parametrize("err_code", [230001, 200610])
@@ -624,6 +891,7 @@ def test_cardkit_schema_error_falls_back_to_single_element_stream(tmp_path, err_
 
 def test_stop_turn_button_owner_gate_abort_and_secret_card_coexistence(tmp_path, caplog, monkeypatch):
     monkeypatch.setenv("RAY_LANG", "zh")
+    assistant_home.set_display_mode("clean")
     sdir = tmp_path / "sess_stop"
     sdir.mkdir()
     ctrl = _DummyController(sdir, model="demo-m")
@@ -835,6 +1103,7 @@ def test_cardkit_runtime_update_fallback_and_console_url_extraction(tmp_path, ca
 
 def test_error_retry_and_huge_overflow_paths_zero_recall(tmp_path, monkeypatch):
     monkeypatch.setenv("RAY_LANG", "zh")
+    assistant_home.set_display_mode("clean")
     ch = _RecordingChannel()
     adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=ch, home_root=tmp_path)
     adapter.max_message_chars = 220

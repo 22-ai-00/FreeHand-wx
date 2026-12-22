@@ -62,6 +62,28 @@ port-qualified entries such as `10.20.30.40:8317` or `[fd00::/8]:8317`, `*`, and
 HTTP/WebSocket requests and non-runtime HTTP helpers, while remote non-bypassed calls continue respecting host
 proxy settings (including SOCKS proxies via `socksio`).
 
+### Separate Collapsed CoT Card & Pure Final Reply (`v0.2.11`)
+
+- **Default `"cot"` two-message UX**: `assistant.json["display_mode"]` now defaults to `"cot"` (existing
+  explicitly persisted `"clean"` or `"verbose"` values continue to be honored). When a turn emits reasoning,
+  tool calls, retries, or waits `>= 1.5s` before producing text, Ray creates Message 1 as a compact,
+  single-row, collapsed-by-default Feishu Card 2.0 CoT card (`思考中 >  ⏹` / `Thinking >  ⏹`) with an
+  interleaved chronological timeline (`reasoning` -> intermediate notes -> grouped tool calls with exit code,
+  elapsed duration, and sanitized output summary -> retries), NO `status_md` row outside the panel, and an
+  owner-gated icon-only `⏹` Stop button.
+- **Zero-recall in-place CoT finalization + separate pure final reply**: on `turn_end`, Message 1 finishes
+  streaming and updates in place (zero recalls) to drop the `⏹` Stop button while remaining collapsed as
+  `已思考（N 次工具 · Xs）>` / `Thought (N tools · Xs)>`. Message 2 is then sent separately (`reply_to` the
+  user message) containing ONLY the pure final reply (native tables, uploaded images, bare underscore URL
+  protection, zero CoT/buttons/footer). Aborted turns with no partial answer finalize Message 1 as `已停止`
+  without sending a redundant second message.
+- **Fast direct replies stay single-message**: when a turn produces text directly with zero reasoning, zero
+  tool calls, and zero retries, no empty CoT card is created — only the pure answer message is sent.
+- **Live display mode toggle (`/display [cot|clean|verbose]`)**: switch immediately without restart across
+  `cot` (default, separate folded CoT card + separate pure final reply), `clean` (single-card mode, replaces
+  in place with pure final reply only), and `verbose` (single-card mode, keeps collapsed process panel and
+  footer).
+
 ### Systemd-Aware Daemon Restart & Same-Cgroup Protection (`v0.2.10`)
 
 - **`ray daemon restart` / `ray gateway restart`**: detects Linux `systemd`-managed daemons (both `user` and
@@ -367,7 +389,7 @@ ray provider fallback clear
 In gateway chats, use `/auth`, `/providers`, `/model [profile|profile:model|model]`, `/model fallback`,
 `/model fallback set <p1> [p2 ...]`, `/model fallback clear`,
 `/secret [provider [name]|key <name>|channel <name>|env [VAR_NAME]]`, `/lang [auto|zh|en]`,
-`/display [clean|verbose]`, and `/help config`.
+`/display [cot|clean|verbose]`, and `/help config`.
 
 ### Interface Language Auto-Detection (`v0.2.2`)
 

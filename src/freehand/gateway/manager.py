@@ -32,8 +32,10 @@ from freehand.gateway.chunking import chunk_markdown
 from freehand.gateway.dedup import DedupCache
 from freehand.gateway.feishu_card import (
     build_collapsible_process_panel,
+    build_cot_timeline_markdown,
     build_live_process_markdown,
     build_live_progress_markdown,
+    format_cot_card_title,
     format_live_status_markdown,
     format_turn_footer,
     sanitize_process_text,
@@ -54,7 +56,7 @@ _QUIET_PHRASE_RE = re.compile(
 PROGRESS_INTERVAL_S = 3.0
 LIVE_CARDKIT_INTERVAL_S = 0.3
 LIVE_PATCH_INTERVAL_S = 0.8
-LIVE_INITIAL_DELAY_S = 0.5
+LIVE_INITIAL_DELAY_S = 1.5
 _RETRY_NOTICE_MIN_INTERVAL_S = 15.0
 _QUEUED_NOTICE_BUSY_S = 20.0
 _QUEUED_NOTICE_INTERVAL_S = 15.0
@@ -143,6 +145,24 @@ def _extract_step_summary(ev: dict[str, Any]) -> str:
     if not raw:
         return ""
     return sanitize_process_text(raw.splitlines()[0], limit=100)
+
+
+def _extract_tool_output_summary(raw_output: Any, *, limit: int = 160) -> str:
+    text = str(raw_output or "")
+    if not text:
+        return ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]") and (
+            line.startswith("[exit ") or line.startswith("[timeout") or line.startswith("[signal")
+        ):
+            continue
+        cleaned = sanitize_process_text(line, limit=limit)
+        if cleaned:
+            return cleaned
+    return ""
 
 
 class _DeliveryStream:
@@ -295,6 +315,10 @@ class _DeliveryStream:
         turn_card_handle: dict[str, Any] | None = None
         turn_card_create_failed = False
         tool_steps: list[dict[str, Any]] = []
+        timeline_blocks: list[dict[str, Any]] = []
+        last_captured_note = ""
+        has_produced_text = False
+        turn_display_mode: str | None = None
         reasoning_chunks: list[str] = []
         reasoning_chars = 0
         retry_notes: list[str] = []
@@ -304,9 +328,22 @@ class _DeliveryStream:
         live_dirty = False
         model_call_seen_at = 0.0
 
+        def _turn_mode() -> str:
+            nonlocal turn_display_mode
+            if turn_display_mode is None:
+                turn_display_mode = assistant_home.get_display_mode()
+            return turn_display_mode
+
+        def _append_timeline_step(step_dict: dict[str, Any]) -> None:
+            if timeline_blocks and timeline_blocks[-1].get("kind") == "tool_group":
+                timeline_blocks[-1]["steps"].append(step_dict)
+            else:
+                timeline_blocks.append({"kind": "tool_group", "steps": [step_dict]})
+
         def _reset_turn_state() -> None:
             nonlocal step_text, last_text, last_progress_at, reacted_thinking
             nonlocal turn_card_handle, turn_card_create_failed, reasoning_chars
+            nonlocal last_captured_note, has_produced_text, turn_display_mode
             nonlocal active_retry_text, live_phase, last_live_update_at, live_dirty, model_call_seen_at
             step_text = ""
             last_text = ""
@@ -315,6 +352,10 @@ class _DeliveryStream:
             turn_card_handle = None
             turn_card_create_failed = False
             tool_steps.clear()
+            timeline_blocks.clear()
+            last_captured_note = ""
+            has_produced_text = False
+            turn_display_mode = None
             reasoning_chunks.clear()
             reasoning_chars = 0
             retry_notes.clear()
@@ -346,40 +387,57 @@ class _DeliveryStream:
                 return
             now_ts = time.monotonic()
             eff_lang = i18n.resolve_language()
-            running_tool = next(
-                (str(st.get("name") or "") for st in reversed(tool_steps) if st.get("status") == "running"),
-                "",
-            )
-            status_md = format_live_status_markdown(
-                tool_count=len(tool_steps),
-                running_tool=running_tool,
-                retry_text=active_retry_text,
-                lang=eff_lang,
-            )
-            process_md = build_live_process_markdown(
-                tool_steps=tool_steps,
-                reasoning_text="".join(reasoning_chunks),
-                retry_notes=retry_notes,
-                lang=eff_lang,
-            )
+            mode = _turn_mode()
+            is_cot = mode == "cot"
             stop_value = {
                 "ray_action": "stop_turn",
                 "chat_id": self.chat_id,
                 "turn_token": self.active_turn_token,
             }
+            if is_cot:
+                process_md = build_cot_timeline_markdown(
+                    timeline_blocks,
+                    retry_notes=retry_notes,
+                    lang=eff_lang,
+                )
+                status_md = ""
+                initial_md = process_md
+            else:
+                running_tool = next(
+                    (str(st.get("name") or "") for st in reversed(tool_steps) if st.get("status") == "running"),
+                    "",
+                )
+                status_md = format_live_status_markdown(
+                    tool_count=len(tool_steps),
+                    running_tool=running_tool,
+                    retry_text=active_retry_text,
+                    lang=eff_lang,
+                )
+                process_md = build_live_process_markdown(
+                    tool_steps=tool_steps,
+                    reasoning_text="".join(reasoning_chunks),
+                    retry_notes=retry_notes,
+                    lang=eff_lang,
+                )
+                initial_md = _render_live_md(now_ts)
             if turn_card_handle is None:
                 if turn_card_create_failed:
                     return
-                live_md = _render_live_md(now_ts)
                 create_kwargs: dict[str, Any] = {
                     "reply_to": self.reply_to or "",
-                    "summary": step_text or status_md,
+                    "summary": (
+                        format_cot_card_title(status="running", lang=eff_lang)
+                        if is_cot
+                        else (step_text or status_md)
+                    ),
                 }
-                if _accepts_kwarg(self.adapter.create_turn_card, "status_md"):
+                if _accepts_kwarg(self.adapter.create_turn_card, "card_style"):
+                    create_kwargs["card_style"] = "cot" if is_cot else "live"
+                if not is_cot and _accepts_kwarg(self.adapter.create_turn_card, "status_md"):
                     create_kwargs["status_md"] = status_md
                 if _accepts_kwarg(self.adapter.create_turn_card, "process_md"):
                     create_kwargs["process_md"] = process_md
-                if _accepts_kwarg(self.adapter.create_turn_card, "answer_md"):
+                if not is_cot and _accepts_kwarg(self.adapter.create_turn_card, "answer_md"):
                     create_kwargs["answer_md"] = step_text
                 if _accepts_kwarg(self.adapter.create_turn_card, "stop_value"):
                     create_kwargs["stop_value"] = stop_value
@@ -390,7 +448,7 @@ class _DeliveryStream:
                         self.adapter,
                         self.adapter.create_turn_card,
                         self.chat_id,
-                        live_md,
+                        initial_md,
                         **create_kwargs,
                     )
                 except Exception:  # noqa: BLE001
@@ -411,20 +469,25 @@ class _DeliveryStream:
             )
             if not force and (now_ts - last_live_update_at) < interval:
                 return
-            live_md = _render_live_md(now_ts)
             upd_kwargs: dict[str, Any] = {}
-            if _accepts_kwarg(self.adapter.update_turn_card, "status_md"):
-                upd_kwargs["status_md"] = status_md
-            if _accepts_kwarg(self.adapter.update_turn_card, "process_md"):
-                upd_kwargs["process_md"] = process_md
-            if _accepts_kwarg(self.adapter.update_turn_card, "answer_md"):
-                upd_kwargs["answer_md"] = step_text
+            if is_cot:
+                if _accepts_kwarg(self.adapter.update_turn_card, "process_md"):
+                    upd_kwargs["process_md"] = process_md
+                upd_live_md = process_md
+            else:
+                if _accepts_kwarg(self.adapter.update_turn_card, "status_md"):
+                    upd_kwargs["status_md"] = status_md
+                if _accepts_kwarg(self.adapter.update_turn_card, "process_md"):
+                    upd_kwargs["process_md"] = process_md
+                if _accepts_kwarg(self.adapter.update_turn_card, "answer_md"):
+                    upd_kwargs["answer_md"] = step_text
+                upd_live_md = _render_live_md(now_ts)
             try:
                 _call_adapter_maybe_async(
                     self.adapter,
                     self.adapter.update_turn_card,
                     turn_card_handle,
-                    live_md,
+                    upd_live_md,
                     **upd_kwargs,
                 )
             except Exception:  # noqa: BLE001
@@ -447,6 +510,7 @@ class _DeliveryStream:
                             and not turn_card_create_failed
                             and model_call_seen_at > 0.0
                             and (now_idle - model_call_seen_at) >= LIVE_INITIAL_DELAY_S
+                            and (_turn_mode() != "cot" or not has_produced_text)
                         ):
                             _flush_live_card(force=True)
                     if not self.controller.busy and self.inbox.empty():
@@ -475,6 +539,7 @@ class _DeliveryStream:
                     if step_text.strip():
                         last_text = step_text
                     step_text = ""
+                    last_captured_note = ""
                     if live_card:
                         live_phase = "thinking"
                         if model_call_seen_at == 0.0:
@@ -482,7 +547,7 @@ class _DeliveryStream:
                     if not reacted_thinking and self.reply_to:
                         reacted_thinking = True
                         self._react_thinking(self.reply_to)
-                elif kind in ("reasoning", "thinking", "thinking_delta"):
+                elif kind in ("reasoning", "thinking", "thinking_delta", "thought"):
                     if in_handback or not live_card:
                         continue
                     self._retrying = False
@@ -493,6 +558,12 @@ class _DeliveryStream:
                         reasoning_chars += len(delta)
                         while reasoning_chars > 4000 and len(reasoning_chunks) > 1:
                             reasoning_chars -= len(reasoning_chunks.pop(0))
+                        if timeline_blocks and timeline_blocks[-1].get("kind") == "reasoning":
+                            cur_txt = str(timeline_blocks[-1].get("text") or "")
+                            if len(cur_txt) < 16000:
+                                timeline_blocks[-1]["text"] = (cur_txt + delta)[:16000]
+                        else:
+                            timeline_blocks.append({"kind": "reasoning", "text": delta[:16000]})
                         live_phase = "thinking"
                         live_dirty = True
                         _flush_live_card(force=(turn_card_handle is None))
@@ -501,7 +572,9 @@ class _DeliveryStream:
                     if not in_handback:
                         delta = str(ev.get("delta") if ev.get("delta") is not None else (ev.get("text") or ""))
                         step_text += delta
-                        if live_card and delta:
+                        if delta:
+                            has_produced_text = True
+                        if live_card and delta and _turn_mode() != "cot":
                             active_retry_text = ""
                             live_phase = "writing"
                             live_dirty = True
@@ -589,17 +662,30 @@ class _DeliveryStream:
                     if live_card:
                         active_retry_text = ""
                         if kind == "tool_start":
-                            tool_steps.append({
+                            if step_text.strip():
+                                note_txt = sanitize_process_text(step_text, limit=400)
+                                if note_txt and note_txt != last_captured_note:
+                                    timeline_blocks.append({"kind": "note", "text": note_txt})
+                                    last_captured_note = note_txt
+                            step_entry: dict[str, Any] = {
                                 "name": name,
                                 "summary": _extract_step_summary(ev),
                                 "status": "running",
                                 "_started_at": now,
-                            })
+                            }
+                            tool_steps.append(step_entry)
+                            _append_timeline_step(step_entry)
                             live_phase = "tool"
                             live_dirty = True
                             _flush_live_card(force=(turn_card_handle is None or len(tool_steps) == 1))
                         else:
                             ok_flag = ev.get("ok", True) is not False
+                            raw_exit = ev.get("status")
+                            if raw_exit is None or raw_exit == "":
+                                raw_exit = ev.get("exit_code")
+                            out_summary = _extract_tool_output_summary(
+                                ev.get("output") if ev.get("output") is not None else ev.get("result")
+                            )
                             target_step = None
                             for st in reversed(tool_steps):
                                 if st.get("status") == "running" and st.get("name") == name:
@@ -614,12 +700,22 @@ class _DeliveryStream:
                                 started_ts = float(target_step.pop("_started_at", now))
                                 target_step["status"] = "done" if ok_flag else "error"
                                 target_step["elapsed_ms"] = max(0, int((now - started_ts) * 1000))
+                                if raw_exit is not None:
+                                    target_step["exit_status"] = raw_exit
+                                if out_summary:
+                                    target_step["output_summary"] = out_summary
                             else:
-                                tool_steps.append({
+                                new_step: dict[str, Any] = {
                                     "name": name,
                                     "summary": "",
                                     "status": "done" if ok_flag else "error",
-                                })
+                                }
+                                if raw_exit is not None:
+                                    new_step["exit_status"] = raw_exit
+                                if out_summary:
+                                    new_step["output_summary"] = out_summary
+                                tool_steps.append(new_step)
+                                _append_timeline_step(new_step)
                             live_phase = "thinking"
                             live_dirty = True
                             _flush_live_card()
@@ -681,57 +777,93 @@ class _DeliveryStream:
                         except (TypeError, ValueError):
                             elapsed_s = max(0.0, end_now - self.started_at)
                         eff_lang = i18n.resolve_language()
-                        display_mode = assistant_home.get_display_mode()
-                        if display_mode == "verbose":
-                            reasoning_full = "".join(reasoning_chunks).strip()
-                            panel = (
-                                build_collapsible_process_panel(
-                                    tool_steps,
-                                    reasoning_text=reasoning_full,
+                        display_mode = _turn_mode()
+                        if display_mode == "cot":
+                            if turn_card_handle is not None:
+                                cot_timeline_md = build_cot_timeline_markdown(
+                                    timeline_blocks,
+                                    retry_notes=retry_notes,
+                                    lang=eff_lang,
+                                )
+                                cot_title = format_cot_card_title(
+                                    status=status,
+                                    tool_count=len(tool_steps),
                                     elapsed_s=elapsed_s,
                                     lang=eff_lang,
-                                    retries=retry_notes,
                                 )
-                                if (tool_steps or reasoning_full or retry_notes)
-                                else None
-                            )
-                            cfg = getattr(getattr(self.controller, "agent", None), "cfg", None)
-                            model_name = str(cfg.get("model") or "").strip() if isinstance(cfg, dict) else ""
-                            footer_text = format_turn_footer(
-                                status=status,
-                                elapsed_s=elapsed_s,
-                                model=model_name,
-                                lang=eff_lang,
-                            )
+                                try:
+                                    _call_adapter_maybe_async(
+                                        self.adapter,
+                                        self.adapter.finalize_cot_card,
+                                        turn_card_handle,
+                                        title=cot_title,
+                                        process_md=cot_timeline_md,
+                                        lang=eff_lang,
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            is_aborted = status in ("interrupted", "aborted", "stopped", "cancelled")
+                            if not (is_aborted and not final and turn_card_handle is not None):
+                                self._safe_send(
+                                    OutboundMessage(
+                                        chat_id=self.chat_id,
+                                        text=body,
+                                        attachments=attachments,
+                                        reply_to=self.reply_to,
+                                    )
+                                )
+                            self._clear_thinking_reactions()
                         else:
-                            panel = None
-                            footer_text = ""
-                        fin_kwargs: dict[str, Any] = {
-                            "answer_md": body,
-                            "process_panel": panel,
-                            "footer_text": footer_text,
-                            "chat_id": self.chat_id,
-                            "reply_to": self.reply_to or "",
-                        }
-                        if _finalize_accepts_attachments(self.adapter.finalize_turn_card):
-                            fin_kwargs["attachments"] = attachments
-                        try:
-                            _call_adapter_maybe_async(
-                                self.adapter,
-                                self.adapter.finalize_turn_card,
-                                turn_card_handle,
-                                **fin_kwargs,
-                            )
-                        except Exception:  # noqa: BLE001
-                            self._safe_send(
-                                OutboundMessage(
-                                    chat_id=self.chat_id,
-                                    text=body,
-                                    attachments=attachments,
-                                    reply_to=self.reply_to,
+                            if display_mode == "verbose":
+                                reasoning_full = "".join(reasoning_chunks).strip()
+                                panel = (
+                                    build_collapsible_process_panel(
+                                        tool_steps,
+                                        reasoning_text=reasoning_full,
+                                        elapsed_s=elapsed_s,
+                                        lang=eff_lang,
+                                        retries=retry_notes,
+                                    )
+                                    if (tool_steps or reasoning_full or retry_notes)
+                                    else None
                                 )
-                            )
-                        self._clear_thinking_reactions()
+                                cfg = getattr(getattr(self.controller, "agent", None), "cfg", None)
+                                model_name = str(cfg.get("model") or "").strip() if isinstance(cfg, dict) else ""
+                                footer_text = format_turn_footer(
+                                    status=status,
+                                    elapsed_s=elapsed_s,
+                                    model=model_name,
+                                    lang=eff_lang,
+                                )
+                            else:
+                                panel = None
+                                footer_text = ""
+                            fin_kwargs: dict[str, Any] = {
+                                "answer_md": body,
+                                "process_panel": panel,
+                                "footer_text": footer_text,
+                                "chat_id": self.chat_id,
+                                "reply_to": self.reply_to or "",
+                            }
+                            if _finalize_accepts_attachments(self.adapter.finalize_turn_card):
+                                fin_kwargs["attachments"] = attachments
+                            try:
+                                _call_adapter_maybe_async(
+                                    self.adapter,
+                                    self.adapter.finalize_turn_card,
+                                    turn_card_handle,
+                                    **fin_kwargs,
+                                )
+                            except Exception:  # noqa: BLE001
+                                self._safe_send(
+                                    OutboundMessage(
+                                        chat_id=self.chat_id,
+                                        text=body,
+                                        attachments=attachments,
+                                        reply_to=self.reply_to,
+                                    )
+                                )
+                            self._clear_thinking_reactions()
                     else:
                         self._safe_send(
                             OutboundMessage(

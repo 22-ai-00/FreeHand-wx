@@ -405,10 +405,10 @@ def test_install_ps1_bom_parameters_bilingual_and_syntax():
 
 
 def test_readme_quick_install_copy_blocks_and_v026_metadata():
-    assert RAY_VERSION == "0.2.10"
+    assert RAY_VERSION == "0.2.11"
     assert __version__ == "0.1.6"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.10"' in pyproject
+    assert 'version = "0.2.11"' in pyproject
     assert "Operating System :: Microsoft :: Windows" in pyproject
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

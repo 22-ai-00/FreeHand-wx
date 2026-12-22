@@ -1955,18 +1955,18 @@ def consume_next_mention(
     return None
 
 
-VALID_DISPLAY_MODES: tuple[str, ...] = ("clean", "verbose")
-DEFAULT_DISPLAY_MODE = "clean"
+VALID_DISPLAY_MODES: tuple[str, ...] = ("cot", "clean", "verbose")
+DEFAULT_DISPLAY_MODE = "cot"
 
 
 def normalize_display_mode(raw: Any) -> str | None:
-    """Normalize a display mode value to 'clean' or 'verbose', or None if invalid."""
+    """Normalize a display mode value to 'cot', 'clean', or 'verbose', or None if invalid."""
     val = str(raw or "").strip().lower()
     return val if val in VALID_DISPLAY_MODES else None
 
 
 def get_display_mode(home_root: Path | None = None) -> str:
-    """Strictly read-only lookup of display mode in assistant.json (defaults to 'clean')."""
+    """Strictly read-only lookup of display mode in assistant.json (defaults to 'cot')."""
     root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
     data = _read_json(root / "assistant.json")
     for key in ("display_mode", "feishu_display_mode"):
@@ -1977,10 +1977,10 @@ def get_display_mode(home_root: Path | None = None) -> str:
 
 
 def set_display_mode(mode: str, *, home_root: Path | None = None) -> str:
-    """Atomically persist display mode ('clean' or 'verbose') in assistant.json (0600)."""
+    """Atomically persist display mode ('cot', 'clean', or 'verbose') in assistant.json (0600)."""
     norm = normalize_display_mode(mode)
     if norm is None:
-        raise ValueError(f"Unsupported display mode {mode!r}; expected clean or verbose.")
+        raise ValueError(f"Unsupported display mode {mode!r}; expected cot, clean, or verbose.")
     root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
     target = root / "assistant.json"
     with _LOCK:

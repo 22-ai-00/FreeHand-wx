@@ -96,6 +96,7 @@ class PlatformAdapter(ABC):
         answer_md: str | None = None,
         stop_value: dict[str, Any] | None = None,
         lang: str = "",
+        card_style: str = "cot",
     ) -> dict[str, Any] | None:
         """Create a live streaming card for a turn when supported."""
         return None
@@ -103,13 +104,25 @@ class PlatformAdapter(ABC):
     async def update_turn_card(
         self,
         handle: dict[str, Any],
-        live_markdown: str,
+        live_markdown: str = "",
         *,
         status_md: str | None = None,
         process_md: str | None = None,
         answer_md: str | None = None,
+        card_style: str | None = None,
     ) -> None:
         """Update an in-flight turn card in place when supported."""
+        return None
+
+    async def finalize_cot_card(
+        self,
+        handle: dict[str, Any] | None,
+        *,
+        title: str,
+        process_md: str,
+        lang: str = "zh",
+    ) -> None:
+        """Finalize a separate collapsed CoT card in place (removing stop button, zero recalls)."""
         return None
 
     async def finalize_turn_card(
