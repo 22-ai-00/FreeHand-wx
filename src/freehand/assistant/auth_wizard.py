@@ -395,13 +395,20 @@ def format_auth_status(
     *,
     use_color: bool = False,
     markdown: bool = False,
+    lang: str | None = None,
+    home_root: Path | None = None,
 ) -> str:
     """Format `get_auth_status()` output cleanly for TTY CLI or gateway `/auth`."""
+    eff = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(home_root)
     entries = status_data.get("providers") or []
-    active = status_data.get("active_profile") or "none"
+    active = status_data.get("active_profile") or i18n.tr("无", "none", lang=eff)
     if not entries:
-        return str(status_data.get("error") or "No providers found.")
-    header = f"Auth status (active profile: `{active}`):" if markdown else f"Auth status (active profile: {active}):"
+        return str(status_data.get("error") or i18n.tr("未找到任何模型服务商。", "No providers found.", lang=eff))
+    header = (
+        i18n.tr(f"认证状态（当前配置：`{active}`）：", f"Auth status (active profile: `{active}`):", lang=eff)
+        if markdown
+        else i18n.tr(f"认证状态（当前配置：{active}）：", f"Auth status (active profile: {active}):", lang=eff)
+    )
     lines = [header]
     for item in entries:
         badge = item.get("badge") or "·"
@@ -525,19 +532,34 @@ def _prompt_choice(
     *,
     default_idx: int = 0,
     allow_custom: bool = False,
-    custom_label: str = "Enter custom model name",
+    custom_label: str | None = None,
+    lang: str | None = None,
     input_fn: Callable[[str], str],
     output_fn: Callable[[str], None],
 ) -> str:
+    eff = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language()
     output_fn(title)
+    default_mark = i18n.tr(" [默认]", " [default]", lang=eff)
     for idx, (val, label) in enumerate(items, 1):
         suffix = f"  ({label})" if label and label != val else ""
-        mark = " [default]" if (idx - 1) == default_idx else ""
+        mark = default_mark if (idx - 1) == default_idx else ""
         output_fn(f"  {idx}. {val}{suffix}{mark}")
     if allow_custom:
-        output_fn(f"  {len(items) + 1}. {custom_label}")
+        c_label = custom_label if custom_label is not None else i18n.tr(
+            "输入自定义模型名",
+            "Enter custom model name",
+            lang=eff,
+        )
+        output_fn(f"  {len(items) + 1}. {c_label}")
     default_num = default_idx + 1 if items else 1
-    raw = input_fn(f"Select [1-{len(items) + (1 if allow_custom else 0)}] (Enter={default_num}): ").strip()
+    total = len(items) + (1 if allow_custom else 0)
+    raw = input_fn(
+        i18n.tr(
+            f"请选择 [1-{total}]（回车默认 {default_num}）: ",
+            f"Select [1-{total}] (Enter={default_num}): ",
+            lang=eff,
+        )
+    ).strip()
     if not raw:
         return items[default_idx][0] if items else ""
     if raw.isdigit():
@@ -545,7 +567,7 @@ def _prompt_choice(
         if 1 <= pick <= len(items):
             return items[pick - 1][0]
         if allow_custom and pick == len(items) + 1:
-            return input_fn("Custom value: ").strip()
+            return input_fn(i18n.tr("输入自定义值: ", "Custom value: ", lang=eff)).strip()
     return raw
 
 
@@ -693,6 +715,7 @@ def _run_custom_api_flow(
                 (runtime_providers.ANTHROPIC, "Anthropic Messages API"),
             ],
             default_idx=0,
+            lang=lang,
             input_fn=input_fn,
             output_fn=output_fn,
         ).strip().lower()
@@ -768,6 +791,7 @@ def _run_custom_api_flow(
                 default_idx=0,
                 allow_custom=True,
                 custom_label=t("手动输入自定义模型名", "Enter custom model name"),
+                lang=lang,
                 input_fn=input_fn,
                 output_fn=output_fn,
             ).strip()
@@ -909,13 +933,15 @@ def run_interactive_login(
     sec_fn = secret_fn or _default_secret
     out_fn = output_fn or _default_output
     run_fn = runner_fn or _default_runner
+    lang = i18n.resolve_language(home_root)
+    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
     auto_headless = (no_browser is None) and is_headless_linux()
     effective_no_browser = auto_headless if no_browser is None else bool(no_browser)
     canon = asst_providers.resolve_provider_alias(provider_id, prefer_subscription=True)
     raw_lower = str(provider_id or "").strip().lower()
     use_preset = canon if canon in asst_providers.PROVIDER_PRESETS else raw_lower
     if use_preset not in asst_providers.PROVIDER_PRESETS:
-        return {"ok": False, "error": f"Unknown provider {provider_id!r}."}
+        return {"ok": False, "error": t(f"未知的服务商 {provider_id!r}。", f"Unknown provider {provider_id!r}.")}
 
     preset = asst_providers.PROVIDER_PRESETS[use_preset]
     store = asst_providers.ProviderStore(home_root=home_root)
@@ -924,43 +950,71 @@ def run_interactive_login(
         st = get_auth_status(use_preset, home_root=home_root)
         entry = (st.get("providers") or [{}])[0]
         if not entry.get("installed"):
-            return {"ok": False, "provider": use_preset, "error": entry.get("detail") or f"{use_preset} CLI missing."}
+            return {
+                "ok": False,
+                "provider": use_preset,
+                "error": entry.get("detail") or t(f"缺少 {use_preset} CLI。", f"{use_preset} CLI missing."),
+            }
         if not entry.get("authenticated") or force:
             cmd = _login_command(use_preset, no_browser=effective_no_browser)
             if cmd is not None:
                 if auto_headless:
-                    out_fn("Headless Linux detected (no DISPLAY/WAYLAND_DISPLAY); using non-browser auth flow.")
-                out_fn(f"Starting interactive login: {' '.join(cmd)}")
+                    out_fn(
+                        t(
+                            "检测到无头 Linux（无 DISPLAY/WAYLAND_DISPLAY），自动启用无浏览器登录流程。",
+                            "Headless Linux detected (no DISPLAY/WAYLAND_DISPLAY); using non-browser auth flow.",
+                        )
+                    )
+                out_fn(t(f"正在启动交互式登录：{' '.join(cmd)}", f"Starting interactive login: {' '.join(cmd)}"))
                 clean_env = sub_bridge.build_clean_env(loopback_no_proxy=True)
                 rc = run_fn(cmd, clean_env)
                 if rc != 0 and use_preset == "claude-sub":
                     alt = [cmd[0], "setup-token"]
-                    out_fn(f"Retrying with: {' '.join(alt)}")
+                    out_fn(t(f"重试命令：{' '.join(alt)}", f"Retrying with: {' '.join(alt)}"))
                     rc = run_fn(alt, clean_env)
                 if rc != 0 and use_preset == "copilot-acp" and shutil.which("gh"):
                     alt = [shutil.which("gh") or "gh", "auth", "login"]
-                    out_fn(f"Retrying with: {' '.join(alt)}")
+                    out_fn(t(f"重试命令：{' '.join(alt)}", f"Retrying with: {' '.join(alt)}"))
                     rc = run_fn(alt, clean_env)
                 if rc != 0:
                     return {
                         "ok": False,
                         "provider": use_preset,
-                        "error": f"Interactive login command exited with code {rc}.",
+                        "error": t(
+                            f"交互式登录命令退出，错误码 {rc}。",
+                            f"Interactive login command exited with code {rc}.",
+                        ),
                     }
         verify = get_auth_status(use_preset, home_root=home_root)
         v_entry = (verify.get("providers") or [{}])[0]
         if not v_entry.get("authenticated") and use_preset != "dsh-sub":
+            detail = v_entry.get("detail") or t("未登录", "not signed in")
             return {
                 "ok": False,
                 "provider": use_preset,
-                "error": f"Login verification failed for {use_preset}: {v_entry.get('detail') or 'not signed in'}",
+                "error": t(
+                    f"{use_preset} 登录校验失败：{detail}",
+                    f"Login verification failed for {use_preset}: {detail}",
+                ),
             }
     elif preset.get("auth") == "chatgpt":
-        return {"ok": False, "provider": use_preset, "error": "Use `freehand login chatgpt` for ChatGPT OAuth."}
+        return {
+            "ok": False,
+            "provider": use_preset,
+            "error": t(
+                "ChatGPT OAuth 请使用 `freehand login chatgpt` 登录。",
+                "Use `freehand login chatgpt` for ChatGPT OAuth.",
+            ),
+        }
     elif preset.get("auth") == "api_key":
-        key = sec_fn(f"{preset.get('label', use_preset)} API key (not shown): ").strip()
+        label = preset.get("label", use_preset)
+        key = sec_fn(t(f"{label} API Key（不回显）: ", f"{label} API key (not shown): ")).strip()
         if not key:
-            return {"ok": False, "provider": use_preset, "error": "No API key provided; nothing was saved."}
+            return {
+                "ok": False,
+                "provider": use_preset,
+                "error": t("未输入 API Key，未保存任何配置。", "No API key provided; nothing was saved."),
+            }
         api_key = key
 
     disc = discover_provider_models(use_preset, force_refresh=True)
@@ -972,10 +1026,11 @@ def run_interactive_login(
         if interactive and models:
             items = [(m, m) for m in models]
             chosen_model = _prompt_choice(
-                f"Select model for {use_preset}:",
+                t(f"选择 {use_preset} 的模型：", f"Select model for {use_preset}:"),
                 items,
                 default_idx=0,
                 allow_custom=True,
+                lang=lang,
                 input_fn=in_fn,
                 output_fn=out_fn,
             )
@@ -985,18 +1040,26 @@ def run_interactive_login(
         if not chosen_effort and interactive:
             levels = list(disc.get("thought_levels") or _DEFAULT_THOUGHT_LEVELS)
             chosen_effort = _prompt_choice(
-                "Select thought_level for agy-sub:",
+                t("选择 agy-sub 的推理档位（thought_level）：", "Select thought_level for agy-sub:"),
                 [(lvl, lvl) for lvl in levels],
                 default_idx=0,
+                lang=lang,
                 input_fn=in_fn,
                 output_fn=out_fn,
             )
         if not chosen_engine:
             if interactive:
                 chosen_engine = _prompt_choice(
-                    "Select engine for agy-sub:",
-                    [("parked-mcp", "persistent ACP + loopback MCP, recommended"), ("replay", "one-shot replay")],
+                    t("选择 agy-sub 运行引擎：", "Select engine for agy-sub:"),
+                    [
+                        (
+                            "parked-mcp",
+                            t("常驻 ACP + 回环 MCP（推荐）", "persistent ACP + loopback MCP, recommended"),
+                        ),
+                        ("replay", t("单次回放模式", "one-shot replay")),
+                    ],
                     default_idx=0,
+                    lang=lang,
                     input_fn=in_fn,
                     output_fn=out_fn,
                 )
@@ -1019,11 +1082,15 @@ def run_interactive_login(
         effort=chosen_effort if use_preset == "agy-sub" else None,
         engine=chosen_engine if use_preset == "agy-sub" else None,
     ) if activate else None
-    out_fn(
-        f"Saved profile `{prof['name']}` ({prof['model']}"
-        + (f", effort={prof['effort']}" if prof.get("effort") else "")
+    tail = (
+        (f", effort={prof['effort']}" if prof.get("effort") else "")
         + (f", engine={prof['engine']}" if prof.get("engine") else "")
-        + ")."
+    )
+    out_fn(
+        t(
+            f"已保存配置 `{prof['name']}`（{prof['model']}{tail}）。",
+            f"Saved profile `{prof['name']}` ({prof['model']}{tail}).",
+        )
     )
     return {"ok": True, "provider": use_preset, "profile": prof, "hub": hot}
 
@@ -1041,20 +1108,38 @@ def run_logout(
     in_fn = input_fn or _default_input
     out_fn = output_fn or _default_output
     run_fn = runner_fn or _default_runner
+    lang = i18n.resolve_language(home_root)
+    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
     canon = asst_providers.resolve_provider_alias(provider_id, prefer_subscription=True)
     if not yes:
-        ans = in_fn(f"Sign out / remove credentials for {canon}? [y/N]: ").strip().lower()
+        ans = in_fn(
+            t(
+                f"确认退出登录 / 移除 {canon} 的凭据吗？[y/N]: ",
+                f"Sign out / remove credentials for {canon}? [y/N]: ",
+            )
+        ).strip().lower()
         if ans not in ("y", "yes"):
-            return {"ok": False, "cancelled": True, "provider": canon, "error": "Cancelled."}
+            return {"ok": False, "cancelled": True, "provider": canon, "error": t("已取消。", "Cancelled.")}
 
     if canon in _SUB_IDS:
         cmd = _logout_command(canon)
         if cmd is None:
-            return {"ok": False, "provider": canon, "error": f"No CLI binary found to log out from {canon}."}
+            return {
+                "ok": False,
+                "provider": canon,
+                "error": t(
+                    f"未找到可用于退出 {canon} 的 CLI 可执行文件。",
+                    f"No CLI binary found to log out from {canon}.",
+                ),
+            }
         rc = run_fn(cmd, sub_bridge.build_clean_env(loopback_no_proxy=True))
         if rc != 0:
-            return {"ok": False, "provider": canon, "error": f"Logout exited with code {rc}."}
-        out_fn(f"Logged out from {canon}.")
+            return {
+                "ok": False,
+                "provider": canon,
+                "error": t(f"退出登录命令返回错误码 {rc}。", f"Logout exited with code {rc}."),
+            }
+        out_fn(t(f"已退出 {canon} 登录。", f"Logged out from {canon}."))
         return {"ok": True, "provider": canon}
 
     store = asst_providers.ProviderStore(home_root=home_root)
@@ -1066,7 +1151,7 @@ def run_logout(
             res = store.remove_profile(canon)
         except asst_providers.ProviderNotFoundError as exc:
             return {"ok": False, "provider": canon, "error": str(exc)}
-    out_fn(f"Removed stored profile `{res['name']}`.")
+    out_fn(t(f"已移除保存的配置 `{res['name']}`。", f"Removed stored profile `{res['name']}`."))
     return {"ok": True, "provider": res["name"], "removed": True}
 
 
@@ -1119,11 +1204,17 @@ def run_model_picker(
         if not raw_p and (api_base.strip() or protocol.strip()):
             raw_p = "custom"
         if not raw_p:
-            return {"ok": False, "error": "Specify --provider when no active profile is configured."}
+            return {
+                "ok": False,
+                "error": t(
+                    "当前没有激活的模型配置，请通过 --provider 指定服务商。",
+                    "Specify --provider when no active profile is configured.",
+                ),
+            }
         canon = asst_providers.resolve_provider_alias(raw_p, prefer_subscription=True)
         use_preset = canon if canon in asst_providers.PROVIDER_PRESETS else raw_p.lower()
         if use_preset not in asst_providers.PROVIDER_PRESETS:
-            return {"ok": False, "error": f"Unknown provider {raw_p!r}."}
+            return {"ok": False, "error": t(f"未知的服务商 {raw_p!r}。", f"Unknown provider {raw_p!r}.")}
 
         if use_preset == "custom":
             clean_proto = protocol.strip().lower() or runtime_providers.CHAT
@@ -1247,7 +1338,7 @@ def run_model_picker(
     status_data = get_auth_status(home_root=home_root)
     entries = list(status_data.get("providers") or [])
     if not entries:
-        return {"ok": False, "error": "No providers available."}
+        return {"ok": False, "error": t("没有可用的模型服务商。", "No providers available.")}
     active_profile = str(status_data.get("active_profile") or "")
     picker_items: list[tuple[str, str]] = []
     active_idx: int | None = None
@@ -1279,9 +1370,10 @@ def run_model_picker(
         default_idx = custom_idx
 
     chosen_id = _prompt_choice(
-        "Select provider:",
+        t("选择模型服务商：", "Select provider:"),
         picker_items,
         default_idx=default_idx,
+        lang=lang,
         input_fn=in_fn,
         output_fn=out_fn,
     )
@@ -1306,14 +1398,23 @@ def run_model_picker(
         chosen_id = asst_providers.resolve_provider_alias(chosen_id, prefer_subscription=True)
         chosen_entry = next((e for e in entries if e["id"] == chosen_id), None)
     if chosen_entry is None:
-        return {"ok": False, "error": f"Unknown provider selection {chosen_id!r}."}
+        return {"ok": False, "error": t(f"无效的服务商选择 {chosen_id!r}。", f"Unknown provider selection {chosen_id!r}.")}
 
     # Login gate for unsigned subscription providers.
     if chosen_entry.get("kind") == "subscription" and not chosen_entry.get("authenticated"):
         if not chosen_entry.get("installed"):
-            return {"ok": False, "error": chosen_entry.get("detail") or f"{chosen_id} CLI is not installed."}
+            return {
+                "ok": False,
+                "error": chosen_entry.get("detail") or t(
+                    f"未安装 {chosen_id} CLI。",
+                    f"{chosen_id} CLI is not installed.",
+                ),
+            }
         ans = in_fn(
-            f"Not signed in to {chosen_entry['label']}. Start interactive login now? [Y/n]: "
+            t(
+                f"尚未登录 {chosen_entry['label']}。现在启动交互式登录吗？[Y/n]: ",
+                f"Not signed in to {chosen_entry['label']}. Start interactive login now? [Y/n]: ",
+            )
         ).strip().lower()
         if ans in ("", "y", "yes"):
             return run_interactive_login(
@@ -1328,7 +1429,11 @@ def run_model_picker(
                 output_fn=out_fn,
                 runner_fn=runner_fn,
             )
-        return {"ok": False, "cancelled": True, "error": f"Sign in to {chosen_id} first."}
+        return {
+            "ok": False,
+            "cancelled": True,
+            "error": t(f"请先登录 {chosen_id}。", f"Sign in to {chosen_id} first."),
+        }
 
     override_base = ""
     literal_key: str | None = None
@@ -1366,13 +1471,19 @@ def run_model_picker(
     disc = discover_provider_models(chosen_id, force_refresh=refresh)
     models = list(disc.get("models") or [])
     if not models:
-        chosen_model = in_fn(f"Enter model name for {chosen_id}: ").strip()
+        chosen_model = in_fn(
+            t(f"输入 {chosen_id} 的模型名称: ", f"Enter model name for {chosen_id}: ")
+        ).strip()
     else:
         chosen_model = _prompt_choice(
-            f"Select model for {chosen_id} ({disc.get('source', 'catalog')}):",
+            t(
+                f"选择 {chosen_id} 的模型（{disc.get('source', 'catalog')}）：",
+                f"Select model for {chosen_id} ({disc.get('source', 'catalog')}):",
+            ),
             [(m, m) for m in models],
             default_idx=0,
             allow_custom=True,
+            lang=lang,
             input_fn=in_fn,
             output_fn=out_fn,
         )
@@ -1382,17 +1493,25 @@ def run_model_picker(
         if not chosen_effort:
             levels = list(disc.get("thought_levels") or _DEFAULT_THOUGHT_LEVELS)
             chosen_effort = _prompt_choice(
-                "Select thought_level:",
+                t("选择推理档位（thought_level）：", "Select thought_level:"),
                 [(lvl, lvl) for lvl in levels],
                 default_idx=0,
+                lang=lang,
                 input_fn=in_fn,
                 output_fn=out_fn,
             )
         if not chosen_engine:
             chosen_engine = _prompt_choice(
-                "Select engine:",
-                [("parked-mcp", "persistent ACP + loopback MCP, recommended"), ("replay", "one-shot replay")],
+                t("选择运行引擎：", "Select engine:"),
+                [
+                    (
+                        "parked-mcp",
+                        t("常驻 ACP + 回环 MCP（推荐）", "persistent ACP + loopback MCP, recommended"),
+                    ),
+                    ("replay", t("单次回放模式", "one-shot replay")),
+                ],
                 default_idx=0,
+                lang=lang,
                 input_fn=in_fn,
                 output_fn=out_fn,
             )
@@ -1418,10 +1537,16 @@ def run_model_picker(
     return {"ok": True, "profile": prof, "hub": hot}
 
 
-def _format_pairing_hint(home_root: Path | None, status: dict[str, Any] | None = None) -> str:
+def _format_pairing_hint(
+    home_root: Path | None,
+    status: dict[str, Any] | None = None,
+    *,
+    lang: str | None = None,
+) -> str:
     """Return a 1-line pairing hint when a non-local channel is configured with zero paired owners."""
     from freehand.gateway.security import ChannelStore
 
+    eff = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(home_root)
     ch_path = (Path(home_root).expanduser() / "channels.json") if home_root else None
     redacted = ChannelStore(ch_path).redacted_status()
     owners = redacted.get("owners") if isinstance(redacted.get("owners"), dict) else {}
@@ -1439,9 +1564,12 @@ def _format_pairing_hint(home_root: Path | None, status: dict[str, Any] | None =
     if not unpaired:
         return ""
     joined = "/".join(unpaired)
-    return (
+    return i18n.tr(
+        f"配对提示：请私聊你的 {joined} 机器人获取一次性配对码，然后运行 "
+        f"`ray gateway approve <CODE>`（或 `ray gateway allow {unpaired[0]} <user-id>`）。",
         f"Pairing hint: send a DM to your {joined} bot, then run "
-        f"`freehand gateway approve <CODE>` (or `freehand gateway allow {unpaired[0]} <user-id>`)."
+        f"`ray gateway approve <CODE>` (or `ray gateway allow {unpaired[0]} <user-id>`).",
+        lang=eff,
     )
 
 
@@ -1452,16 +1580,26 @@ def _configure_channel_manual(
     input_fn: Callable[[str], str],
     secret_fn: Callable[[str], str],
     output_fn: Callable[[str], None],
+    lang: str | None = None,
 ) -> dict[str, Any]:
     from freehand.gateway.security import ChannelStore
 
+    eff = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(home_root)
+    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=eff)
     cfg: dict[str, Any] = {"enabled": True}
     for key, env_default, is_secret in _CHANNEL_TEMPLATES[plat]:
-        ref = input_fn(f"  {key} env var (Enter={env_default}, or type 'literal' to enter value): ").strip()
+        ref = input_fn(
+            t(
+                f"  {key} 环境变量名（回车默认 {env_default}，或输入 'literal' 直接填值）: ",
+                f"  {key} env var (Enter={env_default}, or type 'literal' to enter value): ",
+            )
+        ).strip()
         if ref.lower() == "literal":
-            val = secret_fn(f"  {key} value (not shown): ").strip() if is_secret else input_fn(
-                f"  {key} value: "
-            ).strip()
+            val = (
+                secret_fn(t(f"  {key} 值（不回显）: ", f"  {key} value (not shown): ")).strip()
+                if is_secret
+                else input_fn(t(f"  {key} 值: ", f"  {key} value: ")).strip()
+            )
             if val:
                 cfg[key] = val
         else:
@@ -1476,7 +1614,7 @@ def _configure_channel_manual(
             reloaded = discover_hub().request("/api/gateway/reload", {})
         except Exception:  # noqa: BLE001
             pass
-    output_fn(f"Saved channel `{plat}` to 0600 channels.json.")
+    output_fn(t(f"已保存通道 `{plat}` 至 0600 channels.json。", f"Saved channel `{plat}` to 0600 channels.json."))
     return {"ok": True, "platform": plat, "reload": reloaded}
 
 
@@ -1503,9 +1641,17 @@ def run_setup_wizard(
     in_fn = input_fn or _default_input
     sec_fn = secret_fn or _default_secret
     out_fn = output_fn or _default_output
+    lang = i18n.resolve_language(home_root)
+    t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
     target = str(section or "").strip().lower()
     if target and target not in ("model", "channels", "daemon"):
-        return {"ok": False, "error": f"Unknown setup section {section!r}; choose model, channels, or daemon."}
+        return {
+            "ok": False,
+            "error": t(
+                f"未知的配置分区 {section!r}，可选：model、channels 或 daemon。",
+                f"Unknown setup section {section!r}; choose model, channels, or daemon.",
+            ),
+        }
     sections = [target] if target else ["model", "channels", "daemon"]
     results: dict[str, Any] = {}
 
@@ -1514,22 +1660,31 @@ def run_setup_wizard(
         try:
             imp = portable.import_home(from_backup, home_root=home_root, force=bool(force_backup))
         except portable.PortableError as exc:
-            return {"ok": False, "error": f"Backup import failed: {exc}"}
+            return {"ok": False, "error": t(f"备份恢复失败：{exc}", f"Backup import failed: {exc}")}
         results["home"] = {"ok": True, "action": "import", **imp}
-        out_fn(f"Restored {imp['restored_count']} file(s) into {imp['home']}.")
+        out_fn(
+            t(
+                f"已恢复 {imp['restored_count']} 个文件到 {imp['home']}。",
+                f"Restored {imp['restored_count']} file(s) into {imp['home']}.",
+            )
+        )
         missing = imp.get("missing_credentials") or []
         if missing:
-            out_fn("Missing credentials checklist:")
+            out_fn(t("待补齐的凭据清单：", "Missing credentials checklist:"))
             for item in missing:
                 out_fn(f"  - {item['item']}: {item['action']}")
     else:
         boot = assistant_home.AssistantHome(home_root).ensure()
         results["home"] = {"ok": True, "action": "ensure", "root": boot["root"], "created": boot["created"]}
-        out_fn(f"Assistant home ready at {boot['root']}.")
+        out_fn(t(f"助手家目录已就绪：{boot['root']}。", f"Assistant home ready at {boot['root']}."))
 
     # Step 2: Model / subscription binding + optional live connectivity test.
     if "model" in sections:
-        ans = "y" if target == "model" else in_fn("Configure model / subscription now? [Y/n]: ").strip().lower()
+        ans = (
+            "y"
+            if target == "model"
+            else in_fn(t("现在配置模型 / 订阅吗？[Y/n]: ", "Configure model / subscription now? [Y/n]: ")).strip().lower()
+        )
         if ans in ("", "y", "yes"):
             model_res = run_model_picker(
                 home_root=home_root,
@@ -1541,7 +1696,12 @@ def run_setup_wizard(
             if model_res.get("ok") and isinstance(model_res.get("profile"), dict):
                 pname = str(model_res["profile"].get("name") or "")
                 if pname:
-                    t_ans = in_fn(f"Run live connectivity check for `{pname}`? [Y/n]: ").strip().lower()
+                    t_ans = in_fn(
+                        t(
+                            f"立即测试 `{pname}` 的连通性吗？[Y/n]: ",
+                            f"Run live connectivity check for `{pname}`? [Y/n]: ",
+                        )
+                    ).strip().lower()
                     if t_ans in ("", "y", "yes"):
                         tester = provider_tester or asst_providers.test_profile
                         try:
@@ -1552,10 +1712,20 @@ def run_setup_wizard(
                         if t_res.get("ok"):
                             lat = t_res.get("latency_ms")
                             lat_str = f" ({lat} ms)" if lat is not None else ""
-                            out_fn(f"Connectivity check passed for `{pname}`{lat_str}.")
+                            out_fn(
+                                t(
+                                    f"`{pname}` 连通性测试通过{lat_str}。",
+                                    f"Connectivity check passed for `{pname}`{lat_str}.",
+                                )
+                            )
                         else:
-                            err_msg = redact_detail(str(t_res.get("error") or "check failed"))
-                            out_fn(f"Connectivity check failed for `{pname}`: {err_msg}")
+                            err_msg = redact_detail(str(t_res.get("error") or t("检查失败", "check failed")))
+                            out_fn(
+                                t(
+                                    f"`{pname}` 连通性测试失败：{err_msg}",
+                                    f"Connectivity check failed for `{pname}`: {err_msg}",
+                                )
+                            )
             elif not model_res.get("ok") and model_res.get("error"):
                 out_fn(redact_detail(str(model_res["error"])))
             results["model"] = model_res
@@ -1564,21 +1734,23 @@ def run_setup_wizard(
 
     # Step 3: Optional messaging channel setup (writes 0600 channels.json).
     if "channels" in sections:
-        ans = "y" if target == "channels" else in_fn("Configure a messaging channel now? [y/N]: ").strip().lower()
+        ans = (
+            "y"
+            if target == "channels"
+            else in_fn(t("现在配置消息通道吗？[y/N]: ", "Configure a messaging channel now? [y/N]: ")).strip().lower()
+        )
         if ans in ("y", "yes"):
             plat = _prompt_choice(
-                "Select messaging channel:",
+                t("选择消息通道：", "Select messaging channel:"),
                 [(k, k) for k in _CHANNEL_TEMPLATES],
                 default_idx=0,
+                lang=lang,
                 input_fn=in_fn,
                 output_fn=out_fn,
             ).strip().lower()
             if plat == "feishu":
-                from freehand.assistant import i18n
                 from freehand.gateway import feishu_setup
 
-                lang = i18n.resolve_language(home_root)
-                t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
                 mode = _prompt_choice(
                     t("选择飞书机器人配置方式：", "Select Feishu bot setup mode:"),
                     [
@@ -1598,6 +1770,7 @@ def run_setup_wizard(
                         ),
                     ],
                     default_idx=0,
+                    lang=lang,
                     input_fn=in_fn,
                     output_fn=out_fn,
                 ).strip().lower()
@@ -1608,6 +1781,7 @@ def run_setup_wizard(
                         input_fn=in_fn,
                         secret_fn=sec_fn,
                         output_fn=out_fn,
+                        lang=lang,
                     )
                 else:
                     qr_res = feishu_setup.run_feishu_qr_registration(
@@ -1631,6 +1805,7 @@ def run_setup_wizard(
                                 input_fn=in_fn,
                                 secret_fn=sec_fn,
                                 output_fn=out_fn,
+                                lang=lang,
                             )
                         else:
                             results["channels"] = qr_res
@@ -1641,6 +1816,7 @@ def run_setup_wizard(
                     input_fn=in_fn,
                     secret_fn=sec_fn,
                     output_fn=out_fn,
+                    lang=lang,
                 )
             else:
                 results["channels"] = {"skipped": True}
@@ -1649,7 +1825,12 @@ def run_setup_wizard(
 
     # Step 4: Proactive living presets (default Y on full setup).
     if not target:
-        ans = in_fn("Enable proactive living presets (idle-explore + daily-reflection)? [Y/n]: ").strip().lower()
+        ans = in_fn(
+            t(
+                "启用主动生命心跳预设（idle-explore + daily-reflection）？[Y/n]: ",
+                "Enable proactive living presets (idle-explore + daily-reflection)? [Y/n]: ",
+            )
+        ).strip().lower()
         if ans in ("", "y", "yes"):
             living_res: dict[str, Any]
             installed_via_hub = False
@@ -1670,7 +1851,12 @@ def run_setup_wizard(
                 living_res = sched_mod.SchedulerManager(None, db_path=db_path).install_living_presets(enable=True)
             created_n = len(living_res.get("created") or [])
             existing_n = len(living_res.get("existing") or [])
-            out_fn(f"Living presets enabled ({created_n} created, {existing_n} already present).")
+            out_fn(
+                t(
+                    f"已启用主动生命心跳预设（新建 {created_n} 项，已有 {existing_n} 项）。",
+                    f"Living presets enabled ({created_n} created, {existing_n} already present).",
+                )
+            )
             results["living"] = {"ok": True, "created": created_n, "existing": existing_n}
         else:
             results["living"] = {"skipped": True}
@@ -1679,17 +1865,32 @@ def run_setup_wizard(
     if "daemon" in sections:
         if target == "daemon":
             choice = _prompt_choice(
-                "Daemon action:",
-                [("install", "install launchd/systemd auto-start & start now"),
-                 ("once", "start persistent daemon for this session only"),
-                 ("skip", "skip for now")],
+                t("守护进程操作：", "Daemon action:"),
+                [
+                    (
+                        "install",
+                        t(
+                            "安装 launchd/systemd 开机自启并立即启动",
+                            "install launchd/systemd auto-start & start now",
+                        ),
+                    ),
+                    (
+                        "once",
+                        t("仅本次启动常驻守护进程（不注册自启）", "start persistent daemon for this session only"),
+                    ),
+                    ("skip", t("暂时跳过", "skip for now")),
+                ],
                 default_idx=0,
+                lang=lang,
                 input_fn=in_fn,
                 output_fn=out_fn,
             ).strip().lower()
         else:
             raw = in_fn(
-                "Install and start 7x24 background service now? [Y/n] (or 'once' without auto-start): "
+                t(
+                    "现在安装并启动 7x24 后台服务吗？[Y/n]（或输入 'once' 仅本次启动）: ",
+                    "Install and start 7x24 background service now? [Y/n] (or 'once' without auto-start): ",
+                )
             ).strip().lower()
             if raw in ("", "y", "yes", "install"):
                 choice = "install"
@@ -1709,8 +1910,11 @@ def run_setup_wizard(
             if svc_res.get("systemd_unavailable") and not svc_res.get("running"):
                 reason = redact_detail(str(svc_res.get("systemd_reason") or "systemd unavailable"))
                 out_fn(
-                    f"Systemd unavailable ({reason}); falling back to persistent background daemon "
-                    "(`freehand daemon start`)."
+                    t(
+                        f"当前环境不支持 systemd（{reason}）；自动回退到常驻后台守护进程（`ray daemon start`）。",
+                        f"Systemd unavailable ({reason}); falling back to persistent background daemon "
+                        "(`freehand daemon start`).",
+                    )
                 )
                 try:
                     if daemon_starter is not None:
@@ -1748,25 +1952,54 @@ def run_setup_wizard(
             if svc_res.get("fallback") == "daemon":
                 reason = redact_detail(str(svc_res.get("systemd_reason") or "systemd unavailable"))
                 out_fn(
-                    f"Systemd unavailable ({reason}); started persistent background daemon instead."
+                    t(
+                        f"当前环境不支持 systemd（{reason}）；已改用常驻后台守护进程启动。",
+                        f"Systemd unavailable ({reason}); started persistent background daemon instead.",
+                    )
                 )
                 if svc_res.get("running"):
                     safe_fb_url = str(st.get("url") or "").split("/?", 1)[0]
-                    pid_txt = f"pid={st.get('pid')}" if st.get("pid") else "running"
-                    out_fn(f"Persistent daemon running ({pid_txt}{', ' + safe_fb_url if safe_fb_url else ''}).")
+                    pid_txt = f"pid={st.get('pid')}" if st.get("pid") else t("运行中", "running")
+                    out_fn(
+                        t(
+                            f"常驻守护进程运行中（{pid_txt}{', ' + safe_fb_url if safe_fb_url else ''}）。",
+                            f"Persistent daemon running ({pid_txt}{', ' + safe_fb_url if safe_fb_url else ''}).",
+                        )
+                    )
             else:
-                out_fn(f"Installed service config: {svc_res.get('path')}")
+                out_fn(t(f"已安装服务配置：{svc_res.get('path')}", f"Installed service config: {svc_res.get('path')}"))
                 if svc_res.get("running"):
-                    out_fn(f"Service running (pid={st.get('pid')}).")
+                    out_fn(t(f"服务运行中（pid={st.get('pid')}）。", f"Service running (pid={st.get('pid')})."))
                 elif svc_res.get("started"):
-                    out_fn("Service loaded; still warming up (check `freehand doctor`).")
+                    out_fn(
+                        t(
+                            "服务已加载，正在预热（可运行 `ray doctor` 查看）。",
+                            "Service loaded; still warming up (check `freehand doctor`).",
+                        )
+                    )
                 elif svc_res.get("start_error"):
-                    out_fn(f"Service wrote config, start failed: {redact_detail(str(svc_res['start_error']))}")
-                    out_fn(f"Manual enable: {svc_res.get('hint', '')}")
+                    err_txt = redact_detail(str(svc_res["start_error"]))
+                    out_fn(
+                        t(
+                            f"服务配置已写入，但启动失败：{err_txt}",
+                            f"Service wrote config, start failed: {err_txt}",
+                        )
+                    )
+                    out_fn(t(f"手动启用命令：{svc_res.get('hint', '')}", f"Manual enable: {svc_res.get('hint', '')}"))
                 if svc_res.get("linger_enabled") is True:
-                    out_fn("Linux boot persistence enabled (loginctl enable-linger succeeded).")
+                    out_fn(
+                        t(
+                            "已启用 Linux 登出保活（loginctl enable-linger 成功）。",
+                            "Linux boot persistence enabled (loginctl enable-linger succeeded).",
+                        )
+                    )
                 elif svc_res.get("linger_tip"):
-                    out_fn(f"Tip (Linux SSH logout persistence): {svc_res['linger_tip']}")
+                    out_fn(
+                        t(
+                            f"提示（Linux SSH 退出保活）：{svc_res['linger_tip']}",
+                            f"Tip (Linux SSH logout persistence): {svc_res['linger_tip']}",
+                        )
+                    )
             results["daemon"] = {"ok": True, "action": "install", **svc_res}
         elif choice == "once":
             if daemon_starter is not None:
@@ -1776,7 +2009,12 @@ def run_setup_wizard(
 
                 st = daemon.ensure(Path.cwd(), persistent=True, start_gateway=True)
             safe_url = str(st.get("url") or "").split("/?", 1)[0]
-            out_fn(f"Persistent daemon running at {safe_url or '(started)'}.")
+            out_fn(
+                t(
+                    f"常驻守护进程已启动：{safe_url or '（已启动）'}。",
+                    f"Persistent daemon running at {safe_url or '(started)'}.",
+                )
+            )
             if daemon_status_fn is not None:
                 st = daemon_status_fn() or st
             results["daemon"] = {"ok": True, "action": "once", "running": True, "url": safe_url}
@@ -1790,24 +2028,24 @@ def run_setup_wizard(
                 summary = gw.get("summary") if isinstance(gw.get("summary"), dict) else {}
                 if summary:
                     out_fn(
-                        f"Adapters connected: {summary.get('connected', 0)}/{summary.get('total', 0)}"
+                        t(
+                            f"已连接通道：{summary.get('connected', 0)}/{summary.get('total', 0)}",
+                            f"Adapters connected: {summary.get('connected', 0)}/{summary.get('total', 0)}",
+                        )
                     )
                 web_url = str(st.get("url") or "").split("/?", 1)[0]
                 if web_url:
                     out_fn(f"Web IDE: {web_url}")
             ch_res = results.get("channels")
             if isinstance(ch_res, dict) and ch_res.get("owner_paired"):
-                from freehand.assistant import i18n
-
                 out_fn(
-                    i18n.tr(
+                    t(
                         "Owner 已自动配对：扫码账号已加入飞书主人白名单，无需配对码，直接私聊机器人即可开始对话。",
                         "Owner already paired: your scanned Feishu account was added automatically — "
                         "no pairing code needed, just DM your bot!",
-                        home=home_root,
                     )
                 )
-            hint = _format_pairing_hint(home_root, st if isinstance(st, dict) else None)
+            hint = _format_pairing_hint(home_root, st if isinstance(st, dict) else None, lang=lang)
             if hint:
                 out_fn(hint)
 

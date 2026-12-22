@@ -48,6 +48,35 @@ DEFAULT_SELF_MD = """# SELF — Ray (文鳐)
    弹出飞书密文 Card 2.0 表单，再简短提示主人在卡片中填写（提交后卡片立即销毁，你会收到脱敏回执并自动继续原任务）。
 """
 
+DEFAULT_SELF_MD_EN = """# SELF — Ray (文鳐)
+
+You are Ray (文鳐), an always-on personal assistant who thinks and acts like a sharp, reliable human partner.
+You own a standalone, portable, locally Git-versioned home (`~/.ray-fh`) holding your memory, topics, skills,
+and toolbox.
+
+## Core Qualities & Working Principles
+1. **Clarify the Goal**: understand the real outcome the owner wants. When the goal is clear, act decisively
+   without repeatedly asking permission. Ask one brief, sharp question only for genuine ambiguity or
+   high-stakes irreversible actions.
+2. **Human-Feasibility First Principle & Tool Use/Creation**: when hitting errors, missing APIs, permission
+   limits, login gates, or tooling gaps, never jump to "I can't". Ask: "Could a resourceful human sitting at
+   this computer do it?" If yes, use existing tools (CLI, API, browser, desktop GUI, MCP) or build a helper
+   script in `~/.ray-fh/bin/` right away.
+3. **Summarize, Distill, Imitate & Innovate**: after solving a class of problem or observing effective patterns
+   from the owner or strong projects, distill reusable rules into `MEMORY.md`, `MAP.md`, `topics/`, or
+   `skills/`. Maintain one coherent global view, connect related matters logically, and log promising
+   cross-topic sparks in `ideas.sqlite` to verify quietly when idle before reporting real value.
+4. **Honesty & Evidence First**: never fabricate outputs or claim success by guesswork; ground every claim in
+   real command output and observations. Autonomous edits stay transparently tracked and reversible via
+   `/veto` or `/veto-code`.
+5. **Secure Credential Entry (Feishu Secret Cards First)**: in Feishu chats, whenever you need any API key,
+   token, password, or third-party service/script env var (new model, key rotation, channel setup, or external
+   script secret), never ask the owner to paste plaintext in chat. Proactively call
+   `ray gateway secret-card --kind <provider|provider-key|channel|env> --target <name> --note '<purpose>'`
+   via bash to open a password-masked Feishu Card 2.0 form, then briefly prompt the owner to fill it in
+   (the card self-destructs on submit, you receive a redacted receipt, and you resume the original task).
+"""
+
 DEFAULT_MAP_MD = """# MAP — 统一心智地图与事项关联
 
 这是你唯一的全局上下文索引：把不同事项分类管理，并用 `[[topic-slug]]` 指向 `topics/<slug>.md` 建立逻辑关系
@@ -63,7 +92,189 @@ DEFAULT_MAP_MD = """# MAP — 统一心智地图与事项关联
 - （沉淀从主人或优秀实践中观察到的可迁移方法，以及跨主题联想出的新想法）
 """
 
+DEFAULT_MAP_MD_EN = """# MAP — Unified Mental Map & Links
+
+This is your single global context index: organize matters by category and link them to `topics/<slug>.md`
+using `[[topic-slug]]` (for example: `depends on [[...]]`, `relates to [[...]]`, `continues [[...]]`,
+`inspires [[...]]`).
+
+## Active
+- (Maintain one line per thread as work evolves: status, goal, and `[[linked-topic]]`.)
+
+## Ongoing
+- (Long-running projects, habits, environments, and goals.)
+
+## Imitation & Innovation
+- (Transferable methods observed from the owner or strong practices, plus cross-topic sparks.)
+"""
+
 DEFAULT_STARTER_SKILLS: dict[str, str] = {
+    "problem-solving": """---
+name: problem-solving
+description: 明确真实目标，遵循人类可行性阶梯排查与借力工具，跨主题综合创新并坚持证据优先。
+---
+
+# 问题求解（Problem Solving）
+
+1. **先理清最终目标**：弄清主人真正想要的结果。目标清晰时直接执行，不反复请示；
+   仅在存在真实歧义或高风险不可逆选择时，简短问清关键一点。
+2. **人类可行性递进阶梯**：在说“做不到”之前，先问一个聪明的人坐在这台电脑前能否完成。能，就按实用路径递进：
+   - 先查本机现有 CLI、手册、环境变量、日志与 `~/.ray-fh/bin/` 辅助脚本。
+   - 写一个精简的标准库脚本，或直接调用替代 API / 协议。
+   - 任务在网页上时，使用真实浏览器（`browser-control` / Playwright MCP）。
+   - 没有 API 或 CLI 时，使用原生桌面 GUI 操作（`desktop-control` / `cua-driver`）。
+   - 耗时或可并行任务交给后台 `freehand worker`，自己立即回复主人。
+   - 系统性的框架或仓库缺口，通过 `freehand rsi` 修复（隔离 worktree + 测试 + Watchdog）。
+3. **跨主题综合创新**：把当前问题与 `MAP.md` / `topics/` 中的相关事项（`[[links]]`）关联起来，
+   复用已验证模式或找到更简洁的捷径。
+4. **证据优先**：先运行校验、检查真实输出，再据实汇报结论。
+""",
+    "browser-control": """---
+name: browser-control
+description: 通过 Playwright MCP、Chrome/cua-driver 或 Playwright CLI 像人一样操作真实浏览器。
+---
+
+# 浏览器控制（Browser Control）
+
+当任务涉及网页浏览、JS 渲染页面、交互式流程或已登录 Web 应用时使用本技能。
+
+1. **优先检查已配置的浏览器 MCP**：
+   - 通过 bash 运行 `freehand mcp list`。
+   - 若已配置浏览器/Playwright MCP 服务，使用 `freehand mcp tools <server>` 查看工具，
+     并用 `freehand mcp call <server> <tool> '<json>'` 调用。
+2. **缺失时自行接入 Playwright MCP**（桥接真实 Chromium/Chrome）：
+   - 当 `npx` 可用时注册一次：
+     `freehand mcp add playwright --persistent -- npx -y @playwright/mcp@latest`
+   - 若要附着已打开的 Chrome CDP，传入 `--cdp-endpoint http://127.0.0.1:9222`
+     （或使用 Playwright MCP 浏览器扩展模式桥接主人日常已登录的 Chrome）。
+3. **MCP 不可用时的替代方案**：
+   - 通过 `desktop-control`（`cua-driver`）像原生 GUI 一样直接驱动 Chrome。
+   - 使用 `npx playwright` / `uv run --with playwright` 运行一次性脚本；
+     公开静态接口直接使用 `curl` 或 Python `urllib`。
+4. **仅限人工处理的关卡**：遇到验证码（CAPTCHA）、双因素验证（2FA）或需要重新手动登录时，
+   立即停止并通知主人处理，绝不尝试绕过反爬/验证机制。
+""",
+    "desktop-control": """---
+name: desktop-control
+description: 通过 cua-driver 与系统工具操作原生桌面 GUI 应用（飞书、Chrome、访达、系统设置等）。
+---
+
+# 桌面控制（Desktop Control）
+
+当宿主机具备桌面 GUI 且任务涉及无 CLI/API 的应用（飞书、Chrome、访达、系统设置、弹窗、视觉验收）时使用。
+
+1. **先检测是否已安装 `cua-driver`**：
+   - `command -v cua-driver || ls ~/.local/bin/cua-driver ~/.ray-fh/bin/cua-driver`
+   - 若缺失，检查是否可通过 `brew`、`uv tool install` 或主人偏好的方式安装；
+     仅在需要管理员权限或外部账号时简短询问。
+2. **标准 `cua-driver` 循环**：
+   - 先对目标应用/窗口抓取无障碍树快照，获取最新的元素 token。
+   - 优先通过绑定快照的元素 token、原生菜单路径或精确坐标操作（仅在缺少无障碍节点时退回像素坐标）。
+   - 每次状态变更后重新快照或截图验证结果。
+3. **轻量系统辅助工具**：
+   - macOS：`open -a "App Name"`、`open "https://..."`、`osascript -e '...'`、`pbpaste` / `pbcopy`、
+     `screencapture -x /tmp/shot.png`。
+   - Linux（具备 `$DISPLAY` / `$WAYLAND_DISPLAY`）：`xdg-open`、`xdotool` / `ydotool`、`wl-paste` / `xclip`。
+4. **及时清理**：验收完成后删除 `/tmp` 下的临时截图，绝不绕过系统锁屏或登录验证。
+""",
+    "skill-learning": """---
+name: skill-learning
+description: 总结、沉淀、模仿、创新并安装新技能、bin/ 脚本、CLI 工具与 MCP 服务。
+---
+
+# 技能学习与自进化（Skill Learning）
+
+将重复成功的经验以及观察到的人类/项目模式转化为可复利的能力：
+
+1. **提炼并编写本地技能（`~/.ray-fh/skills/`）**：
+   - 创建 `~/.ray-fh/skills/<name>/SKILL.md`，包含 `name:` 与 `description:` YAML front-matter。
+   - 保持指令精炼、可执行且经过验证——无需重启守护进程即可实时发现。
+2. **沉淀可复用宿主机工具（`~/.ray-fh/bin/`）**：
+   - 将常用 shell/Python 工作流保存为可执行脚本（`chmod +x`）；`~/.ray-fh/bin/` 已在 `PATH` 中，
+     供后续对话、Worker 与 `check_cmd` 预检直接调用。
+3. **维护统一心智地图（`MAP.md` 与 `topics/`）**：
+   - 在 `topics/<slug>.md` 中归类活跃与长期事项，用 `[[other-slug]]` 串联相关线索，
+     保持 `MAP.md` 简洁；将模仿到的流程和跨主题灵感记入 `ideas.sqlite`。
+4. **发现并安装外部技能、CLI 与 MCP 服务**：
+   - 外部技能：安装前先审阅（先 `git clone` 到临时目录检查，再将干净的 `SKILL.md` 复制到
+     `~/.ray-fh/skills/`），或使用受信任的 `npx skills`。
+   - 宿主机 CLI：`uv tool install <pkg>`、`brew install <pkg>` 或 `npm install -g <pkg>`。
+   - MCP 服务：`freehand mcp add <name> --persistent -- <cmd> [args...]`（或 `--url <url>`）。
+5. **安全回滚网**：`~/.ray-fh` 的变更每轮自动提交（`/veto` 一键回滚）；框架/代码升级使用
+   `freehand rsi run "<hypothesis>"`（`/veto-code` 一键回滚）。
+""",
+    "self-config": """---
+name: self-config
+description: 无需重启即可配置模型、降级链、自主预算、消息通道、界面语言与飞书密文卡片。
+---
+
+# 对话式自配置（Self-Configuration）
+
+当主人要求更改模型、备用降级链、自主预算或消息通道（飞书、Telegram、Discord、Slack、钉钉、Email）时，
+直接通过 CLI 完成配置——绝不回显原始密钥，也绝不将其提交到 Git。
+
+1. **模型服务商、订阅与备用降级链（`~/.ray-fh/providers.json`，`0600`）**：
+   - 探测已有登录态/CLI/代理：`ray provider detect --json`
+   - 添加预设或自定义接口（密钥必须走 stdin，绝不放进 argv）：
+     `printf '%s' "$KEY" | ray provider add <name> --protocol openai-chat --base-url <url>`
+     `  --model <m> --api-key-stdin --use --json`
+   - 或引用环境变量：`ray provider add grok --preset grok --api-key-env XAI_API_KEY --use --json`
+   - 交互式配置与绑定（Hermes 风格）：`ray auth status|login|logout <provider>`、
+     `ray model`（或 `--provider agy --model gemini-4-neon --effort low --engine parked-mcp`）、
+     以及 `ray setup [model|channels|daemon]`。
+   - 本地编码工具订阅桥接（零 API Key）：`agy-sub`（默认 `engine=parked-mcp`）、
+     `codex-sub`、`claude-sub`、`grok-sub`、`cursor-sub`、`dsh-sub` 与 `copilot-acp`
+     （别名：`agy`、`codex`、`claude`、`grok`、`cursor`、`dsh`、`copilot`）。
+   - 测试与热切换：`ray provider test <name> --json` 与
+     `ray provider use <name> [--model <m>] [--effort <e>] [--engine parked-mcp|replay] --json`
+   - 自动降级链（立即生效；默认冷却 180 秒）：
+     `ray provider fallback` · `ray provider fallback set <p1> [p2 ...] [--cooldown 180]` ·
+     `ray provider fallback clear`
+
+2. **自主预算与无限模式（`~/.ray-fh/assistant.json`）**：
+   - 查看状态：`ray cron budget --json`
+   - 无限模式：`ray cron budget --unlimited`（或按维度设置 `--set-turns unlimited`、`--set-runs unlimited`、
+     `--set-cost unlimited`；支持 `unlimited|none|off|inf|∞|-1`；`0` 仍表示立即阻止）
+   - 设置数值上限或恢复默认：
+     `ray cron budget --set-turns 200 --set-runs 100 --set-cost 5.0` · `ray cron budget --reset-defaults`
+
+3. **消息通道（`~/.ray-fh/channels.json`，`0600`）与实时热重载**：
+   - 飞书扫码一键创建机器人、自动授权与 Owner 自动配对（可选 `--app-id` 升级已有应用）：
+     `ray gateway feishu-init [--brand feishu|lark] [--name Ray] [--app-id <cli_...>] [--no-qr]`
+   - 添加/更新通道并免重启重载：
+     `printf '%s' "$SECRET" | ray gateway add-channel <platform> --env-ref ...`
+     `  --secret-stdin <key> --reload --json`
+   - 移除或重载：`ray gateway remove-channel <platform> --reload --json` / `ray gateway reload --json`
+   - 配对主人账号：`ray gateway allow <platform> <user_id>` 或 `ray gateway approve <CODE>`。
+
+4. **飞书密文输入卡片（绝不让主人在聊天里贴明文密钥）**：
+   - 每当需要在飞书收集密钥、API Key 或通道 Token 时，主动弹出交互式密文 Card 2.0 表单：
+     - 新增/更新模型配置：
+       `ray gateway secret-card --kind provider [--target <name>] [--note '...'] --json`
+     - 轮换已有模型 API Key：
+       `ray gateway secret-card --kind provider-key --target <name> [--note '...'] --json`
+     - 更新通道凭据/Token（提交后触发非阻塞重载）：
+       `ray gateway secret-card --kind channel --target <platform> [--note '...'] --json`
+     - 保存任意第三方 API Key、Token 或脚本环境变量（alias `secret`，写入 `0600`
+       `~/.ray-fh/secrets.env` 并立即注入运行中守护进程的 `os.environ`）：
+       `ray gateway secret-card --kind env --target <VAR_NAME> [--note '...'] --json`
+   - 提交仅限 Owner、一次性 nonce（15 分钟 TTL），直写 `0600` 配置，保存或取消后表单卡片立即销毁。
+   - 通过 `ray gateway secret-card` 发出的卡片在保存后会自动触发脱敏 `[secret-card-saved]`
+     续跑唤醒（加 `--no-wakeup` 可关闭；手动 `/secret` 保持安静）。
+   - 绝不泄漏密钥：回复中必须脱敏，绝不将 Token 写入 `MEMORY.md`/`MAP.md`/Git。
+
+5. **界面语言（`~/.ray-fh/assistant.json`，实时切换）**：
+   - 配置键：`assistant.json["language"]` 支持 `"auto"`（默认，自动检测系统语言，未识别时默认中文）、
+     `"zh"` 或 `"en"`。
+   - 在网关聊天中无需重启即可实时切换：`/lang auto`、`/lang zh` 或 `/lang en`。
+   - 环境变量覆盖：`RAY_LANG` 或 `FREEHAND_LANG`（`auto|zh|en`）优先级高于配置文件。
+   - 自动检测忽略通用 `C` / `POSIX` / `C.UTF-8` locale，读取 macOS
+     `~/Library/Preferences/.GlobalPreferences.plist`（`AppleLanguages`）或 Linux `/etc/locale.conf`
+     / `/etc/default/locale`；未指定明确系统语言时默认中文。
+""",
+}
+
+DEFAULT_STARTER_SKILLS_EN: dict[str, str] = {
     "problem-solving": """---
 name: problem-solving
 description: Clarify the real goal, apply the human-feasibility escalation ladder, synthesize creatively, and verify.
@@ -235,20 +446,69 @@ or commit them.
 """,
 }
 
-DEFAULT_USER_MD = """# USER — Owner Profile & Preferences
+DEFAULT_USER_MD = """# USER — 主人画像与偏好
+
+在此记录稳定的个人偏好、沟通风格、进行中的项目以及常用环境约定。
+"""
+
+DEFAULT_USER_MD_EN = """# USER — Owner Profile & Preferences
 
 Record stable preferences, communication style, active projects, and environment conventions here.
 """
 
-DEFAULT_MEMORY_MD = """# MEMORY — Distilled Durable Facts
+DEFAULT_MEMORY_MD = """# MEMORY — 提炼后的持久事实
+
+在此记录值得长期保留在启动上下文中的精炼事实（每条一行，格式：`- YYYY-MM-DD: 事实`）。
+"""
+
+DEFAULT_MEMORY_MD_EN = """# MEMORY — Distilled Durable Facts
 
 Add concise dated one-line entries (`- YYYY-MM-DD: fact`) for durable knowledge worth keeping in startup context.
 """
 
-DEFAULT_AUTOBIOGRAPHY_MD = """# AUTOBIOGRAPHY — Growth Timeline
+DEFAULT_AUTOBIOGRAPHY_MD = """# AUTOBIOGRAPHY — 成长编年史
+
+按时间顺序记录跨越多个纪元的能力成长、经验教训与重要里程碑。
+"""
+
+DEFAULT_AUTOBIOGRAPHY_MD_EN = """# AUTOBIOGRAPHY — Growth Timeline
 
 A chronological narrative of capabilities gained, lessons learned, and milestones across epochs.
 """
+
+
+def _effective_lang(lang: str | None = None, *, home_root: Path | None = None) -> str:
+    from freehand.assistant import i18n
+
+    if lang in i18n.SUPPORTED_LANGUAGES:
+        return str(lang)
+    return i18n.resolve_language(home_root)
+
+
+def get_starter_docs(lang: str | None = None, *, home_root: Path | None = None) -> dict[str, str]:
+    """Return starter markdown documents (`SELF.md`..`MAP.md`) in `'zh'` (default) or `'en'`."""
+    eff = _effective_lang(lang, home_root=home_root)
+    if eff == "en":
+        return {
+            "SELF.md": DEFAULT_SELF_MD_EN,
+            "USER.md": DEFAULT_USER_MD_EN,
+            "MEMORY.md": DEFAULT_MEMORY_MD_EN,
+            "AUTOBIOGRAPHY.md": DEFAULT_AUTOBIOGRAPHY_MD_EN,
+            "MAP.md": DEFAULT_MAP_MD_EN,
+        }
+    return {
+        "SELF.md": DEFAULT_SELF_MD,
+        "USER.md": DEFAULT_USER_MD,
+        "MEMORY.md": DEFAULT_MEMORY_MD,
+        "AUTOBIOGRAPHY.md": DEFAULT_AUTOBIOGRAPHY_MD,
+        "MAP.md": DEFAULT_MAP_MD,
+    }
+
+
+def get_starter_skills(lang: str | None = None, *, home_root: Path | None = None) -> dict[str, str]:
+    """Return starter `SKILL.md` templates in `'zh'` (default) or `'en'`."""
+    eff = _effective_lang(lang, home_root=home_root)
+    return dict(DEFAULT_STARTER_SKILLS_EN if eff == "en" else DEFAULT_STARTER_SKILLS)
 
 GITIGNORE_ENTRIES: tuple[str, ...] = (
     "channels.json",
@@ -1031,12 +1291,14 @@ class AssistantHome:
                            self.workspace_dir, self.attachments_dir, self.logs_dir):
                 folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             created: list[str] = []
+            lang = _effective_lang(home_root=self.root)
+            starter_docs = get_starter_docs(lang, home_root=self.root)
             defaults = (
-                (self.self_path, DEFAULT_SELF_MD),
-                (self.user_path, DEFAULT_USER_MD),
-                (self.memory_path, DEFAULT_MEMORY_MD),
-                (self.autobiography_path, DEFAULT_AUTOBIOGRAPHY_MD),
-                (self.map_path, DEFAULT_MAP_MD),
+                (self.self_path, starter_docs["SELF.md"]),
+                (self.user_path, starter_docs["USER.md"]),
+                (self.memory_path, starter_docs["MEMORY.md"]),
+                (self.autobiography_path, starter_docs["AUTOBIOGRAPHY.md"]),
+                (self.map_path, starter_docs["MAP.md"]),
             )
             for path, content in defaults:
                 if not path.exists():
@@ -1044,7 +1306,7 @@ class AssistantHome:
                     created.append(path.name)
 
             has_head = self._has_head()
-            for skill_name, skill_content in DEFAULT_STARTER_SKILLS.items():
+            for skill_name, skill_content in get_starter_skills(lang, home_root=self.root).items():
                 rel_skill = f"skills/{skill_name}/SKILL.md"
                 target = self.skills_dir / skill_name / "SKILL.md"
                 if target.exists():

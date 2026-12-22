@@ -402,10 +402,10 @@ def test_home_init_setup_walkthrough_backup_and_doctor(tmp_path, monkeypatch, ca
     assert {s["name"] for s in scheds} >= {"idle-explore", "daily-reflection"}
     assert all(s["enabled"] for s in scheds)
     joined_logs = "\n".join(logs)
-    assert "Connectivity check passed" in joined_logs
+    assert ("Connectivity check passed" in joined_logs or "连通性测试通过" in joined_logs)
     assert "Web IDE: http://127.0.0.1:18790" in joined_logs
     assert "should-hide-tok" not in joined_logs
-    assert "Pairing hint:" in joined_logs and "telegram" in joined_logs
+    assert ("Pairing hint:" in joined_logs or "配对提示：" in joined_logs) and "telegram" in joined_logs
 
     # 3. Export -> `freehand setup --from-backup` restores cleanly and shows missing credentials checklist.
     (ray_full / "MEMORY.md").write_text("# MEMORY\n- 2026-12-20: backup-marker\n", encoding="utf-8")
@@ -424,7 +424,7 @@ def test_home_init_setup_walkthrough_backup_and_doctor(tmp_path, monkeypatch, ca
     assert res_b["ok"] is True and res_b["sections"]["home"]["action"] == "import"
     assert "backup-marker" in (ray_restored / "MEMORY.md").read_text(encoding="utf-8")
     restore_out = "\n".join(restore_logs)
-    assert "Missing credentials checklist:" in restore_out
+    assert ("Missing credentials checklist:" in restore_out or "待补齐的凭据清单：" in restore_out)
     assert "providers.json" in restore_out and "channels.json" in restore_out
 
     # 4. Top-level `freehand doctor --json` redacts emails, Hub tokens, and proxy passwords.
@@ -603,10 +603,11 @@ def test_install_sh_posix_wget_xdg_and_linux_capabilities(tmp_path):
     )
     assert wget_real.returncode == 0, wget_real.stderr
     assert "-qO- https://astral.sh/uv/install.sh" in wget_log.read_text(encoding="utf-8")
-    assert "Linux headless SSH" in wget_real.stdout
+    assert ("Linux headless SSH" in wget_real.stdout or "Linux 无头 SSH" in wget_real.stdout)
     assert "ssh -L 18790:127.0.0.1:18790" in wget_real.stdout
-    assert "Service: systemd" in wget_real.stdout
-    assert "no Chrome/Chromium detected" in wget_real.stdout
+    assert ("Service: systemd" in wget_real.stdout or "后台服务：" in wget_real.stdout)
+    assert "systemd" in wget_real.stdout
+    assert ("no Chrome/Chromium detected" in wget_real.stdout or "未检测到 Chrome/Chromium" in wget_real.stdout)
 
     # Neither curl nor wget exits 1 with crisp distro install hints.
     empty_home = tmp_path / "empty-home"
@@ -840,7 +841,7 @@ def test_linux_systemd_user_system_and_container_fallback(tmp_path, monkeypatch,
     assert setup_res["sections"]["daemon"]["fallback"] == "daemon"
     assert setup_res["sections"]["daemon"]["running"] is True
     joined_setup = "\n".join(setup_logs)
-    assert "Systemd unavailable" in joined_setup
+    assert ("Systemd unavailable" in joined_setup or "不支持 systemd" in joined_setup)
     assert "secret-t" not in joined_setup
 
 

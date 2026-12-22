@@ -167,7 +167,7 @@ def test_locale_priority_env_pref_posix_macos_linux_and_fallback(tmp_path, monke
     assert i18n.get_language_preference(absent) == "auto"
     assert not absent.exists()
 
-    # Linux /etc/locale.conf & /etc/default/locale & locale.getlocale() & final "en" fallback.
+    # Linux /etc/locale.conf & /etc/default/locale & locale.getlocale() & final "zh" fallback.
     _clear_locale_env(monkeypatch)
     monkeypatch.setattr(sys, "platform", "linux")
     loc_conf = tmp_path / "locale.conf"
@@ -187,6 +187,17 @@ def test_locale_priority_env_pref_posix_macos_linux_and_fallback(tmp_path, monke
     monkeypatch.setattr(i18n.locale, "getlocale", lambda: ("zh_TW", "UTF-8"))
     assert i18n.resolve_language(home) == "zh"
     monkeypatch.setattr(i18n.locale, "getlocale", lambda: ("C", "UTF-8"))
+    assert i18n.resolve_language(home) == "zh"
+    for generic in ("", "C", "POSIX", "C.UTF-8", "C.utf8", "UTF-8", "utf8"):
+        if generic:
+            monkeypatch.setenv("LANG", generic)
+        else:
+            monkeypatch.delenv("LANG", raising=False)
+        i18n.clear_system_language_cache()
+        assert i18n.resolve_language(home) == "zh"
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    assert i18n.resolve_language(home) == "en"
+    monkeypatch.setenv("RAY_LANG", "en")
     assert i18n.resolve_language(home) == "en"
 
 
@@ -445,9 +456,10 @@ def test_install_sh_bilingual_and_macos_apple_languages(tmp_path):
     assert "用法：install.sh [选项]" in _run_help({"LANG": "zh_CN.UTF-8"})
     assert "Usage: install.sh [options]" in _run_help({"LANG": "en_US.UTF-8"})
 
-    # Mock Darwin uname + defaults returning zh-Hans-CN vs en-US with LANG=C.UTF-8.
+    # Mock Darwin uname + defaults returning zh-Hans-CN vs en-US, and Linux with no locale file.
     mock_zh = tmp_path / "mock-zh"
     mock_en = tmp_path / "mock-en"
+    mock_linux = tmp_path / "mock-linux"
     for d, lang_out in ((mock_zh, '(\n    "zh-Hans-CN"\n)'), (mock_en, '(\n    "en-US"\n)')):
         d.mkdir()
         un = d / "uname"
@@ -456,11 +468,18 @@ def test_install_sh_bilingual_and_macos_apple_languages(tmp_path):
         df = d / "defaults"
         df.write_text(f"#!/bin/sh\nprintf '%s\\n' '{lang_out}'\n", encoding="utf-8")
         df.chmod(0o755)
+    mock_linux.mkdir()
+    lun = mock_linux / "uname"
+    lun.write_text("#!/bin/sh\necho Linux\n", encoding="utf-8")
+    lun.chmod(0o755)
 
     assert "用法：install.sh [选项]" in _run_help({"LANG": "C.UTF-8"}, path=f"{mock_zh}:/usr/bin:/bin")
     assert "Usage: install.sh [options]" in _run_help({"LANG": "C.UTF-8"}, path=f"{mock_en}:/usr/bin:/bin")
+    if not Path("/etc/locale.conf").exists() and not Path("/etc/default/locale").exists():
+        assert "用法：install.sh [选项]" in _run_help({"LANG": "C.UTF-8"}, path=f"{mock_linux}:/usr/bin:/bin")
+        assert "用法：install.sh [选项]" in _run_help({}, path=f"{mock_linux}:/usr/bin:/bin")
 
-    # Quickstart hints follow locale.
+    # Quickstart & capability hints follow locale (zh default on undetermined POSIX, en on explicit en).
     uv_bin = tmp_path / "uv-bin"
     uv_bin.mkdir()
     (uv_bin / "uv").write_text(f'#!/bin/sh\n[ "$1 $2" = "tool dir" ] && echo "{uv_bin}"\nexit 0\n', encoding="utf-8")
@@ -473,17 +492,205 @@ def test_install_sh_bilingual_and_macos_apple_languages(tmp_path):
         q_zh = subprocess.run(
             [sh_exe, str(INSTALL_SH), "--no-setup"],
             capture_output=True, text=True, check=False,
-            env={"HOME": str(fake_home), "PATH": f"{uv_bin}:{mock_zh}:/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "dumb"},
+            env={
+                "HOME": str(fake_home),
+                "PATH": f"{uv_bin}:{mock_zh}:/usr/bin:/bin",
+                "LANG": "C.UTF-8",
+                "TERM": "dumb",
+            },
         )
         assert q_zh.returncode == 0, q_zh.stderr
         assert "Ray（文鳐）已安装到" in q_zh.stdout and "快速开始" in q_zh.stdout
+        assert "宿主机能力检测：" in q_zh.stdout
         q_en = subprocess.run(
             [sh_exe, str(INSTALL_SH), "--no-setup"],
             capture_output=True, text=True, check=False,
-            env={"HOME": str(fake_home), "PATH": f"{uv_bin}:{mock_en}:/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "dumb"},
+            env={
+                "HOME": str(fake_home),
+                "PATH": f"{uv_bin}:{mock_en}:/usr/bin:/bin",
+                "LANG": "C.UTF-8",
+                "TERM": "dumb",
+            },
         )
         assert q_en.returncode == 0, q_en.stderr
         assert "Ray（文鳐）installed into" in q_en.stdout and "Quickstart" in q_en.stdout
+        assert "Host capabilities check:" in q_en.stdout
+        if not Path("/etc/locale.conf").exists() and not Path("/etc/default/locale").exists():
+            q_def = subprocess.run(
+                [sh_exe, str(INSTALL_SH), "--no-setup"],
+                capture_output=True, text=True, check=False,
+                env={
+                    "HOME": str(fake_home),
+                    "PATH": f"{uv_bin}:{mock_linux}:/usr/bin:/bin",
+                    "LANG": "C.UTF-8",
+                    "TERM": "dumb",
+                },
+            )
+            assert q_def.returncode == 0, q_def.stderr
+            assert "Ray（文鳐）已安装到" in q_def.stdout and "宿主机能力检测：" in q_def.stdout
+    install_txt = INSTALL_SH.read_text(encoding="utf-8")
+    assert "现在运行交互式配置向导吗？[Y/n]:" in install_txt
+    assert "Run interactive setup now? [Y/n]:" in install_txt
+
+
+def test_assistant_home_ensure_bilingual_starter_docs_and_skills(tmp_path, monkeypatch):
+    _clear_locale_env(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(i18n, "_LINUX_LOCALE_FILES", (tmp_path / "no1", tmp_path / "no2"))
+    monkeypatch.setattr(i18n.locale, "getlocale", lambda: ("C", "UTF-8"))
+    monkeypatch.setenv("LANG", "C.UTF-8")
+
+    zh_home = assistant_home.AssistantHome(tmp_path / "home-zh")
+    zh_home.ensure()
+    assert "你是 Ray（文鳐）" in zh_home.self_path.read_text(encoding="utf-8")
+    assert "主人画像与偏好" in zh_home.user_path.read_text(encoding="utf-8")
+    assert "提炼后的持久事实" in zh_home.memory_path.read_text(encoding="utf-8")
+    assert "成长编年史" in zh_home.autobiography_path.read_text(encoding="utf-8")
+    assert "统一心智地图" in zh_home.map_path.read_text(encoding="utf-8")
+    for sname in ("problem-solving", "browser-control", "desktop-control", "skill-learning", "self-config"):
+        content = (zh_home.skills_dir / sname / "SKILL.md").read_text(encoding="utf-8")
+        assert content == assistant_home.DEFAULT_STARTER_SKILLS[sname]
+        assert "name: " + sname in content
+        assert any("\u4e00" <= ch <= "\u9fff" for ch in content)
+
+    monkeypatch.setenv("RAY_LANG", "en")
+    en_home = assistant_home.AssistantHome(tmp_path / "home-en")
+    en_home.ensure()
+    assert "You are Ray" in en_home.self_path.read_text(encoding="utf-8")
+    assert "Owner Profile & Preferences" in en_home.user_path.read_text(encoding="utf-8")
+    assert "Distilled Durable Facts" in en_home.memory_path.read_text(encoding="utf-8")
+    assert "Growth Timeline" in en_home.autobiography_path.read_text(encoding="utf-8")
+    assert "Unified Mental Map" in en_home.map_path.read_text(encoding="utf-8")
+    for sname in ("problem-solving", "browser-control", "desktop-control", "skill-learning", "self-config"):
+        content = (en_home.skills_dir / sname / "SKILL.md").read_text(encoding="utf-8")
+        assert content == assistant_home.DEFAULT_STARTER_SKILLS_EN[sname]
+        assert content == assistant_home.get_starter_skills("en")[sname]
+
+    monkeypatch.delenv("RAY_LANG")
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    en_os_home = assistant_home.AssistantHome(tmp_path / "home-en-os")
+    en_os_home.ensure()
+    assert "You are Ray" in en_os_home.self_path.read_text(encoding="utf-8")
+    assert "Unified Mental Map" in en_os_home.map_path.read_text(encoding="utf-8")
+
+    assert assistant_home.get_starter_docs("zh")["SELF.md"] == assistant_home.DEFAULT_SELF_MD
+    assert assistant_home.get_starter_docs("en")["SELF.md"] == assistant_home.DEFAULT_SELF_MD_EN
+
+
+def test_setup_wizard_and_model_picker_bilingual(tmp_path, monkeypatch):
+    from freehand.assistant import auth_wizard
+
+    _clear_locale_env(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(i18n, "_LINUX_LOCALE_FILES", (tmp_path / "no1", tmp_path / "no2"))
+    monkeypatch.setattr(i18n.locale, "getlocale", lambda: ("C", "UTF-8"))
+    monkeypatch.setenv("LANG", "C.UTF-8")
+
+    fake_status = {
+        "ok": True,
+        "active_profile": "demo",
+        "providers": [{"id": "agy-sub", "badge": "✓", "active": True, "detail": "ok"}],
+    }
+    assert "认证状态（当前配置：demo）" in auth_wizard.format_auth_status(fake_status)
+    assert "Auth status (active profile: demo):" in auth_wizard.format_auth_status(fake_status, lang="en")
+
+    zh_prompts: list[str] = []
+    zh_logs: list[str] = []
+    zh_ans = iter(["n", "n", "n", "n"])
+    assert auth_wizard.run_setup_wizard(
+        home_root=tmp_path / "wiz-zh",
+        input_fn=lambda p: (zh_prompts.append(p), next(zh_ans))[1],
+        output_fn=zh_logs.append,
+    )["ok"] is True
+    assert "助手家目录已就绪：" in "\n".join(zh_logs)
+    assert any("现在配置模型 / 订阅吗？" in p for p in zh_prompts)
+    assert any("现在配置消息通道吗？" in p for p in zh_prompts)
+    assert any("启用主动生命心跳预设" in p for p in zh_prompts)
+    assert any("现在安装并启动 7x24 后台服务吗？" in p for p in zh_prompts)
+
+    zh_mp_logs: list[str] = []
+    zh_mp_prompts: list[str] = []
+    monkeypatch.setattr(
+        auth_wizard,
+        "get_auth_status",
+        lambda *_a, **_kw: {
+            "ok": True,
+            "active_profile": "",
+            "providers": [
+                {"id": "openai", "label": "OpenAI API", "kind": "api_key", "installed": True, "authenticated": False}
+            ],
+        },
+    )
+    zh_mp_ans = iter(["2", "1", "https://api.example.com/v1", "sk-test", "demo-model", "custom-zh"])
+    assert auth_wizard.run_model_picker(
+        home_root=tmp_path / "mp-zh",
+        input_fn=lambda p: (zh_mp_prompts.append(p), next(zh_mp_ans))[1],
+        secret_fn=lambda p: (zh_mp_prompts.append(p), next(zh_mp_ans))[1],
+        output_fn=zh_mp_logs.append,
+    )["ok"] is True
+    assert "选择模型服务商：" in "\n".join(zh_mp_logs)
+    assert any("请选择 [" in p for p in zh_mp_prompts)
+
+    monkeypatch.setenv("RAY_LANG", "en")
+    en_prompts: list[str] = []
+    en_logs: list[str] = []
+    en_ans = iter(["n", "n", "n", "n"])
+    assert auth_wizard.run_setup_wizard(
+        home_root=tmp_path / "wiz-en",
+        input_fn=lambda p: (en_prompts.append(p), next(en_ans))[1],
+        output_fn=en_logs.append,
+    )["ok"] is True
+    assert "Assistant home ready at" in "\n".join(en_logs)
+    assert any("Configure model / subscription now?" in p for p in en_prompts)
+    assert any("Configure a messaging channel now?" in p for p in en_prompts)
+
+    en_mp_logs: list[str] = []
+    en_mp_prompts: list[str] = []
+    en_mp_ans = iter(["2", "1", "https://api.example.com/v1", "sk-test", "demo-model", "custom-en"])
+    assert auth_wizard.run_model_picker(
+        home_root=tmp_path / "mp-en",
+        input_fn=lambda p: (en_mp_prompts.append(p), next(en_mp_ans))[1],
+        secret_fn=lambda p: (en_mp_prompts.append(p), next(en_mp_ans))[1],
+        output_fn=en_mp_logs.append,
+    )["ok"] is True
+    assert "Select provider:" in "\n".join(en_mp_logs)
+    assert any("Select [" in p for p in en_mp_prompts)
+
+
+def test_reflection_prompts_bilingual(tmp_path, monkeypatch):
+    from freehand.assistant import reflection
+
+    _clear_locale_env(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(i18n, "_LINUX_LOCALE_FILES", (tmp_path / "no1", tmp_path / "no2"))
+    monkeypatch.setattr(i18n.locale, "getlocale", lambda: ("C", "UTF-8"))
+    monkeypatch.setenv("LANG", "C.UTF-8")
+
+    home = assistant_home.AssistantHome(tmp_path / "ref-home")
+    ctx = {"date": "2026-12-22", "week": "2026-W52", "episodes": [], "workers": [], "journals": [], "ideas": []}
+
+    p_light_zh = reflection.build_reflection_prompt("light", home, ctx)
+    p_daily_zh = reflection.build_reflection_prompt("daily", home, ctx)
+    p_weekly_zh = reflection.build_reflection_prompt("weekly", home, ctx)
+    assert "# 轻度复盘 (2026-12-22)" in p_light_zh
+    assert "# 每日复盘 (2026-12-22)" in p_daily_zh
+    assert "# 每周复盘 (2026-W52，截至 2026-12-22)" in p_weekly_zh
+    for p in (p_light_zh, p_daily_zh):
+        assert "aliases:" in p and "supersedes: [[old-slug]]" in p and "（无）" in p
+
+    monkeypatch.setenv("RAY_LANG", "en")
+    p_light_en = reflection.build_reflection_prompt("light", home, ctx)
+    p_daily_en = reflection.build_reflection_prompt("daily", home, ctx)
+    p_weekly_en = reflection.build_reflection_prompt("weekly", home, ctx)
+    assert "# Light Reflection (2026-12-22)" in p_light_en
+    assert "# Daily Reflection (2026-12-22)" in p_daily_en
+    assert "# Weekly Reflection (2026-W52, ending 2026-12-22)" in p_weekly_en
+    for p in (p_light_en, p_daily_en):
+        assert "aliases:" in p and "supersedes: [[old-slug]]" in p and "(none)" in p
+
+    monkeypatch.delenv("RAY_LANG")
+    i18n.set_language_preference(home.root, "en")
+    assert "# Light Reflection" in reflection.build_reflection_prompt("light", home, ctx)
 
 
 def test_version_022_and_self_config_language_skill():

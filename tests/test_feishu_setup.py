@@ -444,8 +444,8 @@ def test_setup_wizard_feishu_qr_default_fallback_and_manual_choice(tmp_path, mon
     )
     assert res_full["ok"] is True
     full_out = "\n".join(logs_full)
-    assert "Owner already paired" in full_out
-    assert "Pairing hint:" not in full_out
+    assert ("Owner already paired" in full_out or "Owner 已自动配对" in full_out)
+    assert "Pairing hint:" not in full_out and "配对提示：" not in full_out
 
     # 3. QR failure smoothly prompts and falls back to manual entry.
     home_fb = tmp_path / "wiz-fb"

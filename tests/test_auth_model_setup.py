@@ -238,7 +238,7 @@ def test_setup_wizard_and_gateway_auth_model_providers_commands(tmp_path):
         )
         r_auth = local.submit({"text": "/auth", "chat_id": "dm-1", "sender_id": "owner-1"}, wait=True, timeout=10)
         auth_txt = r_auth["outbox"][-1]["text"]
-        assert "Auth status" in auth_txt and "agy-sub" in auth_txt and "@" not in auth_txt
+        assert ("Auth status" in auth_txt or "认证状态" in auth_txt) and "agy-sub" in auth_txt and "@" not in auth_txt
 
         r_prov = local.submit({"text": "/providers", "chat_id": "dm-1", "sender_id": "owner-1"}, wait=True, timeout=10)
         prov_txt = r_prov["outbox"][-1]["text"]

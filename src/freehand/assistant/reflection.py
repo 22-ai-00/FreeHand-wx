@@ -11,6 +11,7 @@ from typing import Any
 from freehand import session
 from freehand.assistant import budget as budget_mod
 from freehand.assistant import home as assistant_home
+from freehand.assistant import i18n
 from freehand.assistant import ideas as ideas_mod
 from freehand.runtime.agent import Agent
 
@@ -145,9 +146,9 @@ def _clip(text: str, limit: int = 400) -> str:
     return clean[: limit - 1].rstrip() + "…"
 
 
-def _format_episodes(episodes: list[dict[str, Any]]) -> str:
+def _format_episodes(episodes: list[dict[str, Any]], *, lang: str = "zh") -> str:
     if not episodes:
-        return "(none)"
+        return "（无）" if lang == "zh" else "(none)"
     blocks: list[str] = []
     for ep in episodes:
         lines = [f"- Episode #{ep['id']} (session={ep['session_id']}, ep{ep['epoch_id']}, t{ep['turn_index']})"]
@@ -161,9 +162,9 @@ def _format_episodes(episodes: list[dict[str, Any]]) -> str:
     return "\n".join(blocks)
 
 
-def _format_workers(workers: list[dict[str, Any]]) -> str:
+def _format_workers(workers: list[dict[str, Any]], *, lang: str = "zh") -> str:
     if not workers:
-        return "(none)"
+        return "（无）" if lang == "zh" else "(none)"
     lines: list[str] = []
     for w in workers:
         detail = _clip(w.get("result_summary") or w.get("error") or "", 260)
@@ -232,10 +233,86 @@ def _collect_context(tier: str, home: assistant_home.AssistantHome, state: dict[
     }
 
 
-def build_reflection_prompt(tier: str, home: assistant_home.AssistantHome, ctx: dict[str, Any]) -> str:
+def build_reflection_prompt(
+    tier: str,
+    home: assistant_home.AssistantHome,
+    ctx: dict[str, Any],
+    *,
+    lang: str | None = None,
+) -> str:
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else i18n.resolve_language(home.root)
     ideas_cli = assistant_home.ideas_cli_command()
     today = ctx["date"]
     journal_file = home.journal_dir / f"{today}.md"
+    if eff_lang == "zh":
+        common_footer = (
+            "可通过 bash 调用的工具：\n"
+            f"- 记录灵感：`{ideas_cli} add \"<标题>\" --body \"<详情>\" --tags tag1,tag2 --priority 3 "
+            f"--source reflect:{tier} --json`\n"
+            f"- 查看活跃灵感：`{ideas_cli} list --status active --json`\n"
+            f"- 关闭/清理灵感：`{ideas_cli} done <id>` 或 `{ideas_cli} dismiss <id>`\n\n"
+            "约束：\n"
+            "- 仅写入精炼且真正持久的事实（`- YYYY-MM-DD: 事实`）。\n"
+            "- 避免重复写入 MEMORY.md 或 USER.md 中已有的事实。\n"
+            "- 不要修改助手家目录之外的无关文件。"
+        )
+        if tier == "light":
+            return (
+                f"# 轻度复盘 ({today})\n\n"
+                f"回顾以下最新对话片段，并将持久洞察提炼写入 `{home.memory_path}` 或 `{home.user_path}`：\n"
+                f"- 更新 `{home.map_path}` 与 `{home.topics_dir}/<slug>.md`，对进行中/长期事项分类，"
+                "并用 `[[topic-slug]]` 维护跨主题逻辑关联。\n"
+                "- 新建或更新 `topics/<slug>.md` 时，补充精炼的 `aliases:`"
+                "（中英文及口语同义词，用于零向量模糊召回）。\n"
+                "- 当新结论替代旧主题时，添加 `supersedes: [[old-slug]]`，"
+                "使新结论覆盖过时记录。\n"
+                "- **总结、沉淀与模仿学习**：将主人的决策思路与已解决问题的可复用模式沉淀到 "
+                f"`MEMORY.md`、`topics/`、`{home.skills_dir}/` 或 `{home.bin_dir}/`。\n"
+                "- **跨主题创新**：关联相关主题发现改进机会或新工具，并通过 ideas CLI 将有价值的火花记入灵感池。\n\n"
+                "## 新增对话片段\n"
+                f"{_format_episodes(ctx['episodes'], lang='zh')}\n\n"
+                f"{common_footer}\n"
+            )
+        if tier == "daily":
+            return (
+                f"# 每日复盘 ({today})\n\n"
+                "将今日对话片段与后台 Worker 结果总结沉淀到：\n"
+                f"- 每日日志：`{journal_file}`\n"
+                f"- 持久事实（如有）：`{home.memory_path}`\n"
+                f"- 统一心智地图与关联：`{home.map_path}` 与 `{home.topics_dir}/<slug>.md`（`[[topic-slug]]`）\n"
+                "- 新建或更新 `topics/<slug>.md` 时，补充精炼的 `aliases:`"
+                "（中英文及口语同义词，用于零向量模糊召回）。\n"
+                "- 当新结论替代旧主题时，添加 `supersedes: [[old-slug]]`，"
+                "使新结论覆盖过时记录。\n"
+                f"- 成长里程碑（如有）：`{home.autobiography_path}`\n"
+                "提炼并模仿主人/项目中的高效工作流，沉淀为可复用的 `skills/` 或 `bin/` 助手脚本，"
+                "并将跨主题联想的新火花记入灵感池。\n\n"
+                "## 今日对话片段\n"
+                f"{_format_episodes(ctx['episodes'], lang='zh')}\n\n"
+                "## 今日已完成的后台 Worker\n"
+                f"{_format_workers(ctx['workers'], lang='zh')}\n\n"
+                f"{common_footer}\n"
+            )
+        journal_text = "\n\n".join(
+            f"### {j['date']} (`{j['path']}`)\n{j['content']}" for j in ctx["journals"]
+        ) or "（无）"
+        ideas_text = "\n".join(
+            f"- `{i['id']}` [p{i['priority']} {i['status']}] {i['title']}"
+            + (f" ({i['tags_text']})" if i.get("tags_text") else "")
+            for i in ctx["ideas"]
+        ) or "（无）"
+        return (
+            f"# 每周复盘 ({ctx['week']}，截至 {today})\n\n"
+            f"回顾过去 7 天的日志与待探索灵感。将持久规律沉淀进 `{home.memory_path}`，"
+            f"将重要成长记录补充进 `{home.autobiography_path}`，"
+            "并通过 ideas CLI（`done` 或 `dismiss`）清理过时灵感。\n\n"
+            "## 过去 7 天日志\n"
+            f"{journal_text}\n\n"
+            "## 活跃灵感\n"
+            f"{ideas_text}\n\n"
+            f"{common_footer}\n"
+        )
+
     common_footer = (
         "Tools available via bash:\n"
         f"- Record an idea: `{ideas_cli} add \"<title>\" --body \"<details>\" --tags tag1,tag2 --priority 3 "
@@ -264,7 +341,7 @@ def build_reflection_prompt(tier: str, home: assistant_home.AssistantHome, ctx: 
             "- **Cross-topic innovation**: connect linked topics to spot creative improvements or new tools, "
             "and log promising sparks in the idea pool via the ideas CLI.\n\n"
             "## New Episodes\n"
-            f"{_format_episodes(ctx['episodes'])}\n\n"
+            f"{_format_episodes(ctx['episodes'], lang='en')}\n\n"
             f"{common_footer}\n"
         )
 
@@ -283,9 +360,9 @@ def build_reflection_prompt(tier: str, home: assistant_home.AssistantHome, ctx: 
             "Distill and imitate effective owner/project workflows into reusable `skills/` or `bin/` helpers, "
             "and record creative cross-topic sparks in the idea pool.\n\n"
             "## Today's Episodes\n"
-            f"{_format_episodes(ctx['episodes'])}\n\n"
+            f"{_format_episodes(ctx['episodes'], lang='en')}\n\n"
             "## Today's Completed Workers\n"
-            f"{_format_workers(ctx['workers'])}\n\n"
+            f"{_format_workers(ctx['workers'], lang='en')}\n\n"
             f"{common_footer}\n"
         )
 
@@ -383,9 +460,14 @@ def run_reflection(
         gateway = getattr(hub, "gateway", None) if hub is not None else None
         if gateway is not None and acq.get("should_notify"):
             res = gateway.notify_owner(
-                f"Autonomous budget guard tripped: {acq['reason']}\n"
-                "Scheduled/reflection runs are paused for today. "
-                "Your direct chats and manual workers remain unrestricted."
+                i18n.tr(
+                    f"自主预算守卫已触发：{acq['reason']}\n"
+                    "今日定时与复盘任务已暂停；你的直接对话与手动启动的 Worker 不受限制。",
+                    f"Autonomous budget guard tripped: {acq['reason']}\n"
+                    "Scheduled/reflection runs are paused for today. "
+                    "Your direct chats and manual workers remain unrestricted.",
+                    home=home.root,
+                )
             )
             if res.get("delivered"):
                 budget_tracker.record_notice_target(

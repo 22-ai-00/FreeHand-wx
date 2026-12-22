@@ -158,7 +158,7 @@ detect_lang() {
         done
     fi
 
-    printf 'en\n'
+    printf 'zh\n'
 }
 
 RAY_UI_LANG="$(detect_lang)"
@@ -501,65 +501,126 @@ case ":$caller_path:" in
 esac
 
 echo
-echo "Host capabilities check:"
 os_name="$(uname -s 2>/dev/null || echo unknown)"
-if [ "$os_name" = "Darwin" ]; then
-    echo "  - Desktop: macOS GUI available"
-    echo "  - Service: macOS launchd available"
-elif [ "$os_name" = "Linux" ]; then
-    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then
-        echo "  - Desktop: Linux GUI (Wayland + X11)"
-    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
-        echo "  - Desktop: Linux GUI (Wayland)"
-    elif [ -n "${DISPLAY:-}" ]; then
-        echo "  - Desktop: Linux GUI (X11)"
-    elif [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ] || [ -n "${SSH_CLIENT:-}" ]; then
-        echo "  - Desktop: Linux headless SSH (auto --no-browser; Web IDE: ssh -L 18790:127.0.0.1:18790)"
-    else
-        echo "  - Desktop: Linux headless (no X11/Wayland display)"
-    fi
-    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-        uid_now="$(id -u 2>/dev/null || echo 1)"
-        if [ "$uid_now" = "0" ]; then
-            echo "  - Service: systemd system scope available (/etc/systemd/system)"
+if [ "$RAY_UI_LANG" = "zh" ]; then
+    echo "宿主机能力检测："
+    if [ "$os_name" = "Darwin" ]; then
+        echo "  - 桌面环境：macOS GUI 可用"
+        echo "  - 后台服务：macOS launchd 可用"
+    elif [ "$os_name" = "Linux" ]; then
+        if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then
+            echo "  - 桌面环境：Linux GUI（Wayland + X11）"
+        elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            echo "  - 桌面环境：Linux GUI（Wayland）"
+        elif [ -n "${DISPLAY:-}" ]; then
+            echo "  - 桌面环境：Linux GUI（X11）"
+        elif [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ] || [ -n "${SSH_CLIENT:-}" ]; then
+            echo "  - 桌面环境：Linux 无头 SSH（自动 --no-browser；Web IDE：ssh -L 18790:127.0.0.1:18790）"
         else
-            xdg_rt="${XDG_RUNTIME_DIR:-}"
-            if [ -z "$xdg_rt" ] && [ -d "/run/user/$uid_now" ]; then
-                xdg_rt="/run/user/$uid_now"
-            fi
-            if [ -n "$xdg_rt" ] && XDG_RUNTIME_DIR="$xdg_rt" systemctl --user show-environment >/dev/null 2>&1; then
-                cur_user="$(id -un 2>/dev/null || echo "${USER:-user}")"
-                echo "  - Service: systemd --user available (tip: loginctl enable-linger $cur_user)"
-            else
-                echo "  - Service: systemd detected, user bus unavailable (use --scope system or ray daemon start)"
-            fi
+            echo "  - 桌面环境：Linux 无头模式（无 X11/Wayland 桌面）"
         fi
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            uid_now="$(id -u 2>/dev/null || echo 1)"
+            if [ "$uid_now" = "0" ]; then
+                echo "  - 后台服务：systemd 系统级可用（/etc/systemd/system）"
+            else
+                xdg_rt="${XDG_RUNTIME_DIR:-}"
+                if [ -z "$xdg_rt" ] && [ -d "/run/user/$uid_now" ]; then
+                    xdg_rt="/run/user/$uid_now"
+                fi
+                if [ -n "$xdg_rt" ] && XDG_RUNTIME_DIR="$xdg_rt" systemctl --user show-environment >/dev/null 2>&1; then
+                    cur_user="$(id -un 2>/dev/null || echo "${USER:-user}")"
+                    echo "  - 后台服务：systemd --user 可用（提示：loginctl enable-linger $cur_user）"
+                else
+                    echo "  - 后台服务：检测到 systemd，但 user bus 不可用（请使用 --scope system 或 ray daemon start）"
+                fi
+            fi
+        else
+            echo "  - 后台服务：未启用 systemd（容器/WSL/无头环境 — 将自动回退为 ray daemon start）"
+        fi
+    elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        echo "  - 桌面环境：$os_name GUI 可用"
     else
-        echo "  - Service: systemd not active (container/WSL/headless — will fall back to ray daemon start)"
+        echo "  - 桌面环境：无头模式（$os_name）"
     fi
-elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    echo "  - Desktop: $os_name GUI available"
+    if command -v cua-driver >/dev/null 2>&1 || [ -x "$HOME/.local/bin/cua-driver" ]; then
+        echo "  - 桌面控制：已找到 cua-driver"
+    else
+        echo "  - 桌面控制：未安装 cua-driver（原生桌面 GUI 自动化可选项）"
+    fi
+    browser_note=""
+    if [ "$os_name" = "Darwin" ] && [ -d "/Applications/Google Chrome.app" ]; then
+        browser_note="已检测到 Chrome/Chromium"
+    elif command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1 \
+        || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
+        browser_note="已检测到 Chrome/Chromium"
+    else
+        browser_note="未检测到 Chrome/Chromium"
+    fi
+    if command -v npx >/dev/null 2>&1; then
+        browser_note="$browser_note；npx 已就绪（可通过以下命令添加 Playwright MCP：ray mcp add playwright --persistent -- npx -y @playwright/mcp@latest）"
+    fi
+    echo "  - 浏览器：$browser_note"
 else
-    echo "  - Desktop: headless ($os_name)"
+    echo "Host capabilities check:"
+    if [ "$os_name" = "Darwin" ]; then
+        echo "  - Desktop: macOS GUI available"
+        echo "  - Service: macOS launchd available"
+    elif [ "$os_name" = "Linux" ]; then
+        if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then
+            echo "  - Desktop: Linux GUI (Wayland + X11)"
+        elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            echo "  - Desktop: Linux GUI (Wayland)"
+        elif [ -n "${DISPLAY:-}" ]; then
+            echo "  - Desktop: Linux GUI (X11)"
+        elif [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ] || [ -n "${SSH_CLIENT:-}" ]; then
+            echo "  - Desktop: Linux headless SSH (auto --no-browser; Web IDE: ssh -L 18790:127.0.0.1:18790)"
+        else
+            echo "  - Desktop: Linux headless (no X11/Wayland display)"
+        fi
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            uid_now="$(id -u 2>/dev/null || echo 1)"
+            if [ "$uid_now" = "0" ]; then
+                echo "  - Service: systemd system scope available (/etc/systemd/system)"
+            else
+                xdg_rt="${XDG_RUNTIME_DIR:-}"
+                if [ -z "$xdg_rt" ] && [ -d "/run/user/$uid_now" ]; then
+                    xdg_rt="/run/user/$uid_now"
+                fi
+                if [ -n "$xdg_rt" ] && XDG_RUNTIME_DIR="$xdg_rt" systemctl --user show-environment >/dev/null 2>&1; then
+                    cur_user="$(id -un 2>/dev/null || echo "${USER:-user}")"
+                    echo "  - Service: systemd --user available (tip: loginctl enable-linger $cur_user)"
+                else
+                    echo "  - Service: systemd detected, user bus unavailable (use --scope system or ray daemon start)"
+                fi
+            fi
+        else
+            echo "  - Service: systemd not active (container/WSL/headless — will fall back to ray daemon start)"
+        fi
+    elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        echo "  - Desktop: $os_name GUI available"
+    else
+        echo "  - Desktop: headless ($os_name)"
+    fi
+    if command -v cua-driver >/dev/null 2>&1 || [ -x "$HOME/.local/bin/cua-driver" ]; then
+        echo "  - Desktop control: cua-driver found"
+    else
+        echo "  - Desktop control: cua-driver not installed (optional for native GUI automation)"
+    fi
+    browser_note=""
+    if [ "$os_name" = "Darwin" ] && [ -d "/Applications/Google Chrome.app" ]; then
+        browser_note="Chrome/Chromium found"
+    elif command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1 \
+        || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
+        browser_note="Chrome/Chromium found"
+    else
+        browser_note="no Chrome/Chromium detected"
+    fi
+    if command -v npx >/dev/null 2>&1; then
+        browser_note="$browser_note; npx ready (add Playwright MCP with: ray mcp add playwright --persistent -- npx -y @playwright/mcp@latest)"
+    fi
+    echo "  - Browser: $browser_note"
 fi
-if command -v cua-driver >/dev/null 2>&1 || [ -x "$HOME/.local/bin/cua-driver" ]; then
-    echo "  - Desktop control: cua-driver found"
-else
-    echo "  - Desktop control: cua-driver not installed (optional for native GUI automation)"
-fi
-browser_note=""
-if [ "$os_name" = "Darwin" ] && [ -d "/Applications/Google Chrome.app" ]; then
-    browser_note="Chrome/Chromium found"
-elif command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1 \
-    || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
-    browser_note="Chrome/Chromium found"
-else
-    browser_note="no Chrome/Chromium detected"
-fi
-if command -v npx >/dev/null 2>&1; then
-    browser_note="$browser_note; npx ready (add Playwright MCP with: ray mcp add playwright --persistent -- npx -y @playwright/mcp@latest)"
-fi
-echo "  - Browser: $browser_note"
 
 echo
 if [ "$RAY_UI_LANG" = "zh" ]; then
@@ -612,9 +673,9 @@ if [ "$NO_SETUP" -eq 0 ] && [ "$is_ci" -eq 0 ]; then
         elif [ "$UPGRADE" -eq 0 ] && [ "$has_tty" -eq 1 ]; then
             echo
             if [ "$RAY_UI_LANG" = "zh" ]; then
-                printf '现在启动交互式配置向导？[Y/n] ' >/dev/tty
+                printf '现在运行交互式配置向导吗？[Y/n]: ' >/dev/tty
             else
-                printf 'Run interactive setup now? [Y/n] ' >/dev/tty
+                printf 'Run interactive setup now? [Y/n]: ' >/dev/tty
             fi
             reply=""
             IFS= read -r reply </dev/tty || reply="n"

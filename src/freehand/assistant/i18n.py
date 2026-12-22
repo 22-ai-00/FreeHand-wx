@@ -8,7 +8,7 @@ Resolution priority:
    - On macOS: `~/Library/Preferences/.GlobalPreferences.plist` (`AppleLanguages`), with a cached
      `defaults read -g AppleLanguages` fallback when the plist cannot be read.
    - On Linux/other POSIX: `/etc/locale.conf` and `/etc/default/locale`, then `locale.getlocale()`.
-4. Final fallback: `"en"`.
+4. Final fallback: `"zh"`.
 """
 from __future__ import annotations
 
@@ -263,7 +263,7 @@ def detect_system_language() -> str:
         linux_lang = _detect_linux_language()
         if linux_lang is not None:
             return linux_lang
-    return "en"
+    return "zh"
 
 
 def active_env_override() -> tuple[str, str] | None:

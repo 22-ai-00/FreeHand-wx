@@ -25,11 +25,19 @@ def test_bootstrap_ethos_map_topics_and_four_starter_skills(tmp_path):
     res = home.bootstrap()
     assert res["git_initialized"] is True
 
+    from freehand.assistant import i18n
+
     self_text = home.self_path.read_text(encoding="utf-8")
-    assert "清晰理解目标" in self_text
-    assert "人类可行性第一性原理" in self_text
-    assert "总结、沉淀、模仿学习与创新" in self_text
-    assert "诚实与证据优先" in self_text
+    if i18n.is_zh(home.root):
+        assert "清晰理解目标" in self_text
+        assert "人类可行性第一性原理" in self_text
+        assert "总结、沉淀、模仿学习与创新" in self_text
+        assert "诚实与证据优先" in self_text
+    else:
+        assert "Clarify the Goal" in self_text
+        assert "Human-Feasibility First Principle" in self_text
+        assert "Summarize, Distill, Imitate & Innovate" in self_text
+        assert "Honesty & Evidence First" in self_text
 
     assert home.map_path.is_file()
     assert "[[topic-slug]]" in home.map_path.read_text(encoding="utf-8")

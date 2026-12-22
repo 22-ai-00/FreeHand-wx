@@ -89,7 +89,7 @@
 
 ## 快速安装
 
-支持平台：**macOS、Linux 与 Windows x64（Preview，含 WSL2）**（已同步上游 `microsoft/FreeHand` `e8dfbed` 基础修复与原生 Windows Preview 兼容）。
+支持平台：**macOS、Linux 与 Windows x64（Preview，含 WSL2）**（已同步上游 `microsoft/FreeHand` `0.1.6` / `e8dfbed` 基础修复；原生 Windows Preview 需 `Git for Windows` 并使用 `install.ps1` 安装，详见 [docs/windows.md](docs/windows.md)）。
 
 ```bash
 # macOS / Linux 全新一键安装（curl，推荐）
