@@ -1986,6 +1986,14 @@ def run_setup_wizard(
                         )
                     )
                     out_fn(t(f"手动启用命令：{svc_res.get('hint', '')}", f"Manual enable: {svc_res.get('hint', '')}"))
+                if svc_res.get("autostart") == "startup":
+                    out_fn(
+                        t(
+                            f"任务计划不可用，已写入启动文件夹静默脚本：{svc_res.get('startup_path', '')}",
+                            f"Task Scheduler unavailable; copied silent launcher to Startup: "
+                            f"{svc_res.get('startup_path', '')}",
+                        )
+                    )
                 if svc_res.get("linger_enabled") is True:
                     out_fn(
                         t(

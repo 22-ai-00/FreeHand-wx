@@ -225,12 +225,14 @@ def test_powershell_install_adds_tool_bin_to_this_session_only():
     function git {}
     function uv {
         if (($args -join ' ') -eq 'tool dir --bin') { return 'C:/Freehand Tools' }
-        if ($args.Count -ne 6 -or $args[5] -ne $source -or $args[2] -ne '--reinstall') {
-            throw 'Incorrect installation source'
+        if (($args -join ' ') -eq 'tool update-shell') { return }
+        if ($args.Count -ne 6 -or $args[2] -ne '--force' -or $args[3] -ne '--python' -or
+            $args[4] -ne '>=3.11' -or $args[5] -ne "$source[all]") {
+            throw "Incorrect installation args: $($args -join ' ')"
         }
     }
-    & $env:TEST_INSTALLER
-    & $env:TEST_INSTALLER
+    & $env:TEST_INSTALLER -NoSetup
+    & $env:TEST_INSTALLER -NoSetup
     if ($env:Path -ne 'C:\Freehand Tools;C:\Existing') { throw 'Expected the new directory exactly once' }
     '''
     subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', command], check=True,

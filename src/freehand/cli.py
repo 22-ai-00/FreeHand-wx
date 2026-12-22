@@ -1350,6 +1350,13 @@ def cmd_gateway(args: argparse.Namespace) -> int:
                 print(f"Skipped start ({res['skipped_start']}).\nEnable with:\n  {res['hint']}")
             else:
                 print(f"Enable with:\n  {res['hint']}")
+            if res.get("autostart") == "startup":
+                print(
+                    f"Task Scheduler unavailable ({res.get('schtasks_error', '')}); "
+                    f"copied silent launcher to Startup folder: {res.get('startup_path', '')}"
+                )
+            elif res.get("autostart") == "schtasks":
+                print(f"Registered Windows logon task '{res.get('task', '')}' (admin-free, silent).")
             if res.get("linger_enabled") is True:
                 print("Linux boot persistence enabled (loginctl enable-linger succeeded).")
             elif res.get("linger_tip"):
@@ -1359,6 +1366,10 @@ def cmd_gateway(args: argparse.Namespace) -> int:
         if target == "macos":
             print(gw_service.render_launchd_plist(
                 label=args.label or gw_service.DEFAULT_LAUNCHD_LABEL, port=args.port
+            ), end="")
+        elif target == "windows":
+            print(gw_service.render_windows_launcher(
+                label=args.label or gw_service.DEFAULT_WINDOWS_TASK_NAME, port=args.port
             ), end="")
         else:
             print(gw_service.render_systemd_unit(
@@ -2944,7 +2955,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     file_perms: dict[str, dict[str, Any]] = {}
     for fname in ("auth.json", "web.json"):
         fp = home / fname
-        if fp.exists() and sys.platform != "win32":   # Unix mode bits do not describe Windows access lists.
+        if not fp.exists():
+            continue
+        if sys.platform == "win32":   # Unix mode bits do not describe Windows access lists.
+            file_perms[fname] = {"mode": "ntfs_user_profile", "ntfs_user_profile": True, "secure_0600": True}
+            row(True, fname, "ntfs_user_profile")
+        else:
             mode = stat.S_IMODE(fp.stat().st_mode)
             safe = (mode & 0o077) == 0
             file_perms[fname] = {"mode": oct(mode), "secure_0600": safe}
@@ -3634,9 +3650,22 @@ def main(argv: list[str] | None = None) -> int:
     gp.add_argument("--sender-id", default="local-owner")
     gp.add_argument("--group", action="store_true")
     gp.add_argument("--timeout", type=float, default=120.0)
-    gp = g.add_parser("service-config", help=t("生成或安装 launchd (macOS) / systemd (Linux) 自启服务",
-                                               "render or install launchd (macOS) or systemd (Linux) config"))
-    gp.add_argument("--platform", default="auto", choices=["auto", "macos", "linux"])
+    gp = g.add_parser(
+        "service-config",
+        help=t(
+            "生成或安装 launchd (macOS) / systemd (Linux) / 任务计划 (Windows) 自启服务",
+            "render or install launchd (macOS), systemd (Linux), or Task Scheduler (Windows) config",
+        ),
+    )
+    gp.add_argument(
+        "--platform",
+        default="auto",
+        choices=["auto", "macos", "linux", "windows"],
+        help=t(
+            "目标平台：auto（自动识别）、macos、linux 或 windows",
+            "target platform: auto (detect), macos, linux, or windows",
+        ),
+    )
     gp.add_argument(
         "--scope",
         default="auto",
@@ -3649,8 +3678,8 @@ def main(argv: list[str] | None = None) -> int:
     gp.add_argument(
         "--no-start",
         action="store_true",
-        help=t("仅写入或删除服务文件，不调用 launchctl/systemctl",
-               "write/remove unit file without invoking launchctl/systemctl"),
+        help=t("仅写入或删除服务文件，不调用 launchctl/systemctl/schtasks",
+               "write/remove unit or launcher file without invoking launchctl/systemctl/schtasks"),
     )
     gp.add_argument("--port", type=int, default=None)
     gp.add_argument("--label", default="")

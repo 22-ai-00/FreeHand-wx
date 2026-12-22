@@ -7,11 +7,13 @@ Resolution priority:
    - Explicit non-generic POSIX env vars (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`).
    - On macOS: `~/Library/Preferences/.GlobalPreferences.plist` (`AppleLanguages`), with a cached
      `defaults read -g AppleLanguages` fallback when the plist cannot be read.
+   - On Windows: `ctypes.windll.kernel32.GetUserDefaultUILanguage()` mapped via `locale.windows_locale`.
    - On Linux/other POSIX: `/etc/locale.conf` and `/etc/default/locale`, then `locale.getlocale()`.
 4. Final fallback: `"zh"`.
 """
 from __future__ import annotations
 
+import ctypes
 import locale
 import os
 import plistlib
@@ -250,8 +252,28 @@ def _detect_posix_env_language() -> str | None:
     return None
 
 
+def _detect_windows_language() -> str | None:
+    """Detect Windows UI language via `GetUserDefaultUILanguage()` (`en*` -> `'en'`, else `'zh'`)."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    try:
+        lang_id = int(windll.kernel32.GetUserDefaultUILanguage())
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+    loc_name = locale.windows_locale.get(lang_id)
+    if not loc_name:
+        return "zh"
+    low = str(loc_name).strip().lower()
+    if low == "en" or low.startswith(("en_", "en-")):
+        return "en"
+    if low == "zh" or low.startswith(("zh_", "zh-")):
+        return "zh"
+    return "zh"
+
+
 def detect_system_language() -> str:
-    """Detect OS UI language (`'zh'` or `'en'`), handling `C.UTF-8` shells and macOS launchd."""
+    """Detect OS UI language (`'zh'` or `'en'`), handling `C.UTF-8` shells, launchd, and Windows UI culture."""
     posix_lang = _detect_posix_env_language()
     if posix_lang is not None:
         return posix_lang
@@ -259,6 +281,8 @@ def detect_system_language() -> str:
         mac_lang = _detect_macos_language()
         if mac_lang is not None:
             return mac_lang
+    elif sys.platform == "win32":
+        return _detect_windows_language() or "zh"
     else:
         linux_lang = _detect_linux_language()
         if linux_lang is not None:

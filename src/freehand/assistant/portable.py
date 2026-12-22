@@ -16,6 +16,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -430,6 +431,9 @@ def doctor_home(*, home_root: Path | None = None) -> dict[str, Any]:
     for cname in SECRET_CONFIG_FILES:
         cpath = root / cname
         if not cpath.is_file():
+            continue
+        if sys.platform == "win32":
+            config_perms[cname] = {"mode": "ntfs_user_profile", "ntfs_user_profile": True, "secure_0600": True}
             continue
         mode = stat.S_IMODE(cpath.stat().st_mode)
         secure = (mode & 0o077) == 0

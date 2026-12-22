@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import session
+from freehand.runtime import osutil
 
 DEFAULT_ASSISTANT_NAME = "Ray"
 CANONICAL_TITLE = f"主生命流 · {DEFAULT_ASSISTANT_NAME}"
@@ -652,30 +653,56 @@ def topics_dir() -> Path:
 
 
 def probe_host_capabilities(home_root: Path | None = None) -> dict[str, Any]:
-    """Strictly read-only probe of OS GUI, desktop control, browser automation, and host tools."""
+    """Strictly read-only probe of OS GUI, desktop control, browser automation, shells, and host tools."""
     root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
     system = platform.system()
-    if system == "Darwin":
+    is_windows = (sys.platform == "win32") or (system == "Windows")
+    if is_windows:
+        desktop_gui = not bool(os.environ.get("FREEHAND_HEADLESS"))
+        if os.environ.get("SSH_CONNECTION") and not os.environ.get("SESSIONNAME"):
+            desktop_gui = False
+        win_rel = platform.release() if system == "Windows" else ""
+        os_label = f"Windows {win_rel}".strip() if win_rel else "Windows"
+        service_manager = "Task Scheduler / Startup"
+    elif system == "Darwin":
         desktop_gui = not bool(os.environ.get("FREEHAND_HEADLESS"))
         os_label = f"macOS {platform.mac_ver()[0]}".strip()
         if os.environ.get("SSH_CONNECTION") and not os.environ.get("TERM_PROGRAM"):
             desktop_gui = False
+        service_manager = "launchd"
     elif system == "Linux":
         desktop_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
         os_label = "Linux"
+        service_manager = "systemd" if Path("/run/systemd/system").is_dir() else "daemon"
     else:
         desktop_gui = False
         os_label = system or sys.platform
+        service_manager = "daemon"
 
     cua_candidates = (
         shutil.which("cua-driver"),
+        shutil.which("cua-driver.exe") if is_windows else None,
+        str(Path.home() / ".local" / "bin" / ("cua-driver.exe" if is_windows else "cua-driver")),
         str(Path.home() / ".local" / "bin" / "cua-driver"),
+        str(root / "bin" / ("cua-driver.exe" if is_windows else "cua-driver")),
         str(root / "bin" / "cua-driver"),
     )
     cua_path = next((p for p in cua_candidates if p and Path(p).is_file() and os.access(p, os.X_OK)), "")
 
     browsers: list[str] = []
-    if system == "Darwin":
+    if is_windows:
+        for env_key in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            base_dir = os.environ.get(env_key, "").strip()
+            if not base_dir:
+                continue
+            for label, rel_exe in (
+                ("Chrome", "Google/Chrome/Application/chrome.exe"),
+                ("Edge", "Microsoft/Edge/Application/msedge.exe"),
+                ("Brave", "BraveSoftware/Brave-Browser/Application/brave.exe"),
+            ):
+                if (Path(base_dir) / rel_exe).is_file() and label not in browsers:
+                    browsers.append(label)
+    elif system == "Darwin":
         for label, app_path in (
             ("Chrome", "/Applications/Google Chrome.app"),
             ("Chromium", "/Applications/Chromium.app"),
@@ -686,10 +713,12 @@ def probe_host_capabilities(home_root: Path | None = None) -> dict[str, Any]:
                 browsers.append(label)
     for label, binary in (
         ("Chrome", "google-chrome"),
+        ("Chrome", "chrome"),
         ("Chromium", "chromium"),
         ("Chromium", "chromium-browser"),
         ("Brave", "brave-browser"),
         ("Edge", "microsoft-edge"),
+        ("Edge", "msedge"),
     ):
         if shutil.which(binary) and label not in browsers:
             browsers.append(label)
@@ -712,10 +741,29 @@ def probe_host_capabilities(home_root: Path | None = None) -> dict[str, Any]:
                 if any(m in blob for m in markers):
                     browser_mcp.append(str(name))
 
-    tools = [name for name in ("uv", "git", "gh", "node", "npm", "brew") if shutil.which(name)]
+    shells: list[str] = []
+    if is_windows:
+        if osutil.find_bash():
+            shells.append("Git Bash")
+        if shutil.which("pwsh") or shutil.which("powershell"):
+            shells.append("PowerShell")
+    else:
+        if shutil.which("bash"):
+            shells.append("bash")
+        if shutil.which("sh") and "bash" not in shells:
+            shells.append("sh")
+
+    tool_names = (
+        ("uv", "git", "gh", "node", "npm", "pwsh", "powershell", "winget")
+        if is_windows
+        else ("uv", "git", "gh", "node", "npm", "brew")
+    )
+    tools = [name for name in tool_names if shutil.which(name)]
     return {
         "os": os_label,
         "desktop_gui": desktop_gui,
+        "service": service_manager,
+        "shells": shells,
         "cua_driver": cua_path,
         "browsers": browsers,
         "npx": npx_ok,
@@ -729,6 +777,11 @@ def format_host_capabilities(caps: dict[str, Any] | None = None) -> str:
     """Format host capabilities probe as 4 compact bullet lines for startup context."""
     info = caps if caps is not None else probe_host_capabilities()
     gui_desc = "GUI available" if info.get("desktop_gui") else "headless"
+    extra_os: list[str] = [gui_desc]
+    if info.get("service"):
+        extra_os.append(f"service={info['service']}")
+    if info.get("shells"):
+        extra_os.append(f"shells={', '.join(info['shells'])}")
     cua = info.get("cua_driver")
     cua_desc = f"`{cua}`" if cua else "not installed"
     browsers = info.get("browsers") or []
@@ -742,7 +795,7 @@ def format_host_capabilities(caps: dict[str, Any] | None = None) -> str:
     tools_desc = ", ".join(info.get("tools") or ()) or "none detected"
     return "\n".join([
         "Host capabilities (observed read-only at start):",
-        f"- OS & Desktop: {info.get('os')} ({gui_desc})",
+        f"- OS & Desktop: {info.get('os')} ({'; '.join(extra_os)})",
         f"- Desktop Control: cua-driver {cua_desc}",
         f"- Browser Automation: {'; '.join(browser_parts)}",
         f"- Host Tools: {tools_desc}",
@@ -809,12 +862,18 @@ def ensure_bin_on_path(bin_path: Path | None = None) -> Path:
 
 def _cli_command(subcommand: str) -> str:
     """Return an absolute command for this FreeHand installation's subcommand, safe under `bash -lc`."""
+    def _q(path_str: str) -> str:
+        return shlex.quote(path_str.replace("\\", "/") if sys.platform == "win32" else path_str)
+
     if getattr(sys, "frozen", False):
-        return f"{shlex.quote(sys.executable)} {subcommand}"
-    sibling = Path(sys.executable).resolve().parent / "freehand"
-    if sibling.is_file() and os.access(sibling, os.X_OK):
-        return f"{shlex.quote(str(sibling))} {subcommand}"
-    return f"{shlex.quote(sys.executable)} -m freehand {subcommand}"
+        return f"{_q(sys.executable)} {subcommand}"
+    parent = Path(sys.executable).resolve().parent
+    names = ("ray.exe", "freehand.exe", "freehand") if sys.platform == "win32" else ("freehand",)
+    for name in names:
+        sibling = parent / name
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return f"{_q(str(sibling))} {subcommand}"
+    return f"{_q(sys.executable)} -m freehand {subcommand}"
 
 
 def memory_cli_command() -> str:
@@ -872,7 +931,7 @@ def atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        osutil.replace(tmp, path)
         with contextlib.suppress(OSError):
             os.chmod(path, mode)
     except Exception:

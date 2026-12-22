@@ -6,8 +6,8 @@
 #   wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 #
 # Install a pinned release tag or upgrade cleanly (never touches ~/.ray-fh):
-#   curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.0
-#   curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
+#   curl -fsSL https://github.com/22-ai-00/ray/releases/latest/download/install.sh | sh -s -- --version v0.2.6
+#   curl -fsSL https://github.com/22-ai-00/ray/releases/latest/download/install.sh | sh -s -- --upgrade
 #
 # Local checkout:
 #   ./install.sh                  # installs with all channel extras ([all]: lark-oapi + websockets) by default
@@ -530,7 +530,7 @@ if [ "$RAY_UI_LANG" = "zh" ]; then
                 fi
                 if [ -n "$xdg_rt" ] && XDG_RUNTIME_DIR="$xdg_rt" systemctl --user show-environment >/dev/null 2>&1; then
                     cur_user="$(id -un 2>/dev/null || echo "${USER:-user}")"
-                    echo "  - 后台服务：systemd --user 可用（提示：loginctl enable-linger $cur_user）"
+                    echo "  - 后台服务：systemd --user 可用（提示：loginctl enable-linger ${cur_user}）"
                 else
                     echo "  - 后台服务：检测到 systemd，但 user bus 不可用（请使用 --scope system 或 ray daemon start）"
                 fi
@@ -541,7 +541,7 @@ if [ "$RAY_UI_LANG" = "zh" ]; then
     elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
         echo "  - 桌面环境：$os_name GUI 可用"
     else
-        echo "  - 桌面环境：无头模式（$os_name）"
+        echo "  - 桌面环境：无头模式（${os_name}）"
     fi
     if command -v cua-driver >/dev/null 2>&1 || [ -x "$HOME/.local/bin/cua-driver" ]; then
         echo "  - 桌面控制：已找到 cua-driver"
@@ -558,7 +558,7 @@ if [ "$RAY_UI_LANG" = "zh" ]; then
         browser_note="未检测到 Chrome/Chromium"
     fi
     if command -v npx >/dev/null 2>&1; then
-        browser_note="$browser_note；npx 已就绪（可通过以下命令添加 Playwright MCP：ray mcp add playwright --persistent -- npx -y @playwright/mcp@latest）"
+        browser_note="${browser_note}；npx 已就绪（可通过以下命令添加 Playwright MCP：ray mcp add playwright --persistent -- npx -y @playwright/mcp@latest）"
     fi
     echo "  - 浏览器：$browser_note"
 else

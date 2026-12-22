@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import json
 import os
 import shutil
@@ -24,7 +25,7 @@ from typing import Any
 
 from freehand import net
 from freehand.assistant import home as assistant_home
-from freehand.runtime import auth
+from freehand.runtime import auth, osutil
 
 DEFAULT_HEALTH_TIMEOUT_S = 30.0
 DEFAULT_STABILITY_S = 1.5
@@ -168,6 +169,22 @@ def _notify_via_hub(text: str) -> bool:
 def _pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
+    if sys.platform == "win32":
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            try:
+                k32 = windll.kernel32
+                handle = k32.OpenProcess(0x1000, False, int(pid))
+                if not handle:
+                    return False
+                try:
+                    code = ctypes.c_ulong(0)
+                    ok = bool(k32.GetExitCodeProcess(handle, ctypes.byref(code)))
+                    return ok and code.value == 259
+                finally:
+                    k32.CloseHandle(handle)
+            except (OSError, AttributeError, ValueError):
+                pass
     try:
         os.kill(pid, 0)
         return True
@@ -190,14 +207,32 @@ def _stop_daemon(state: dict[str, Any], proc: subprocess.Popen[Any] | None = Non
             break
         time.sleep(0.1)
     if pid and pid != os.getpid() and _pid_alive(pid):
-        with contextlib.suppress(OSError):
-            os.killpg(pid, signal.SIGTERM)
-        time.sleep(0.5)
-    if pid and pid != os.getpid() and _pid_alive(pid):
-        with contextlib.suppress(OSError):
-            os.killpg(pid, signal.SIGKILL)
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGKILL)
+        if sys.platform == "win32":
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    timeout=10.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    check=False,
+                )
+            if proc is not None and proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+        else:
+            if hasattr(os, "killpg"):
+                with contextlib.suppress(OSError):
+                    os.killpg(pid, signal.SIGTERM)
+                time.sleep(0.5)
+            if _pid_alive(pid):
+                sig_kill = getattr(signal, "SIGKILL", signal.SIGTERM)
+                if hasattr(os, "killpg"):
+                    with contextlib.suppress(OSError):
+                        os.killpg(pid, sig_kill)
+                with contextlib.suppress(OSError):
+                    os.kill(pid, sig_kill)
     if proc is not None:
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=2.0)
@@ -242,14 +277,13 @@ def _spawn_daemon(
     cmd = [sys.executable, "-m", "freehand", "web", "--daemon", *extra_args]
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(log_fd, "ab") as log_fh:
-        return subprocess.Popen(
+        return osutil.popen_detached(
             cmd,
             cwd=str(repo_path),
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=log_fh,
             env=env,
-            start_new_session=True,
         )
 
 
@@ -322,10 +356,13 @@ def probe_health(
                     env["PYTHONPATH"] = f"{repo_path / 'src'}{os.pathsep}{existing}" if existing else str(
                         repo_path / "src"
                     )
-                shell = shutil.which("bash") or shutil.which("sh") or "bash"
+                shell = osutil.find_bash()
+                if shell is None:
+                    return False, f"health_cmd failed: {osutil.NO_BASH}", last_health
+                osutil.bash_env(env)
                 try:
                     hc = subprocess.run(
-                        [shell, "-lc", health_cmd],
+                        osutil.bash_argv(shell, health_cmd, env, login=True),
                         cwd=cwd,
                         env=env,
                         capture_output=True,

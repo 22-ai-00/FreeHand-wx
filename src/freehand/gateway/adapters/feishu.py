@@ -15,7 +15,6 @@ import mimetypes
 import os
 import re
 import secrets
-import shlex
 import subprocess
 import threading
 import time
@@ -32,6 +31,7 @@ from freehand.gateway.base import ReconnectLoop
 from freehand.gateway.chunking import _update_fence, chunk_markdown, detect_table_end, split_table_row
 from freehand.gateway.security import resolve_secret
 from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
+from freehand.runtime import osutil
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +97,7 @@ def transcribe_audio_file(
     if not template:
         return ""
     try:
-        tokens = shlex.split(template)
+        tokens = osutil.split_command(template)
     except ValueError:
         return ""
     if not tokens:
@@ -107,6 +107,7 @@ def transcribe_audio_file(
         argv = [tok.replace("{path}", path_str) for tok in tokens]
     else:
         argv = [*tokens, path_str]
+    argv = osutil.resolve_command(argv)
     try:
         proc = subprocess.run(
             argv,

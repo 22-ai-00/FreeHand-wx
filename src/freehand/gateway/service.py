@@ -1,8 +1,9 @@
-"""Turnkey service configuration generators and activators for macOS launchd and Linux systemd."""
+"""Turnkey service configuration generators and activators for launchd, systemd, and Windows Task Scheduler."""
 from __future__ import annotations
 
 import getpass
 import inspect
+import ntpath
 import os
 import plistlib
 import re
@@ -19,9 +20,12 @@ from freehand.runtime import auth, pylaunch
 
 DEFAULT_LAUNCHD_LABEL = "com.freehand.gateway"
 DEFAULT_SYSTEMD_NAME = "freehand-gateway"
+DEFAULT_WINDOWS_TASK_NAME = "RayGateway"
 _SYSTEMD_RUN_DIR = Path("/run/systemd/system")
 _SYSTEMD_SYSTEM_DIR = Path("/etc/systemd/system")
 _RUN_USER_DIR = Path("/run/user")
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_TASK_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 _BLOCKED_ENV_NAMES = frozenset({
     "ALL_PROXY",
@@ -147,15 +151,58 @@ def _default_systemd_argv(port: int | None = None) -> list[str]:
     return base
 
 
-def _is_ephemeral_path(entry: str) -> bool:
+def _normalize_windows_task_name(label: str = "") -> str:
+    raw = str(label or "").strip() or DEFAULT_WINDOWS_TASK_NAME
+    cleaned = _WIN_TASK_RE.sub("-", raw).strip("-._")
+    return cleaned or DEFAULT_WINDOWS_TASK_NAME
+
+
+def _windows_launcher_filename(task_name: str) -> str:
+    if task_name == DEFAULT_WINDOWS_TASK_NAME:
+        return "ray-gateway-launcher.vbs"
+    return f"{task_name.lower()}-launcher.vbs"
+
+
+def _windows_startup_filename(task_name: str) -> str:
+    if task_name == DEFAULT_WINDOWS_TASK_NAME:
+        return "ray-gateway.vbs"
+    return f"{task_name.lower()}.vbs"
+
+
+def _windows_startup_vbs_path(label: str = "") -> Path:
+    task_name = _normalize_windows_task_name(label)
+    appdata = os.environ.get("APPDATA", "").strip()
+    base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+    return (
+        base
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs"
+        / "Startup"
+        / _windows_startup_filename(task_name)
+    )
+
+
+def _is_ephemeral_path(entry: str, *, windows: bool = False) -> bool:
     raw = str(entry or "").strip()
-    if not raw or not os.path.isabs(raw):
+    if not raw:
         return True
-    norm = os.path.normpath(raw)
-    low = norm.lower()
+    is_win_abs = bool(_WIN_ABS_RE.match(raw) or raw.startswith("\\\\"))
+    if windows:
+        if not (is_win_abs or os.path.isabs(raw)):
+            return True
+    elif not os.path.isabs(raw):
+        return True
+    norm = ntpath.normpath(raw) if (windows and is_win_abs) else os.path.normpath(raw)
+    low = norm.replace("\\", "/").lower()
     for prefix in _EPHEMERAL_PREFIXES:
         if low == prefix or low.startswith(prefix + "/"):
             return True
+    if windows:
+        for marker in ("/appdata/local/temp", "/windows/temp"):
+            if low.endswith(marker) or (marker + "/") in low:
+                return True
     if "/agy-sessions" in low or "orca.app" in low:
         return True
     if "pytest-of-" in low or "fh-install-e2e" in low:
@@ -200,30 +247,46 @@ def build_service_path(
     platform: str | None = None,
 ) -> str:
     """Build a deterministic, deduplicated PATH excluding ephemeral, session, temp, and .venv directories."""
+    is_win = platform == "windows"
     raw_candidates: list[str] = []
     if tool_bin_dir is not None:
         raw_candidates.append(str(tool_bin_dir))
     else:
         raw_candidates.extend(_infer_tool_bin_dir(freehand_argv))
-    xdg_bin = os.environ.get("XDG_BIN_HOME", "").strip()
-    if xdg_bin:
-        raw_candidates.append(xdg_bin)
+    if not is_win:
+        xdg_bin = os.environ.get("XDG_BIN_HOME", "").strip()
+        if xdg_bin:
+            raw_candidates.append(xdg_bin)
     raw_candidates.append(str(Path.home() / ".local" / "bin"))
-    std_dirs = _LINUX_STANDARD_PATH_DIRS if platform == "linux" else _STANDARD_PATH_DIRS
+    if is_win:
+        win_root = os.environ.get("SystemRoot", "").strip() or os.environ.get("WINDIR", "").strip()
+        std_dirs: tuple[str, ...] = (
+            (f"{win_root}\\System32", f"{win_root}\\System32\\WindowsPowerShell\\v1.0")
+            if win_root
+            else ()
+        )
+    else:
+        std_dirs = _LINUX_STANDARD_PATH_DIRS if platform == "linux" else _STANDARD_PATH_DIRS
     raw_candidates.extend(std_dirs)
     source_path = os.environ.get("PATH", "") if base_path is None else base_path
     if source_path:
-        raw_candidates.extend(p for p in source_path.split(os.pathsep) if p)
+        sep = ";" if (is_win and ";" in source_path) else os.pathsep
+        raw_candidates.extend(p for p in source_path.split(sep) if p)
 
     out: list[str] = []
     seen: set[str] = set()
     for item in raw_candidates:
-        cleaned = os.path.normpath(str(item).strip()) if str(item).strip() else ""
-        if not cleaned or cleaned in seen or _is_ephemeral_path(cleaned):
+        raw_item = str(item).strip()
+        if not raw_item:
             continue
-        seen.add(cleaned)
+        is_win_abs = bool(_WIN_ABS_RE.match(raw_item) or raw_item.startswith("\\\\"))
+        cleaned = ntpath.normpath(raw_item) if (is_win and is_win_abs) else os.path.normpath(raw_item)
+        key = cleaned.lower() if is_win else cleaned
+        if not cleaned or key in seen or _is_ephemeral_path(cleaned, windows=is_win):
+            continue
+        seen.add(key)
         out.append(cleaned)
-    return os.pathsep.join(out)
+    return (";" if is_win else os.pathsep).join(out)
 
 
 def _base_env(
@@ -414,15 +477,63 @@ def render_systemd_unit(
     return "\n".join(lines)
 
 
+def _vbs_quote(value: str) -> str:
+    cleaned = str(value).replace("\r", "").replace("\n", "")
+    return '"' + cleaned.replace('"', '""') + '"'
+
+
+def render_windows_launcher(
+    *,
+    label: str = DEFAULT_WINDOWS_TASK_NAME,
+    port: int | None = None,
+    cwd: Path | None = None,
+    freehand_argv: list[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Render a silent Windows VBScript launcher (window style 0, no console flash, no secrets or proxies)."""
+    task_name = _normalize_windows_task_name(label)
+    argv = list(freehand_argv or _default_systemd_argv(port))
+    if cwd is not None and _WIN_ABS_RE.match(str(cwd)):
+        workdir = str(cwd)
+    else:
+        workdir = str((cwd or assistant_home.workspace_dir()).resolve())
+    env_map = _base_env(env, freehand_argv=argv, platform="windows")
+    env_map.setdefault("PYTHONUTF8", "1")
+    cmdline = subprocess.list2cmdline(argv)
+    lines = [
+        f"' Ray persistent gateway launcher ({task_name}) - silent, no console window",
+        "Option Explicit",
+        "Dim shell, procEnv",
+        'Set shell = CreateObject("WScript.Shell")',
+        'Set procEnv = shell.Environment("PROCESS")',
+    ]
+    for key, val in env_map.items():
+        if not key or "\r" in key or "\n" in key:
+            continue
+        lines.append(f"procEnv.Item({_vbs_quote(key)}) = {_vbs_quote(val)}")
+    lines.extend([
+        f"shell.CurrentDirectory = {_vbs_quote(workdir)}",
+        f"shell.Run {_vbs_quote(cmdline)}, 0, False",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def resolve_platform(platform: str = "auto") -> str:
     target = (platform or "auto").lower()
     if target in ("macos", "darwin", "launchd"):
         return "macos"
+    if target in ("windows", "win32", "taskscheduler"):
+        return "windows"
     if target in ("linux", "systemd"):
         return "linux"
     if target == "auto":
-        return "macos" if sys.platform == "darwin" else "linux"
-    raise ValueError(f"Unsupported platform {platform!r}; expected auto, macos, or linux.")
+        if sys.platform == "darwin":
+            return "macos"
+        if sys.platform == "win32":
+            return "windows"
+        return "linux"
+    raise ValueError(f"Unsupported platform {platform!r}; expected auto, macos, linux, or windows.")
 
 
 def service_file_path(platform: str = "auto", *, label: str = "", scope: str = "auto") -> Path:
@@ -430,6 +541,9 @@ def service_file_path(platform: str = "auto", *, label: str = "", scope: str = "
     if target == "macos":
         name = label or DEFAULT_LAUNCHD_LABEL
         return Path.home() / "Library" / "LaunchAgents" / f"{name}.plist"
+    if target == "windows":
+        task_name = _normalize_windows_task_name(label)
+        return assistant_home._resolve_home_path() / _windows_launcher_filename(task_name)
     resolved_scope = resolve_linux_scope(scope)
     _unit_base, unit_name = _normalize_systemd_unit_name(label)
     if resolved_scope == "system":
@@ -536,6 +650,95 @@ def install_service(
             st = _poll_daemon_running(wait_s, status_fn=status_fn)
             result["status"] = st
             result["running"] = bool(st.get("running"))
+        return result
+
+    if target == "windows":
+        task_name = _normalize_windows_task_name(label)
+        path = service_file_path("windows", label=task_name)
+        startup_path = _windows_startup_vbs_path(task_name)
+        content = render_windows_launcher(
+            label=task_name, port=port, cwd=cwd, freehand_argv=freehand_argv, env=env
+        )
+        schtasks_cmd = [
+            "schtasks",
+            "/Create",
+            "/F",
+            "/SC",
+            "ONLOGON",
+            "/TN",
+            task_name,
+            "/TR",
+            f'wscript.exe "{path}"',
+        ]
+        hint = subprocess.list2cmdline(schtasks_cmd)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        result = {
+            "platform": "windows",
+            "label": task_name,
+            "task": task_name,
+            "path": str(path),
+            "startup_path": str(startup_path),
+            "hint": hint,
+            "autostart": "",
+            "started": False,
+            "running": False,
+            "status": {},
+            "commands": [],
+        }
+        if not start:
+            return result
+        if runner is None and target != native:
+            result["skipped_start"] = f"target platform {target!r} does not match host {native!r}"
+            return result
+
+        commands = [schtasks_cmd]
+        rc, out, err = _invoke_runner(runner, schtasks_cmd)
+        if rc == 0:
+            result["autostart"] = "schtasks"
+        else:
+            err_msg = (err or out or f"schtasks exit {rc}").strip()
+            result["schtasks_error"] = err_msg
+            try:
+                startup_path.parent.mkdir(parents=True, exist_ok=True)
+                startup_path.write_text(content, encoding="utf-8")
+                result["autostart"] = "startup"
+                result["fallback"] = "startup"
+            except OSError as exc:
+                result["start_error"] = f"{err_msg}; Startup folder fallback failed: {exc}"
+        result["commands"] = commands
+
+        try:
+            if daemon_starter is not None:
+                started_info = daemon_starter()
+            else:
+                from freehand import daemon
+
+                workdir = cwd if (cwd is not None and _WIN_ABS_RE.match(str(cwd))) else (
+                    cwd or assistant_home.workspace_dir()
+                ).resolve()
+                started_info = daemon.ensure(
+                    workdir, persistent=True, port=port, start_gateway=True
+                )
+        except Exception as exc:  # noqa: BLE001
+            prior = result.get("start_error", "")
+            result["start_error"] = f"{prior}; daemon start failed: {exc}" if prior else f"daemon start failed: {exc}"
+            return result
+
+        info = dict(started_info) if isinstance(started_info, dict) else {}
+        if status_fn is not None:
+            probed = _poll_daemon_running(wait_s, status_fn=status_fn)
+            if probed:
+                info = {**info, **probed}
+        elif daemon_starter is None:
+            probed = _poll_daemon_running(wait_s)
+            if probed:
+                info = {**info, **probed}
+        info.setdefault("running", True)
+        redacted = _redact_status(info)
+        result["started"] = True
+        result["running"] = bool(redacted.get("running"))
+        result["status"] = redacted
         return result
 
     resolved_scope = resolve_linux_scope(scope)
@@ -741,6 +944,31 @@ def uninstall_service(
             "label": name,
             "path": str(path),
             "removed": existed,
+            "unloaded": unloaded,
+            "commands": commands,
+        }
+
+    if target == "windows":
+        task_name = _normalize_windows_task_name(label)
+        path = service_file_path("windows", label=task_name)
+        startup_path = _windows_startup_vbs_path(task_name)
+        if should_stop:
+            delete_cmd = ["schtasks", "/Delete", "/F", "/TN", task_name]
+            commands.append(delete_cmd)
+            rc, _out, _err = _invoke_runner(runner, delete_cmd)
+            unloaded = rc == 0
+        existed = path.exists()
+        existed_startup = startup_path.exists()
+        path.unlink(missing_ok=True)
+        startup_path.unlink(missing_ok=True)
+        return {
+            "platform": "windows",
+            "label": task_name,
+            "task": task_name,
+            "path": str(path),
+            "startup_path": str(startup_path),
+            "removed": existed,
+            "removed_startup": existed_startup,
             "unloaded": unloaded,
             "commands": commands,
         }

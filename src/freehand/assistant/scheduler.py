@@ -16,7 +16,6 @@ import math
 import os
 import queue
 import secrets
-import shutil
 import sqlite3
 import subprocess
 import threading
@@ -28,7 +27,7 @@ from typing import Any
 from freehand import session
 from freehand.assistant import budget as budget_mod
 from freehand.assistant import home as assistant_home
-from freehand.runtime import providers
+from freehand.runtime import osutil, providers
 
 VALID_KINDS = ("cron", "once", "heartbeat", "webhook", "file_watch")
 VALID_TARGETS = ("worker", "foreground", "notify")
@@ -529,11 +528,14 @@ def _run_check_cmd(
     if watch_changes:
         env["FREEHAND_WATCH_CHANGES"] = "\n".join(watch_changes)[:4000]
 
-    shell = shutil.which("bash") or shutil.which("sh") or "bash"
+    shell = osutil.find_bash()
+    if shell is None:
+        return False, -1, osutil.NO_BASH
+    osutil.bash_env(env)
     timeout_s = max(1.0, float(sched.get("check_timeout_s") or DEFAULT_CHECK_TIMEOUT_S))
     try:
         proc = subprocess.run(
-            [shell, "-lc", cmd],
+            osutil.bash_argv(shell, cmd, env, login=True),
             cwd=cwd,
             env=env,
             capture_output=True,

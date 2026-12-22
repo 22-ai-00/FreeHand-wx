@@ -16,7 +16,6 @@ import os
 import queue
 import re
 import secrets
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +27,8 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator
+
+from freehand.runtime import osutil
 
 SUBSCRIPTION_BACKENDS: tuple[str, ...] = (
     "agy-sub",
@@ -2928,13 +2929,13 @@ def resolve_copilot_acp_command(binary: str | None = None) -> list[str]:
         tokens = [raw]
     else:
         try:
-            tokens = shlex.split(raw)
+            tokens = osutil.split_command(raw)
         except ValueError as exc:
             raise BridgeError(f"Invalid copilot-acp command {raw!r}: {exc}", code="CLI_NOT_FOUND", status=400) from None
     if not tokens:
         raise BridgeError("copilot-acp command is empty.", code="CLI_NOT_FOUND", status=400)
     head = tokens[0]
-    if os.path.sep in head:
+    if os.path.sep in head or "/" in head or "\\" in head:
         if not Path(head).is_file():
             raise BridgeError(f"CLI binary not found for copilot-acp: {head}", code="CLI_NOT_FOUND", status=400)
     else:

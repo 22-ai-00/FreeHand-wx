@@ -20,7 +20,7 @@ from typing import Any
 from freehand import session
 from freehand.assistant import episodes
 from freehand.assistant import home as assistant_home
-from freehand.runtime import providers
+from freehand.runtime import osutil, providers
 
 HANDOFF_TAG = "<rolling-epoch-handoff"
 
@@ -234,7 +234,7 @@ def _atomic_write_bytes(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        osutil.replace(tmp, path)
         with contextlib.suppress(OSError):
             os.chmod(path, mode)
     except Exception:

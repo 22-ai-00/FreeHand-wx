@@ -491,10 +491,10 @@ def test_setup_wizard_feishu_qr_default_fallback_and_manual_choice(tmp_path, mon
 
 
 def test_version_023_extras_skill_and_docs():
-    assert RAY_VERSION == "0.2.5"
+    assert RAY_VERSION == "0.2.6"
     assert __version__ == "0.1.6"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.5"' in pyproject
+    assert 'version = "0.2.6"' in pyproject
     assert 'feishu = ["lark-oapi>=1.9.0", "segno>=1.6.0"]' in pyproject
     assert 'channels = ["lark-oapi>=1.9.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
     assert 'all = ["lark-oapi>=1.9.0", "segno>=1.6.0", "websockets>=13"]' in pyproject

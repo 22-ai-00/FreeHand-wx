@@ -12,13 +12,45 @@ uses Python `>=3.11`; falls back to the GitHub tarball when `git` is absent; ins
 updates `PATH`; prints Linux SSH/`systemd`/browser checks; and hands off to `ray setup` on a TTY):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
-# Or with wget (minimal Linux / POSIX sh):
-wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
-# Pin a release version or upgrade cleanly (preserves ~/.ray-fh):
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.4
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
+curl -fsSL https://github.com/22-ai-00/ray/releases/latest/download/install.sh | sh
 ```
+
+```sh
+wget -qO- https://github.com/22-ai-00/ray/releases/latest/download/install.sh | sh
+```
+
+Pin a release version or upgrade cleanly (preserves `~/.ray-fh`):
+
+```sh
+curl -fsSL https://github.com/22-ai-00/ray/releases/latest/download/install.sh | sh -s -- --version v0.2.6
+```
+
+```sh
+curl -fsSL https://github.com/22-ai-00/ray/releases/latest/download/install.sh | sh -s -- --upgrade
+```
+
+Install or upgrade natively on Windows (PowerShell 5.1+ / 7+, UTF-8 BOM, requires Git for Windows for agent
+commands, auto-installs `uv` unless `-NoAutoUv`, bilingual `zh`/`en` defaulting to `zh` unless Windows UI
+culture starts with `en`, preserves `~/.ray-fh` on `-Upgrade`):
+
+```powershell
+irm https://github.com/22-ai-00/ray/releases/latest/download/install.ps1 | iex
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/22-ai-00/ray/releases/latest/download/install.ps1))) -Upgrade
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/22-ai-00/ray/releases/latest/download/install.ps1))) -Version v0.2.6 -Upgrade -NoSetup
+```
+
+Supported `install.ps1` parameters: `-All` (default), `-Feishu`, `-NoChannels`/`-NoFeishu`, `-Editable`,
+`-GitHub`, `-Version <vX.Y.Z>`, `-Upgrade`, `-Setup`, `-NoSetup`, `-NoAutoUv`, `-FromBackup <path>`, `-DryRun`,
+`-Help`/`-h` (also honors `$env:RAY_VERSION`, `$env:FREEHAND_INSTALL_SPEC`, `$env:RAY_LANG`, `$env:FREEHAND_LANG`).
+Local checkouts also work via `./install.sh` (macOS/Linux) or `.\install.ps1` (Windows).
+Note (`v0.2.6`): all `$var` references adjacent to CJK punctuation in `install.sh` are braced (`${var}`) so
+macOS `/bin/sh` under `LANG=C.UTF-8` never triggers `unbound variable`.
 
 Local checkouts also work via `./install.sh` (with `--version <vX.Y.Z>`, `--upgrade`, `--setup`, `--no-setup`,
 `--no-auto-uv`, `--feishu`, `--no-channels`, `--editable`, and `--dry-run`; `RAY_VERSION=<vX.Y.Z>` is also
@@ -94,7 +126,27 @@ ray gateway service-config --platform linux --scope auto
 ray gateway service-config --platform linux --scope auto --install
 ray gateway service-config --platform linux --scope system --install
 ray gateway service-config --platform linux --scope user --uninstall
+
+# Windows admin-free Task Scheduler + silent VBScript launcher (Startup fallback)
+ray gateway service-config --platform windows
+ray gateway service-config --platform windows --install
+ray gateway service-config --platform windows --uninstall
 ```
+
+Windows `service-config --install` (`v0.2.6`):
+
+- Pre-bootstraps `~/.ray-fh` and writes a silent VBScript launcher (`~/.ray-fh/ray-gateway-launcher.vbs`) using
+  `WScript.Shell.Run ..., 0, False` so Windows never flashes a black console window on logon; sets
+  `FREEHAND_HOME`, `FREEHAND_ASSISTANT_HOME`, `PYTHONUTF8=1`, and a sanitized Windows `PATH`, stripping all proxy
+  and secret environment variables.
+- Registers an **admin-free** logon task (`schtasks /Create /F /SC ONLOGON /TN "RayGateway" /TR "wscript.exe \"<vbs>\""`,
+  with NO `/RL HIGHEST` so zero UAC prompt is required).
+- If Task Scheduler is unavailable or restricted, copies the silent `.vbs` to
+  `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ray-gateway.vbs`.
+- Starts the persistent background daemon immediately via `daemon.ensure(..., persistent=True, start_gateway=True)`.
+- On Windows, `ray doctor` and `ray home doctor` report NTFS-protected config files cleanly as
+  `ntfs_user_profile` (zero false-positive `secure_0600=False` warnings), and `probe_host_capabilities()`
+  detects Windows GUI, Task Scheduler / Startup, Chrome/Edge/Brave, Git Bash, PowerShell, and `winget`.
 
 Linux `service-config --install` handles three environments automatically (all with a clean deduplicated `PATH`
 containing the tool's `bin_dir`, `$HOME/.local/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`
@@ -253,9 +305,10 @@ Resolution priority:
 3. Non-generic POSIX environment variables (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`), skipping
    empty or generic values (`C`, `POSIX`, `C.UTF-8`, `UTF-8`).
 4. OS locale fallback: macOS `~/Library/Preferences/.GlobalPreferences.plist` (`AppleLanguages`, with
-   cached `defaults read -g AppleLanguages` fallback for `launchd` daemons and `C.UTF-8` shells), or
-   Linux `/etc/locale.conf` / `/etc/default/locale` and `locale.getlocale()`.
-5. Final fallback: `"en"`.
+   cached `defaults read -g AppleLanguages` fallback for `launchd` daemons and `C.UTF-8` shells), Windows
+   `ctypes.windll.kernel32.GetUserDefaultUILanguage()` mapped via `locale.windows_locale` (`en*` -> `"en"`,
+   `zh*` or unknown -> `"zh"`), or Linux `/etc/locale.conf` / `/etc/default/locale` and `locale.getlocale()`.
+5. Final fallback: `"zh"` (`v0.2.5`–`v0.2.6` Chinese-default prompts, templates, and starter skills).
 
 Switch live in any gateway chat without restarting using `/lang auto`, `/lang zh`, or `/lang en`.
 

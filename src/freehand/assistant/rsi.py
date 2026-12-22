@@ -28,6 +28,7 @@ from freehand import session
 from freehand.assistant import budget as budget_mod
 from freehand.assistant import home as assistant_home
 from freehand.assistant import watchdog as watchdog_mod
+from freehand.runtime import osutil
 from freehand.runtime.agent import Agent
 
 VALID_MODES = ("auto", "confirm")
@@ -543,8 +544,34 @@ def verify_worktree(
 
     # 6. Optional custom eval benchmark command.
     if eval_cmd.strip():
-        shell_bin = shutil.which("bash") or shutil.which("sh") or "bash"
-        ok = _run_step("eval_cmd", [shell_bin, "-lc", eval_cmd], step_timeout=timeout_s)
+        shell_bin = osutil.find_bash()
+        if shell_bin is None:
+            checks["eval_cmd"] = {"ok": False, "output": osutil.NO_BASH}
+            return {
+                "ok": False,
+                "invariants": inv,
+                "checks": checks,
+                "metrics_after": {"duration_s": round(time.monotonic() - t0, 2)},
+                "error": f"eval_cmd failed: {osutil.NO_BASH}",
+            }
+        step_env = _git_env()
+        osutil.bash_env(step_env)
+        try:
+            proc = subprocess.run(
+                osutil.bash_argv(shell_bin, eval_cmd, step_env, login=True),
+                cwd=str(wt),
+                env=step_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            ok = proc.returncode == 0
+            checks["eval_cmd"] = {"ok": ok, "rc": int(proc.returncode), "output": combined[:1000]}
+        except (OSError, subprocess.SubprocessError) as exc:
+            ok = False
+            checks["eval_cmd"] = {"ok": False, "rc": -1, "output": str(exc)[:1000]}
         if not ok:
             return {
                 "ok": False,
@@ -1041,14 +1068,13 @@ class RsiManager:
             log_path = log_dir / f"watchdog-{exp['id']}.log"
             fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "ab") as fh:
-                proc = subprocess.Popen(
+                proc = osutil.popen_detached(
                     cmd,
                     cwd=str(repo),
                     stdin=subprocess.DEVNULL,
                     stdout=fh,
                     stderr=fh,
                     env=_git_env(),
-                    start_new_session=True,
                 )
             return {
                 "ok": True,
@@ -1158,14 +1184,13 @@ class RsiManager:
             log_path = log_dir / f"watchdog-veto-{target['id']}.log"
             fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "ab") as fh:
-                proc = subprocess.Popen(
+                proc = osutil.popen_detached(
                     cmd,
                     cwd=str(repo),
                     stdin=subprocess.DEVNULL,
                     stdout=fh,
                     stderr=fh,
                     env=_git_env(),
-                    start_new_session=True,
                 )
             return {
                 "ok": True,
