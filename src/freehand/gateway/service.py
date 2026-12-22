@@ -10,11 +10,12 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from freehand.assistant import home as assistant_home
 from freehand.runtime import auth, pylaunch
@@ -28,6 +29,7 @@ _RUN_USER_DIR = Path("/run/user")
 _WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _WIN_TASK_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _USER_MANAGER_SERVICE_RE = re.compile(r"^user@\d+\.service$")
+_SYSTEMD_UNIT_SCAN_MAX_BYTES = 32 * 1024
 _SYSTEMD_SHOW_PROPS: tuple[str, ...] = (
     "LoadState",
     "ActiveState",
@@ -1143,7 +1145,11 @@ def _parse_systemd_environment(raw_env: str) -> dict[str, str]:
     return env_map
 
 
-def _systemd_unit_matches_home(props: dict[str, str]) -> bool:
+def _systemd_unit_matches_home(
+    props: dict[str, str],
+    *,
+    require_explicit: bool = False,
+) -> bool:
     """Verify a systemd unit's Environment targets the active FREEHAND_HOME / FREEHAND_ASSISTANT_HOME."""
     unit_env = _parse_systemd_environment(props.get("Environment", ""))
     cur_fh = auth.home().expanduser().resolve()
@@ -1158,8 +1164,56 @@ def _systemd_unit_matches_home(props: dict[str, str]) -> bool:
             return False
     if unit_fh or unit_ah:
         return True
+    if require_explicit:
+        return False
     default_fh = (Path.home() / ".freehand").expanduser().resolve()
     return cur_fh == default_fh
+
+
+def _discover_installed_systemd_units(
+    scope: str,
+    *,
+    unit_dirs: Sequence[Path] | None = None,
+) -> list[str]:
+    """Scan the scope's unit dir(s) for small regular `.service` files mentioning Ray/FreeHand."""
+    if unit_dirs is None:
+        resolved_scope = resolve_linux_scope(scope)
+        dirs: Sequence[Path] = (
+            (_SYSTEMD_SYSTEM_DIR,)
+            if resolved_scope == "system"
+            else (Path.home() / ".config" / "systemd" / "user",)
+        )
+    else:
+        dirs = unit_dirs
+
+    found: set[str] = set()
+    for raw_dir in dirs:
+        unit_dir = Path(raw_dir)
+        try:
+            if not unit_dir.is_dir():
+                continue
+            entries = list(unit_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.endswith(".service"):
+                continue
+            try:
+                st = entry.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_size > _SYSTEMD_UNIT_SCAN_MAX_BYTES:
+                    continue
+                text = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            lower = text.lower()
+            if (
+                "FREEHAND_HOME" in text
+                or "FREEHAND_ASSISTANT_HOME" in text
+                or "freehand" in lower
+                or "ray" in lower
+            ):
+                found.add(entry.name)
+    return sorted(found)
 
 
 def _resolve_linux_binary(name: str, env: dict[str, str], *, runner: CommandRunner | None) -> str | None:
@@ -1183,6 +1237,7 @@ def detect_managed_systemd_service(
     runner: CommandRunner | None = None,
     proc_root: Path = Path("/proc"),
     platform: str = "auto",
+    unit_dirs: Sequence[Path] | None = None,
 ) -> dict[str, Any] | None:
     """Detect whether the persistent daemon is managed by a Linux systemd service.
 
@@ -1199,7 +1254,9 @@ def detect_managed_systemd_service(
     candidates: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str]] = set()
 
+    _default_base, default_unit = _normalize_systemd_unit_name("")
     explicit_unit = _normalize_systemd_unit_name(label)[1] if str(label or "").strip() else ""
+    primary_unit = explicit_unit or default_unit
     if daemon_pid is not None and int(daemon_pid) > 0:
         pid_cg = parse_systemd_cgroup(read_proc_cgroup(int(daemon_pid), proc_root=proc_root))
         if pid_cg is not None:
@@ -1209,10 +1266,14 @@ def detect_managed_systemd_service(
                 candidates.append((cg_unit, cg_scope, "pid_cgroup"))
 
     resolved_scope = resolve_linux_scope(scope)
-    _unit_base, default_unit = _normalize_systemd_unit_name(label)
-    if (default_unit, resolved_scope) not in seen:
-        seen.add((default_unit, resolved_scope))
-        candidates.append((default_unit, resolved_scope, "unit_file"))
+    if (primary_unit, resolved_scope) not in seen:
+        seen.add((primary_unit, resolved_scope))
+        candidates.append((primary_unit, resolved_scope, "unit_file"))
+    if daemon_pid is None and not explicit_unit:
+        for scanned_unit in _discover_installed_systemd_units(resolved_scope, unit_dirs=unit_dirs):
+            if (scanned_unit, resolved_scope) not in seen:
+                seen.add((scanned_unit, resolved_scope))
+                candidates.append((scanned_unit, resolved_scope, "unit_file_scan"))
 
     for unit_name, cand_scope, source in candidates:
         sub_env = _build_systemd_env(cand_scope)
@@ -1237,11 +1298,16 @@ def detect_managed_systemd_service(
         except ValueError:
             main_pid = 0
 
+        is_known_ray_unit = (
+            (unit_name == default_unit)
+            or (bool(explicit_unit) and unit_name == explicit_unit)
+        )
+
         if daemon_pid is not None and int(daemon_pid) > 0:
             pid_matches = (main_pid == int(daemon_pid)) or (
                 source == "pid_cgroup"
                 and props.get("ActiveState") == "active"
-                and _systemd_unit_matches_home(props)
+                and _systemd_unit_matches_home(props, require_explicit=not is_known_ray_unit)
             )
             if not pid_matches:
                 continue
@@ -1250,7 +1316,7 @@ def detect_managed_systemd_service(
             unit_file_state = props.get("UnitFileState", "").lower()
             if active_state == "inactive" and unit_file_state in ("disabled", "masked", "masked-runtime"):
                 continue
-            if not _systemd_unit_matches_home(props):
+            if not _systemd_unit_matches_home(props, require_explicit=not is_known_ray_unit):
                 continue
 
         return {
@@ -1298,7 +1364,11 @@ def restart_systemd_service(
     ctl = _resolve_linux_binary("systemctl", sub_env, runner=runner)
     if not ctl:
         raise RuntimeError(f"Cannot restart systemd service {normalized_unit}: systemctl not found on PATH.")
-    restart_cmd = [ctl, "restart", normalized_unit] if resolved_scope == "system" else [ctl, "--user", "restart", normalized_unit]
+    restart_cmd = (
+        [ctl, "restart", normalized_unit]
+        if resolved_scope == "system"
+        else [ctl, "--user", "restart", normalized_unit]
+    )
     manual_restart = " ".join(shlex.quote(part) for part in restart_cmd)
 
     delay_val = max(0.0, float(delay_s))
@@ -1318,9 +1388,23 @@ def restart_systemd_service(
                 f"the restart mid-flight. Run `{srun_hint}` or `{manual_restart}` from outside the service cgroup."
             )
         transient_unit = f"freehand-daemon-restart-{int(time.time())}-{os.getpid()}-{secrets.token_hex(3)}.service"
-        if wait_idle_val > 0.0 and not getattr(sys, "frozen", False):
+        if wait_idle_val > 0.0:
+            if not getattr(sys, "frozen", False):
+                py_bin: str | None = sys.executable
+            else:
+                py_bin = (
+                    _resolve_linux_binary("python3", sub_env, runner=runner)
+                    or _resolve_linux_binary("python", sub_env, runner=runner)
+                )
+            if not py_bin:
+                raise RuntimeError(
+                    f"Cannot honor --wait-idle for {normalized_unit} in a frozen CLI build "
+                    "because neither `python3` nor `python` was found on PATH. "
+                    f"Re-run with `--wait-idle 0` or run `{manual_restart}` from outside "
+                    "the service cgroup."
+                )
             payload_cmd = [
-                sys.executable,
+                py_bin,
                 "-c",
                 _SYSTEMD_IDLE_RESTART_SCRIPT,
                 str(auth.home()),
