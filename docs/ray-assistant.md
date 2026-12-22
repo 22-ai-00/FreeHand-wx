@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 # Or with wget (minimal Linux / POSIX sh):
 wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 # Pin a release version or upgrade cleanly (preserves ~/.ray-fh):
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.2
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.3
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
 ```
 
@@ -159,6 +159,34 @@ export EMAIL_SMTP_HOST=smtp.example.com
 export EMAIL_ADDRESS=bot@example.com
 export EMAIL_PASSWORD=...
 ```
+
+### Feishu Official QR-Code One-Click Bot Creation (`v0.2.3`)
+
+Ray integrates Feishu's official QR registration flow (`lark_oapi.scene.registration.register_app`, shipped in
+`lark-oapi>=1.9.0`) with compact Unicode half-block terminal QR rendering (`segno>=1.6.0`, with automatic URL-only
+fallback when `segno` is absent):
+
+```sh
+# Recommended: scan a terminal QR code with mobile Feishu/Lark to create & authorize a bot
+ray gateway feishu-init
+ray gateway feishu-init --brand lark --name Ray --desc "Personal AI assistant"
+ray gateway feishu-init --app-id cli_xxx   # upgrade/authorize an existing app via QR
+ray gateway feishu-init --no-qr --json     # URL only; strictly redacted JSON on stdout
+```
+
+What it configures automatically (also the default option when picking `feishu` in `ray setup`):
+
+- **Scopes**: `im:message`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`,
+  `im:message:send_as_bot`, `im:message:update`, `im:message:recall`, `im:resource`, `im:chat:readonly`,
+  `contact:user.basic_profile:readonly`.
+- **Events**: `im.message.receive_v1`, `im.message.reaction.created_v1`, `im.message.reaction.deleted_v1`.
+- **Callbacks**: `card.action.trigger` (required for `/secret` masked Card 2.0 forms).
+- **Auto domain switch & Owner pairing**: switches automatically between `feishu` and `lark` if an international
+  tenant scans, persists `app_id` / `app_secret` (plus `domain: "lark"` when switched) atomically to `0600`
+  `~/.ray-fh/channels.json`, adds `user_info.open_id` directly to the Feishu owner allowlist (no 6-digit pairing
+  code required), and triggers a non-fatal live `/api/gateway/reload`. Raw `app_secret` is never printed or
+  returned in `--json`. Manual App ID / App Secret entry remains available in `ray setup channels` and as a
+  prompted fallback if QR registration fails or is cancelled.
 
 Configure channels non-interactively and hot-reload without restarting the daemon:
 

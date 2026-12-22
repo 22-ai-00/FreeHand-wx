@@ -992,6 +992,41 @@ def _format_pairing_hint(home_root: Path | None, status: dict[str, Any] | None =
     )
 
 
+def _configure_channel_manual(
+    plat: str,
+    *,
+    home_root: Path | None,
+    input_fn: Callable[[str], str],
+    secret_fn: Callable[[str], str],
+    output_fn: Callable[[str], None],
+) -> dict[str, Any]:
+    from freehand.gateway.security import ChannelStore
+
+    cfg: dict[str, Any] = {"enabled": True}
+    for key, env_default, is_secret in _CHANNEL_TEMPLATES[plat]:
+        ref = input_fn(f"  {key} env var (Enter={env_default}, or type 'literal' to enter value): ").strip()
+        if ref.lower() == "literal":
+            val = secret_fn(f"  {key} value (not shown): ").strip() if is_secret else input_fn(
+                f"  {key} value: "
+            ).strip()
+            if val:
+                cfg[key] = val
+        else:
+            cfg[f"{key}_env"] = ref or env_default
+    ch_path = (Path(home_root).expanduser() / "channels.json") if home_root else None
+    ChannelStore(ch_path).set_adapter_config(plat, cfg)
+    reloaded = None
+    if home_root is None:
+        try:
+            from freehand.attach import discover_hub
+
+            reloaded = discover_hub().request("/api/gateway/reload", {})
+        except Exception:  # noqa: BLE001
+            pass
+    output_fn(f"Saved channel `{plat}` to 0600 channels.json.")
+    return {"ok": True, "platform": plat, "reload": reloaded}
+
+
 def run_setup_wizard(
     section: str | None = None,
     *,
@@ -1006,6 +1041,7 @@ def run_setup_wizard(
     service_installer: Callable[..., dict[str, Any]] | None = None,
     daemon_starter: Callable[[], dict[str, Any]] | None = None,
     daemon_status_fn: Callable[[], dict[str, Any]] | None = None,
+    feishu_register_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """End-to-end setup wizard: home/backup, model (+test), channels, living presets, and 24x7 service."""
     from freehand.assistant import home as assistant_home
@@ -1082,32 +1118,75 @@ def run_setup_wizard(
                 input_fn=in_fn,
                 output_fn=out_fn,
             ).strip().lower()
-            if plat in _CHANNEL_TEMPLATES:
-                from freehand.gateway.security import ChannelStore
+            if plat == "feishu":
+                from freehand.assistant import i18n
+                from freehand.gateway import feishu_setup
 
-                cfg: dict[str, Any] = {"enabled": True}
-                for key, env_default, is_secret in _CHANNEL_TEMPLATES[plat]:
-                    ref = in_fn(f"  {key} env var (Enter={env_default}, or type 'literal' to enter value): ").strip()
-                    if ref.lower() == "literal":
-                        val = sec_fn(f"  {key} value (not shown): ").strip() if is_secret else in_fn(
-                            f"  {key} value: "
-                        ).strip()
-                        if val:
-                            cfg[key] = val
+                lang = i18n.resolve_language(home_root)
+                t = lambda zh_s, en_s: i18n.tr(zh_s, en_s, lang=lang)
+                mode = _prompt_choice(
+                    t("选择飞书机器人配置方式：", "Select Feishu bot setup mode:"),
+                    [
+                        (
+                            "qr",
+                            t(
+                                "扫码一键创建飞书智能体并自动授权（推荐）",
+                                "Scan QR code to create & authorize Feishu bot automatically (Recommended)",
+                            ),
+                        ),
+                        (
+                            "manual",
+                            t(
+                                "手动填入已有应用的 App ID / App Secret",
+                                "Enter existing App ID / App Secret manually",
+                            ),
+                        ),
+                    ],
+                    default_idx=0,
+                    input_fn=in_fn,
+                    output_fn=out_fn,
+                ).strip().lower()
+                if mode == "manual":
+                    results["channels"] = _configure_channel_manual(
+                        "feishu",
+                        home_root=home_root,
+                        input_fn=in_fn,
+                        secret_fn=sec_fn,
+                        output_fn=out_fn,
+                    )
+                else:
+                    qr_res = feishu_setup.run_feishu_qr_registration(
+                        home_root=home_root,
+                        output_fn=out_fn,
+                        register_fn=feishu_register_fn,
+                    )
+                    if qr_res.get("ok"):
+                        results["channels"] = qr_res
                     else:
-                        cfg[f"{key}_env"] = ref or env_default
-                ch_path = (Path(home_root).expanduser() / "channels.json") if home_root else None
-                ChannelStore(ch_path).set_adapter_config(plat, cfg)
-                reloaded = None
-                if home_root is None:
-                    try:
-                        from freehand.attach import discover_hub
-
-                        reloaded = discover_hub().request("/api/gateway/reload", {})
-                    except Exception:  # noqa: BLE001
-                        pass
-                out_fn(f"Saved channel `{plat}` to 0600 channels.json.")
-                results["channels"] = {"ok": True, "platform": plat, "reload": reloaded}
+                        fb_ans = in_fn(
+                            t(
+                                "是否改为手动填写已有应用的 App ID / App Secret？[y/N]: ",
+                                "Fall back to entering an existing App ID / App Secret manually? [y/N]: ",
+                            )
+                        ).strip().lower()
+                        if fb_ans in ("y", "yes"):
+                            results["channels"] = _configure_channel_manual(
+                                "feishu",
+                                home_root=home_root,
+                                input_fn=in_fn,
+                                secret_fn=sec_fn,
+                                output_fn=out_fn,
+                            )
+                        else:
+                            results["channels"] = qr_res
+            elif plat in _CHANNEL_TEMPLATES:
+                results["channels"] = _configure_channel_manual(
+                    plat,
+                    home_root=home_root,
+                    input_fn=in_fn,
+                    secret_fn=sec_fn,
+                    output_fn=out_fn,
+                )
             else:
                 results["channels"] = {"skipped": True}
         else:
@@ -1261,6 +1340,18 @@ def run_setup_wizard(
                 web_url = str(st.get("url") or "").split("/?", 1)[0]
                 if web_url:
                     out_fn(f"Web IDE: {web_url}")
+            ch_res = results.get("channels")
+            if isinstance(ch_res, dict) and ch_res.get("owner_paired"):
+                from freehand.assistant import i18n
+
+                out_fn(
+                    i18n.tr(
+                        "Owner 已自动配对：扫码账号已加入飞书主人白名单，无需配对码，直接私聊机器人即可开始对话。",
+                        "Owner already paired: your scanned Feishu account was added automatically — "
+                        "no pairing code needed, just DM your bot!",
+                        home=home_root,
+                    )
+                )
             hint = _format_pairing_hint(home_root, st if isinstance(st, dict) else None)
             if hint:
                 out_fn(hint)

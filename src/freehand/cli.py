@@ -1254,6 +1254,27 @@ def cmd_gateway(args: argparse.Namespace) -> int:
             target_lbl = f" ({res['target']})" if res.get("target") else ""
             print(f"Sent Feishu secret card [{res.get('kind')}]{target_lbl} to {res.get('chat_id')}.")
         return 0
+    if action == "feishu-init":
+        from freehand.gateway import feishu_setup
+
+        as_json = bool(getattr(args, "json", False))
+        out_fn = (
+            (lambda line: print(line, file=sys.stderr, flush=True))
+            if as_json
+            else (lambda line: print(line, flush=True))
+        )
+        res = feishu_setup.run_feishu_qr_registration(
+            brand=args.brand,
+            bot_name=args.name,
+            bot_desc=args.desc,
+            app_id=args.app_id,
+            show_qr=not bool(args.no_qr),
+            reload_gateway=not bool(args.no_reload),
+            output_fn=out_fn,
+        )
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     if action == "send":
         state = daemon.read_state()
         if state is None or daemon.ping(state) is None:
@@ -3502,6 +3523,53 @@ def main(argv: list[str] | None = None) -> int:
     gp.add_argument("--no-wakeup", action="store_true",
                     help=t("保存后不唤醒主生命流会话", "do not wake the canonical session after save"))
     gp.add_argument("--json", action="store_true")
+    gp = g.add_parser(
+        "feishu-init",
+        help=t(
+            "扫码一键创建并授权飞书机器人（自动预配权限/事件/回调并自动配对 Owner）",
+            "create & authorize a Feishu bot via QR code (pre-configures scopes/events/callback and pairs Owner)",
+        ),
+    )
+    gp.add_argument(
+        "--brand",
+        default="feishu",
+        choices=["feishu", "lark"],
+        help=t("租户区域：feishu（国内）或 lark（国际）", "tenant region: feishu (CN) or lark (global)"),
+    )
+    gp.add_argument(
+        "--name",
+        default="Ray",
+        help=t("新建机器人预填名称（默认 Ray）", "preset bot name for new app creation (default: Ray)"),
+    )
+    gp.add_argument(
+        "--desc",
+        default=None,
+        help=t("新建机器人预填描述", "preset bot description for new app creation"),
+    )
+    gp.add_argument(
+        "--app-id",
+        default=None,
+        help=t("可选：为已有应用通过扫码补齐权限并授权",
+               "optional: authorize/upgrade an existing app via QR code"),
+    )
+    gp.add_argument(
+        "--no-qr",
+        action="store_true",
+        help=t("不在终端渲染二维码，仅打印授权链接", "print verification URL only without terminal QR"),
+    )
+    gp.add_argument(
+        "--no-reload",
+        action="store_true",
+        help=t("保存后不尝试热重载运行中的网关", "skip hot-reloading the running gateway after save"),
+    )
+    gp.add_argument(
+        "--json",
+        action="store_true",
+        help=t(
+            "以脱敏 JSON 输出结果（二维码与提示写入 stderr）",
+            "emit redacted JSON to stdout (QR & progress go to stderr)",
+        ),
+    )
     gp = g.add_parser("send", help=t("通过本地回环适配器发送测试消息",
                                      "send a message through the local loopback adapter"))
     gp.add_argument("text")

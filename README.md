@@ -54,7 +54,7 @@
 
 | 能力域 | 核心特性 |
 | :--- | :--- |
-| **飞书 Card 2.0 & 6 大人类通道** | 零公网 IP 接入 **飞书 WS**、**Telegram**（纯标准库）、**Discord WS v10**、**Slack Socket Mode**、**钉钉 Stream**、**Email（IMAP/SMTP）**。飞书出站自动渲染 Schema 2.0 交互卡片：原生 `table` 表格、本地图片去重上传换 `img_key`、标题分割线、脱敏三级降级，并支持**主动密文录入卡 `/secret`**（支持 `provider` / `provider-key` / `channel` / 通用 `env` 写入 `0600` `~/.ray-fh/secrets.env` 并即时注入运行环境；仅主人单次 nonce、提交即销毁表单、不进聊天记录与记忆库，自然语言触发保存后自动发脱敏 `[secret-card-saved]` 回执续跑原任务）。全渠道 Owner 私聊汇入同一条 **主生命流 · Ray**；支持 `auto\|all` 故障转移广播、无重启热重载、硬编码 Owner 配对（LLM 之前鉴权）。 |
+| **飞书 Card 2.0 & 6 大人类通道** | 零公网 IP 接入 **飞书 WS**（支持 **`ray setup` 默认扫码一键创建飞书机器人** / `ray gateway feishu-init`：自动预配全部权限、事件与 `card.action.trigger` 回调，直写 `0600` `channels.json` 并自动配对 Owner，亦保留手动填写 App ID/Secret）、**Telegram**（纯标准库）、**Discord WS v10**、**Slack Socket Mode**、**钉钉 Stream**、**Email（IMAP/SMTP）**。飞书出站自动渲染 Schema 2.0 交互卡片：原生 `table` 表格、本地图片去重上传换 `img_key`、标题分割线、脱敏三级降级，并支持**主动密文录入卡 `/secret`**（支持 `provider` / `provider-key` / `channel` / 通用 `env` 写入 `0600` `~/.ray-fh/secrets.env` 并即时注入运行环境；仅主人单次 nonce、提交即销毁表单、不进聊天记录与记忆库，自然语言触发保存后自动发脱敏 `[secret-card-saved]` 回执续跑原任务）。全渠道 Owner 私聊汇入同一条 **主生命流 · Ray**；支持 `auto\|all` 故障转移广播、无重启热重载、硬编码 Owner 配对（LLM 之前鉴权）。 |
 | **浏览器 & 桌面操控 + 自主学技能** | 启动时只读探测本机能力（OS / GUI、`cua-driver`、Chrome / Playwright MCP、`uv`/`git`/`gh`/`node`/`brew`）。开箱预置 5 个实战技能（可改、可 `/veto` 回滚）：`problem-solving`、`browser-control`（原生 Playwright MCP 桥接真实浏览器）、`desktop-control`（`cua-driver` 与系统原生工具操控桌面 App）、`skill-learning`（自写技能与 `~/.ray-fh/bin/` 工具）、`self-config`（对话内自助配置模型、备用链、无限预算与飞书密文卡片）。 |
 | **零 API Key 编程工具订阅 & 自动降级备用链** | 提供 `ray auth` / `ray model` / `ray setup` 交互式登录、选模型与参数绑定，配置落盘 `~/.ray-fh/providers.json`（`0600`）。原生复用本机编程订阅：**`agy-sub`**（默认持久 **Parked-MCP** 引擎：`agy acp --stdio` + 本地回环 HTTP MCP）、**`codex-sub`**、**`copilot-acp`**、**`claude-sub`**、**`grok-sub`**、**`cursor-sub`**、**`dsh-sub`** 及任意 OpenAI/Anthropic 兼容端点。支持 **有序 `fallbacks` 自动降级与冷却恢复**（默认 `180s`）：主模型故障/限流/断网无感切备用（绝不覆盖 `active` 或重复写入消息，`/stop` 绝不误切），冷却到期自动探测恢复。 |
 | **前台意识 + 后台 Worker + 无限自主预算 & 代码级 RSI** | 慢任务扔进隔离后台 **Worker 池**，前台插话不取消任务，完成后合并 `[worker-handback]` 唤醒并回推原通道。主动生命心跳包含对话后闲时回味（Savoring）、每 30 分钟零成本 `check_cmd` 预过滤 `idle-explore` 与每日自主预算守卫（支持显式 **无限模式 `unlimited` / `none` / `off` / `inf` / `∞` / `-1`** 与单轴即时生效调整；`0` 保持立即拦截，绝不限制主人前台对话）。代码级 **Level 3 RSI** 在隔离 git worktree 自改并通过门禁验收，由外部看门狗探针重启，失败自动回滚并支持 `/veto-code` 撤回。 |
@@ -98,22 +98,22 @@ curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | bash
 # 或使用 wget（无需预装 curl，兼容最小化 Linux 与严格 POSIX sh / dash）
 wget -qO- https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh
 
-# 安装指定发布版本（例如 v0.2.2）或原地升级（保留 ~/.ray-fh 全部记忆与配置）
-curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.2
+# 安装指定发布版本（例如 v0.2.3）或原地升级（保留 ~/.ray-fh 全部记忆与配置）
+curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --version v0.2.3
 curl -fsSL https://raw.githubusercontent.com/22-ai-00/ray/main/install.sh | sh -s -- --upgrade
 ```
 
-安装脚本严格兼容 POSIX `sh`/`dash`：自动按需安装 `uv` 并托管 **Python >= 3.11**，无 `git` 时自动回退 GitHub tarball，支持 `--version <vX.Y.Z>` / `RAY_VERSION=<vX.Y.Z>` 与 `--upgrade`（通过 `--reinstall --upgrade` 平滑升级且不碰 `~/.ray-fh`），默认安装全部通道依赖 `[all]`（`lark-oapi` + `websockets`）、纯 Python SOCKS 支持（**`socksio`**）与本地回环代理自动绕过（loopback proxy bypass），安装主命令 **`ray`**（并保留 `freehand` / `freehand-wx` 兼容别名），并在交互终端中打印安装版本与引导进入 `ray setup`。
+安装脚本严格兼容 POSIX `sh`/`dash`：自动按需安装 `uv` 并托管 **Python >= 3.11**，无 `git` 时自动回退 GitHub tarball，支持 `--version <vX.Y.Z>` / `RAY_VERSION=<vX.Y.Z>` 与 `--upgrade`（通过 `--reinstall --upgrade` 平滑升级且不碰 `~/.ray-fh`），默认安装全部通道依赖 `[all]`（`lark-oapi>=1.9.0` + `segno>=1.6.0` + `websockets`）、纯 Python SOCKS 支持（**`socksio`**）与本地回环代理自动绕过（loopback proxy bypass），安装主命令 **`ray`**（并保留 `freehand` / `freehand-wx` 兼容别名），并在交互终端中打印安装版本与引导进入 `ray setup`。
 
 <details>
 <summary>可选安装参数、<code>uv tool install</code> 与本地源码 / Electron 桌面端构建</summary>
 
 ```bash
 # 本地仓库运行时的常用 install.sh 参数
-./install.sh                  # 默认安装全部通道依赖 ([all]: lark-oapi + websockets)
-./install.sh --feishu         # 仅安装飞书 WS ([feishu])
+./install.sh                  # 默认安装全部通道依赖 ([all]: lark-oapi + segno + websockets)
+./install.sh --feishu         # 仅安装飞书 WS + 终端扫码 ([feishu]: lark-oapi + segno)
 ./install.sh --no-channels    # 仅核心 + Telegram / Email（纯标准库）
-./install.sh --version v0.2.2 # 安装指定 Release 标签（或 RAY_VERSION=v0.2.2）
+./install.sh --version v0.2.3 # 安装指定 Release 标签（或 RAY_VERSION=v0.2.3）
 ./install.sh --upgrade        # 原地升级现有 uv tool 安装（不碰 ~/.ray-fh，跳过 setup 提示）
 ./install.sh --editable       # 本地源码可编辑安装
 ./install.sh --setup          # 安装后直接进入 ray setup
@@ -160,10 +160,15 @@ printf '%s' "$API_KEY" | ray provider add my-proxy --protocol openai-chat \
   --base-url https://api.example.com/v1 --model your-model --api-key-stdin --use
 ```
 
-### 2. 配置消息通道（支持热重载）
+### 2. 配置消息通道（飞书扫码一键建机器人 & 热重载）
 
 ```bash
-# 6 大零公网 IP 渠道（支持环境变量或 0600 ~/.ray-fh/channels.json）：
+# 飞书推荐：终端扫码一键创建机器人，自动预配权限/事件/回调，写入 0600 channels.json 并自动配对 Owner
+ray gateway feishu-init                        # 亦可在 `ray setup` 第 3 步直接作为默认选项运行
+ray gateway feishu-init --brand lark --name Ray # 国际版 Lark 或自定义机器人名称
+ray gateway feishu-init --app-id cli_xxx       # 为已有应用扫码补齐权限并自动授权
+
+# 6 大零公网 IP 渠道（亦支持手动环境变量或 0600 ~/.ray-fh/channels.json）：
 #   飞书 WS:  FEISHU_APP_ID / FEISHU_APP_SECRET（可选 FEISHU_DOMAIN=feishu|lark）
 #   Telegram: TELEGRAM_BOT_TOKEN             | Discord:  DISCORD_BOT_TOKEN
 #   Slack:    SLACK_APP_TOKEN / SLACK_BOT_TOKEN | 钉钉:  DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET
@@ -218,7 +223,7 @@ ray web
 | :--- | :--- | :--- |
 | 安装与体检 | `ray setup` · `ray doctor [--json]` · `ray daemon start\|stop\|restart\|status` | `/status`, `/lang [auto\|zh\|en]`, `/help [config]` |
 | 认证与模型 | `ray auth status\|login\|logout` · `ray model` · `ray provider detect\|add\|test\|use\|fallback` | `/auth`, `/providers`, `/model [profile\|fallback]` |
-| 网关与通道 | `ray gateway approve\|allow\|bind\|add-channel\|remove-channel\|reload\|secret-card\|service-config` | `/secret`, `/bind`, `/unbind`, `/new`, `/stop` |
+| 网关与通道 | `ray gateway feishu-init\|approve\|allow\|bind\|add-channel\|remove-channel\|reload\|secret-card\|service-config` | `/secret`, `/bind`, `/unbind`, `/new`, `/stop` |
 | 记忆与回滚 | `ray memory search\|recent\|history\|veto\|rollover` | `/veto`, `/rollover` |
 | 后台与通知 | `ray worker spawn\|list\|status\|result\|send\|cancel` · `ray notify "<msg>" --channel auto\|all` | `/workers` |
 | 心跳与成长 | `ray cron install-living\|add\|list\|budget [--unlimited\|--set-*\|--reset-defaults]` · `ray ideas\|reflect\|learning\|proactive` | `/cron [budget ...]`, `/learning`, `/quiet` |

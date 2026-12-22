@@ -198,6 +198,8 @@ or commit them.
      `ray cron budget --set-turns 200 --set-runs 100 --set-cost 5.0` · `ray cron budget --reset-defaults`
 
 3. **Messaging channels (`~/.ray-fh/channels.json`, `0600`) & live hot-reload**:
+   - One-click Feishu QR bot creation, auto-auth & owner auto-pairing (optional `--app-id` to upgrade existing):
+     `ray gateway feishu-init [--brand feishu|lark] [--name Ray] [--app-id <cli_...>] [--no-qr]`
    - Add/update a channel and reload without restarting:
      `printf '%s' "$SECRET" | ray gateway add-channel <platform> --env-ref ...`
      `  --secret-stdin <key> --reload --json`
