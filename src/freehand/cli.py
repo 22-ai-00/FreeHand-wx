@@ -1036,13 +1036,33 @@ def cmd_daemon(args: argparse.Namespace) -> int:
               else ("Daemon stopped." if info.get("stopped") else "Daemon was not running."))
         return 0
     if action == "restart":
+        wait_idle = float(getattr(args, "wait_idle", 0.0) or 0.0)
+        delay_arg = getattr(args, "delay", None)
+        delay = 1.0 if delay_arg is None else float(delay_arg)
         try:
-            daemon.stop(force=True)
-            info = daemon.ensure(Path.cwd(), persistent=True, port=port, start_gateway=start_gateway)
+            info = daemon.restart(
+                Path.cwd(),
+                port=port,
+                start_gateway=start_gateway,
+                wait_idle=wait_idle,
+                delay=delay,
+            )
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        print(json.dumps(info) if getattr(args, "json", False) else f"Persistent daemon restarted at {info['url']}")
+        if getattr(args, "json", False):
+            print(json.dumps(info))
+        elif info.get("detached"):
+            unit = info.get("unit") or "systemd service"
+            transient = info.get("transient_unit") or ""
+            suffix = f" via {transient}" if transient else ""
+            print(f"Scheduled detached systemd restart for {unit}{suffix}.")
+        elif info.get("managed_by") == "systemd":
+            unit = info.get("unit") or "systemd service"
+            print(f"Persistent daemon restarted via systemd ({unit}) at {info['url']}")
+        else:
+            print(f"Persistent daemon restarted at {info['url']}")
+        sys.stdout.flush()
         return 0
     info = daemon.status()
     if getattr(args, "json", False):
@@ -1069,7 +1089,7 @@ def cmd_gateway(args: argparse.Namespace) -> int:
     from freehand.gateway.security import ChannelStore
 
     action = getattr(args, "action", None) or "status"
-    if action in ("run", "start", "stop"):
+    if action in ("run", "start", "stop", "restart"):
         args.action = action
         args.no_gateway = False
         return cmd_daemon(args)
@@ -3542,6 +3562,12 @@ def main(argv: list[str] | None = None) -> int:
                    help=t("固定回环端口（默认读取配置或 18790）", "fixed loopback port (default: persisted or 18790)"))
     p.add_argument("--no-gateway", action="store_true",
                    help=t("仅运行常驻 Hub，不启动通道适配器", "run the persistent Hub without starting adapters"))
+    p.add_argument("--wait-idle", type=float, default=0.0,
+                   help=t("脱离 cgroup 重启前等待守护进程空闲的最大秒数（仅 systemd 托管重启生效）",
+                          "max seconds to wait for daemon idle before detached systemd restart"))
+    p.add_argument("--delay", type=float, default=1.0,
+                   help=t("脱离 cgroup 触发 systemd 重启前的缓冲秒数（默认 1.0）",
+                          "grace delay in seconds before detached systemd restart triggers (default 1.0)"))
     p.add_argument("--json", action="store_true", help=t("输出 JSON 格式", "print JSON output"))
     p.set_defaults(func=cmd_daemon)
     p = _add_sub("gateway", "管理消息网关通道、主人配对、密文录入卡与系统服务",
@@ -3552,10 +3578,18 @@ def main(argv: list[str] | None = None) -> int:
         ("run", "在前台运行常驻守护进程与网关", "run the persistent daemon + gateway in the foreground"),
         ("start", "在后台启动常驻守护进程与网关", "start the persistent daemon + gateway in the background"),
         ("stop", "停止常驻守护进程与网关", "stop the persistent daemon + gateway"),
+        ("restart", "重启常驻守护进程与网关", "restart the persistent daemon + gateway"),
         ("status", "查看网关与守护进程状态", "show gateway and daemon status"),
     ):
         gp = g.add_parser(name, help=t(zh_h, en_h))
         gp.add_argument("--port", type=int, default=None)
+        if name == "restart":
+            gp.add_argument("--wait-idle", type=float, default=0.0,
+                            help=t("脱离 cgroup 重启前等待守护进程空闲的最大秒数",
+                                   "max seconds to wait for daemon idle before detached systemd restart"))
+            gp.add_argument("--delay", type=float, default=1.0,
+                            help=t("脱离 cgroup 触发 systemd 重启前的缓冲秒数（默认 1.0）",
+                                   "grace delay in seconds before detached systemd restart triggers (default 1.0)"))
         gp.add_argument("--json", action="store_true")
     gp = g.add_parser("pair", help=t("签发一次性配对码", "issue a one-time pairing code"))
     gp.add_argument("--platform", default="any")
