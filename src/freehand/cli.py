@@ -1039,11 +1039,13 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         wait_idle = float(getattr(args, "wait_idle", 0.0) or 0.0)
         delay_arg = getattr(args, "delay", None)
         delay = 1.0 if delay_arg is None else float(delay_arg)
+        service_label = str(getattr(args, "label", "") or "")
         try:
             info = daemon.restart(
                 Path.cwd(),
                 port=port,
                 start_gateway=start_gateway,
+                service_label=service_label,
                 wait_idle=wait_idle,
                 delay=delay,
             )
@@ -3568,6 +3570,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--delay", type=float, default=1.0,
                    help=t("脱离 cgroup 触发 systemd 重启前的缓冲秒数（默认 1.0）",
                           "grace delay in seconds before detached systemd restart triggers (default 1.0)"))
+    p.add_argument(
+        "--label",
+        default="",
+        help=t(
+            "自定义 systemd 服务名/标签（仅 restart 生效）",
+            "custom systemd service label/unit name (restart only)",
+        ),
+    )
     p.add_argument("--json", action="store_true", help=t("输出 JSON 格式", "print JSON output"))
     p.set_defaults(func=cmd_daemon)
     p = _add_sub("gateway", "管理消息网关通道、主人配对、密文录入卡与系统服务",
@@ -3590,6 +3600,14 @@ def main(argv: list[str] | None = None) -> int:
             gp.add_argument("--delay", type=float, default=1.0,
                             help=t("脱离 cgroup 触发 systemd 重启前的缓冲秒数（默认 1.0）",
                                    "grace delay in seconds before detached systemd restart triggers (default 1.0)"))
+            gp.add_argument(
+                "--label",
+                default="",
+                help=t(
+                    "自定义 systemd 服务名/标签",
+                    "custom systemd service label/unit name",
+                ),
+            )
         gp.add_argument("--json", action="store_true")
     gp = g.add_parser("pair", help=t("签发一次性配对码", "issue a one-time pairing code"))
     gp.add_argument("--platform", default="any")

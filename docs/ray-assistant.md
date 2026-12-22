@@ -62,6 +62,19 @@ port-qualified entries such as `10.20.30.40:8317` or `[fd00::/8]:8317`, `*`, and
 HTTP/WebSocket requests and non-runtime HTTP helpers, while remote non-bypassed calls continue respecting host
 proxy settings (including SOCKS proxies via `socksio`).
 
+### Systemd-Aware Daemon Restart & Same-Cgroup Protection (`v0.2.10`)
+
+- **`ray daemon restart` / `ray gateway restart`**: detects Linux `systemd`-managed daemons (both `user` and
+  `system` scopes, including custom unit labels) via `/proc/<pid>/cgroup` and verified `systemctl show`
+  metadata; when stopped, scans the scope's unit directory for small regular `.service` files declaring an
+  explicit matching `FREEHAND_HOME` / `FREEHAND_ASSISTANT_HOME` (or pass `--label <unit>`).
+- **Same-cgroup protection (`KillMode=control-group`)**: outside the service cgroup, delegates to
+  `systemctl [--user] restart <unit>` and waits for `/api/ping` with a new PID; inside the service's own
+  cgroup, detaches via `systemd-run [--user] --collect` with configurable `--delay` (default `1.0`s) and
+  optional `--wait-idle` (using system `python3`/`python` in frozen CLI builds, or failing clearly instead of
+  silently skipping `--wait-idle`). Non-default discovered units require explicit matching `FREEHAND_HOME` /
+  `FREEHAND_ASSISTANT_HOME` so unrelated services (such as `sshd.service`) are never matched.
+
 ### Compact Live Execution Card, Stop Button, `Typing` Reaction & Clean Final Reply (`v0.2.9`)
 
 - **Official `Typing` reaction lifecycle**: `PlatformAdapter.thinking_emoji` defaults to `"THINKING"` and is
@@ -166,9 +179,10 @@ You can also use standard sign-in (`ray login openai`, `ray login anthropic`, et
 # Start in background (persistent mode disables idle auto-shutdown)
 ray daemon start
 
-# Check status / stop / restart
+# Check status / stop / restart (Linux systemd-aware options: --wait-idle, --delay, --label)
 ray daemon status
 ray daemon restart
+ray gateway restart --wait-idle 30 --delay 1.0 --label custom-ray
 ray daemon stop
 ```
 
