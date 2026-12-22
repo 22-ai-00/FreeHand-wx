@@ -39,7 +39,42 @@ _LEADING_RECALL_RE = re.compile(r"^\s*<recalled-memory>.*?</recalled-memory>\s*"
 _WIKILINK_RE = re.compile(r"\[\[([a-zA-Z0-9_\u4e00-\u9fff-]+)(?:\|[^\]]+)?\]\]")
 _YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
 _YAML_ITEM_RE = re.compile(r"^\s*-\s+(.*)$")
-_PLAIN_META_RE = re.compile(r"^(aliases?|supersedes)\s*[:：]\s*(.*)$", re.IGNORECASE)
+_YAML_BLOCK_SCALARS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
+_PLAIN_META_RE = re.compile(r"^(aliases?|supersedes|summary)\s*[:：]\s*(.*)$", re.IGNORECASE)
+_MD_HEADING_RE = re.compile(r"^#{1,6}(?:\s+.*)?$")
+_LEADING_MD_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|>\s*)+")
+_HR_RE = re.compile(r"^(?:[-*_]\s*){3,}$")
+_TABLE_SEP_RE = re.compile(r"^\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$")
+_FENCE_RE = re.compile(r"^(?:`{3,}|~{3,})")
+_HASHTAG_RE = re.compile(r"(?:^|\s)#[A-Za-z0-9_\u4e00-\u9fff-]+(?=$|\s|[,，、;；|·])")
+_META_CONNECTOR_RE = re.compile(r"\b(?:and|or|with|to|from)\b|[与和及跟]|&", re.IGNORECASE)
+_META_PUNCT_RE = re.compile(
+    r"[\s.,!?;:~`'\"()\[\]{}<>/\\|@#$%^&*+=_\-–—·•→↔。，！？；：～、（）【】《》“”‘’]+"
+)
+_LINK_META_LABEL_RE = re.compile(
+    r"^(?:related(?:\s+(?:topics?|notes?|links?))?|see\s+also|links?|references?|refs?|"
+    r"cross-?links?|backlinks?|linked(?:\s+topics?)?|"
+    r"关联(?:主题|链接|笔记)?|相关(?:主题|链接|笔记)?|参见|链接|参考)\s*(?:[:：]\s*|\s+)(.*)$",
+    re.IGNORECASE,
+)
+_TAG_META_LABEL_RE = re.compile(r"^(?:tags?|keywords?|labels?|标签|关键词)\s*[:：]\s*(.*)$", re.IGNORECASE)
+_DATE_VALUE_RE = re.compile(
+    r"^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
+    r"(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"(?:\s*(?:UTC|GMT|CST|EST|PST|实测(?:验证)?|已验证|核对|更新|verified|checked|updated))?$",
+    re.IGNORECASE,
+)
+_DATE_META_LABEL_RE = re.compile(
+    r"^(?:(?:last\s+)?updated|date|created|modified|verified|checked|"
+    r"日期|最后更新|更新(?:时间|日期)?|创建(?:时间|日期)?|核对(?:日期)?|实测(?:日期)?)\s*(?:[:：]\s*|\s+)(.*)$",
+    re.IGNORECASE,
+)
+_STATUS_META_RE = re.compile(
+    r"^(?:status|state|状态)\s*[:：]\s*"
+    r"(?:active|draft|wip|deprecated|archived|ongoing|stable|done|completed|superseded|"
+    r"活跃|草稿|进行中|已废弃|已归档|有效|已完成|已替代)$",
+    re.IGNORECASE,
+)
 _SLUG_RE = re.compile(r"^[a-zA-Z0-9_\u4e00-\u9fff-]+$")
 _ASCII_WORD_RE = re.compile(r"^[a-z0-9_]+$")
 _MEANINGFUL_RE = re.compile(r"[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
@@ -256,6 +291,140 @@ def _dedupe_strings(items: list[str], *, exclude: str = "") -> list[str]:
     return out
 
 
+def _strip_inline_emphasis(text: str) -> str:
+    s = (text or "").strip()
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(r"(?<!\w)__([^_]+)__(?!\w)", r"\1", s)
+    s = re.sub(r"\*([^*]+)\*", r"\1", s)
+    s = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", s)
+    return s.strip()
+
+
+def _is_full_parenthetical(text: str) -> bool:
+    s = (text or "").strip()
+    if len(s) < 2 or s[0] not in ("(", "（") or s[-1] not in (")", "）"):
+        return False
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）"):
+            depth -= 1
+            if depth == 0:
+                return idx == len(s) - 1
+    return False
+
+
+def _split_meta_segments(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    bracket_depth = 0
+    for ch in text:
+        if ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            buf.append(ch)
+        elif bracket_depth == 0 and ch in ";；|·":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _is_pure_wikilinks(text: str) -> bool:
+    if not _WIKILINK_RE.search(text):
+        return False
+    without_links = _WIKILINK_RE.sub(" ", text)
+    without_connectors = _META_CONNECTOR_RE.sub(" ", without_links)
+    return not _META_PUNCT_RE.sub("", without_connectors)
+
+
+def _is_metadata_segment(seg: str) -> bool:
+    s = _strip_inline_emphasis(seg).strip()
+    if not s or not _META_PUNCT_RE.sub("", s):
+        return True
+    if _is_pure_wikilinks(s):
+        return True
+    if "#" in s and not _META_PUNCT_RE.sub("", _HASHTAG_RE.sub(" ", s)):
+        return True
+    lm = _LINK_META_LABEL_RE.match(s)
+    if lm:
+        val = lm.group(1).strip()
+        if not val or _is_pure_wikilinks(val):
+            return True
+        if "#" in val and not _META_PUNCT_RE.sub("", _HASHTAG_RE.sub(" ", val)):
+            return True
+    tm = _TAG_META_LABEL_RE.match(s)
+    if tm:
+        val = tm.group(1).strip()
+        if not val or (len(val) <= 80 and not re.search(r"[.。!?！？]", val)):
+            return True
+    if _DATE_VALUE_RE.match(s):
+        return True
+    dm = _DATE_META_LABEL_RE.match(s)
+    if dm and _DATE_VALUE_RE.match(dm.group(1).strip()):
+        return True
+    if _STATUS_META_RE.match(s):
+        return True
+    return False
+
+
+def _is_non_substantive_summary_line(text: str) -> bool:
+    """Return True for parenthetical notes or pure link/date/tag/status metadata lines."""
+    cleaned = _strip_inline_emphasis(text).strip()
+    if not cleaned:
+        return True
+    if _is_full_parenthetical(cleaned.rstrip(".。")):
+        return True
+    segments = [seg.strip() for seg in _split_meta_segments(cleaned) if seg.strip()]
+    return bool(segments) and all(_is_metadata_segment(seg) for seg in segments)
+
+
+def _extract_body_summary(body_lines: list[str]) -> str:
+    """Select the first substantive non-heading, non-metadata prose line from a topic body."""
+    in_code_fence = False
+    fence_char = ""
+    fence_len = 0
+    in_html_comment = False
+    for line in body_lines:
+        s = line.strip()
+        if in_html_comment:
+            if "-->" in s:
+                in_html_comment = False
+            continue
+        if in_code_fence:
+            if len(s) >= fence_len and set(s) == {fence_char}:
+                in_code_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        if not s:
+            continue
+        if s.startswith("<!--"):
+            if "-->" not in s:
+                in_html_comment = True
+            continue
+        fm = _FENCE_RE.match(s)
+        if fm:
+            in_code_fence = True
+            fence_char = fm.group(0)[0]
+            fence_len = len(fm.group(0))
+            continue
+        if _MD_HEADING_RE.match(s) or _HR_RE.match(s) or _TABLE_SEP_RE.match(s):
+            continue
+        candidate = _LEADING_MD_PREFIX_RE.sub("", s).strip()
+        if not candidate or _HR_RE.match(candidate) or _MD_HEADING_RE.match(candidate):
+            continue
+        if _is_non_substantive_summary_line(candidate):
+            continue
+        return candidate
+    return ""
+
+
 def _parse_topic_file(path: Path) -> dict[str, Any]:
     try:
         content = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
@@ -265,6 +434,8 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
     lines = content.splitlines()
     raw_aliases: list[str] = []
     raw_supersedes: list[str] = []
+    explicit_summary = ""
+    summary_block_lines: list[str] = []
     remaining = lines
 
     if len(lines) >= 3 and lines[0].strip() == "---":
@@ -276,7 +447,7 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
             current_key: str | None = None
             for line in lines[1:end_idx]:
                 s = line.strip()
-                if not s or s.startswith("#"):
+                if not s or (s.startswith("#") and not (current_key == "summary" and line[:1].isspace())):
                     continue
                 if not line[:1].isspace():
                     km = _YAML_KEY_RE.match(line)
@@ -295,9 +466,20 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
                                 current_key = None
                             else:
                                 current_key = "supersedes"
+                        elif key == "summary":
+                            summary_block_lines.clear()
+                            if val and val not in _YAML_BLOCK_SCALARS:
+                                explicit_summary = _unquote(val)
+                                current_key = None
+                            else:
+                                explicit_summary = ""
+                                current_key = "summary"
                         else:
                             current_key = None
                         continue
+                if current_key == "summary" and line[:1].isspace():
+                    summary_block_lines.append(s)
+                    continue
                 im = _YAML_ITEM_RE.match(line) if current_key else None
                 if im:
                     item_raw = im.group(1).strip()
@@ -309,10 +491,11 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
                         raw_supersedes.extend(_split_metadata_values(item_raw, is_slug_list=True))
                     continue
                 current_key = None
+            if not explicit_summary and summary_block_lines:
+                explicit_summary = " ".join(summary_block_lines)
             remaining = lines[end_idx + 1:]
 
     title = slug
-    summary = ""
     in_header = True
     plain_list_key: str | None = None
     body_lines: list[str] = []
@@ -324,7 +507,7 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
         if not s:
             plain_list_key = None
             continue
-        if s.startswith("#"):
+        if _MD_HEADING_RE.match(s):
             plain_list_key = None
             if title == slug:
                 title = s.lstrip("#").strip() or slug
@@ -332,14 +515,21 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
             continue
         mm = _PLAIN_META_RE.match(s)
         if mm:
-            key = "supersedes" if mm.group(1).lower() == "supersedes" else "aliases"
+            raw_key = mm.group(1).lower()
             val = mm.group(2).strip()
-            if val:
-                target = raw_supersedes if key == "supersedes" else raw_aliases
-                target.extend(_split_metadata_values(val, is_slug_list=(key == "supersedes")))
+            if raw_key == "summary":
+                unquoted = _unquote(val)
+                if unquoted and not explicit_summary:
+                    explicit_summary = unquoted
                 plain_list_key = None
             else:
-                plain_list_key = key
+                key = "supersedes" if raw_key == "supersedes" else "aliases"
+                if val:
+                    target = raw_supersedes if key == "supersedes" else raw_aliases
+                    target.extend(_split_metadata_values(val, is_slug_list=(key == "supersedes")))
+                    plain_list_key = None
+                else:
+                    plain_list_key = key
             continue
         im = _YAML_ITEM_RE.match(line) if plain_list_key else None
         if im:
@@ -353,16 +543,17 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
             continue
         in_header = False
         plain_list_key = None
-        summary = s
         body_lines.append(line)
 
     aliases = _dedupe_strings(raw_aliases)
     supersedes = _dedupe_strings(raw_supersedes, exclude=slug)
     superseded_set = set(supersedes)
     body_text = "\n".join(body_lines)
+    summary = explicit_summary or _extract_body_summary(body_lines)
     links: list[str] = []
     seen_links: set[str] = set()
-    for target in _WIKILINK_RE.findall(body_text):
+    link_source = f"{explicit_summary}\n{body_text}" if explicit_summary else body_text
+    for target in _WIKILINK_RE.findall(link_source):
         if target != slug and target not in superseded_set and target not in seen_links:
             seen_links.add(target)
             links.append(target)
@@ -612,7 +803,7 @@ def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tu
     for slug, info in topics_map.items():
         aliases_text = " ".join(info["aliases"])
         header_norm = _norm(f"{slug} {info['title']} {aliases_text}")
-        body_norm = _norm(info["body"])
+        body_norm = _norm(f"{info['summary']}\n{info['body']}")
         header_hits = [t for t in tokens if t in header_norm]
         body_hits = [t for t in tokens if t in body_norm]
         exact_aliases = [a for a in info["aliases"] if _alias_in_query(a, query_norm)]
@@ -632,8 +823,9 @@ def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tu
                 if slug in raw_scores:
                     continue
                 aliases_text = " ".join(info["aliases"])
+                summary_prefix = "" if info["summary"] in info["body"][:600] else f"{info['summary']} "
                 candidates = [
-                    f"{slug} {info['title']} {aliases_text} {info['body'][:600]}",
+                    f"{slug} {info['title']} {aliases_text} {summary_prefix}{info['body'][:600]}",
                     f"{slug} {info['title']}",
                     *info["aliases"],
                 ]
