@@ -46,6 +46,7 @@ from freehand.gateway.feishu_card import (
     format_turn_footer,
     has_markdown_formatting,
     normalize_secret_kind,
+    protect_markdown_urls,
 )
 from freehand.gateway.security import resolve_secret
 from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
@@ -1782,6 +1783,7 @@ class FeishuAdapter(PlatformAdapter):
             return
         channel = self._ensure_channel()
         message_id = str(handle.get("message_id") or "").strip()
+        protected_markdown = protect_markdown_urls(live_markdown)
         if handle.get("mode") == "cardkit" and handle.get("card_id"):
             seq = int(handle.get("sequence") or 0) + 1
             handle["sequence"] = seq
@@ -1789,7 +1791,7 @@ class FeishuAdapter(PlatformAdapter):
                 await channel.update_card_element_content(
                     str(handle["card_id"]),
                     STREAM_ELEMENT_ID,
-                    live_markdown,
+                    protected_markdown,
                     seq,
                 )
                 return
@@ -2046,5 +2048,6 @@ __all__ = [
     "has_markdown_formatting",
     "normalize_secret_kind",
     "parse_feishu_event",
+    "protect_markdown_urls",
     "transcribe_audio_file",
 ]

@@ -58,12 +58,17 @@ _IMAGE_TITLE_RE = re.compile(r'^(.*?)\s+(?:"[^"]*"|\'[^\']*\')$')
 _BR_RE = re.compile(r"(?i)<br\s*/?>")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
-_BOLD_STRIKE_RE = re.compile(r"(\*\*|__|~~)(.+?)\1")
+_BOLD_STRIKE_RE = re.compile(r"(\*\*|~~)(.+?)\1")
+_BOLD_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])__(.+?)__(?![A-Za-z0-9_])")
 _ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
-_ITALIC_UNDER_RE = re.compile(r"(?<!_)_([^_\n]+)_(?!_)")
+_ITALIC_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])")
+_PLAIN_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 _GENERIC_URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+:[^/@\s]+@")
 _FENCE_BLOCK_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 _HEADING_PREFIX_RE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]+", re.MULTILINE)
+_REF_LINK_DEF_RE = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]*<?https?://", re.IGNORECASE)
+_URL_STOP_CHARS = frozenset('<>"\'`，。；：！？、（）【】《》「」『』“”‘’…—')
+_URL_TRAILING_PUNCT = frozenset(".,;:!?*~")
 
 
 def has_markdown_formatting(text: str) -> bool:
@@ -168,6 +173,241 @@ def _iter_markdown_images(text: str) -> list[tuple[int, int, str, str]]:
     return results
 
 
+def _match_markdown_link_span(text: str, start: int) -> int:
+    """Return end index after a `[label](dest)` or `![alt](dest)` span starting at *start*, or -1."""
+    n = len(text)
+    if start >= n:
+        return -1
+    if text[start] == "!":
+        if start + 1 >= n or text[start + 1] != "[":
+            return -1
+        j = start + 2
+    elif text[start] == "[":
+        j = start + 1
+    else:
+        return -1
+
+    bracket_depth = 0
+    close_bracket = -1
+    while j < n and text[j] != "\n":
+        ch = text[j]
+        if ch == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if ch == "`":
+            run = 1
+            while j + run < n and text[j + run] == "`":
+                run += 1
+            pos = j + run
+            close_bt = -1
+            while pos < n and text[pos] != "\n":
+                if text[pos] == "`":
+                    c_run = 1
+                    while pos + c_run < n and text[pos + c_run] == "`":
+                        c_run += 1
+                    if c_run == run:
+                        close_bt = pos
+                        break
+                    pos += c_run
+                else:
+                    pos += 1
+            j = (close_bt + run) if close_bt != -1 else (j + run)
+            continue
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            if bracket_depth == 0:
+                close_bracket = j
+                break
+            bracket_depth -= 1
+        j += 1
+
+    if close_bracket == -1 or close_bracket + 1 >= n or text[close_bracket + 1] != "(":
+        return -1
+
+    pos = close_bracket + 2
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    if pos < n and text[pos] == "<":
+        gt = text.find(">", pos + 1)
+        nl = text.find("\n", pos + 1)
+        if gt == -1 or (nl != -1 and gt > nl):
+            return -1
+        after = gt + 1
+        while after < n and text[after] in (" ", "\t"):
+            after += 1
+        if after < n and text[after] in ('"', "'"):
+            quote = text[after]
+            q_end = text.find(quote, after + 1)
+            q_nl = text.find("\n", after + 1)
+            if q_end != -1 and (q_nl == -1 or q_end < q_nl):
+                after = q_end + 1
+                while after < n and text[after] in (" ", "\t"):
+                    after += 1
+        return (after + 1) if (after < n and text[after] == ")") else -1
+
+    k = pos
+    paren_depth = 0
+    while k < n and text[k] != "\n":
+        ch = text[k]
+        if ch == "\\" and k + 1 < n:
+            k += 2
+            continue
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            if paren_depth == 0:
+                return k + 1
+            paren_depth -= 1
+        k += 1
+    return -1
+
+
+def _protect_bare_urls_line(line: str) -> str:
+    """Wrap bare http(s) URLs containing underscores as `[url](url)` for Feishu Markdown cards.
+
+    Feishu's card Markdown parser can misinterpret underscores inside bare URLs (e.g. OAuth
+    `?flow_id=...&user_code=...`) as italic emphasis delimiters, stripping characters and breaking
+    the link. Code spans, existing Markdown links/images, autolinks, HTML tags, and reference link
+    definitions are preserved verbatim.
+    """
+    if not line or "_" not in line:
+        return line
+    lower = line.lower()
+    if "http://" not in lower and "https://" not in lower:
+        return line
+    if _REF_LINK_DEF_RE.match(line):
+        return line
+
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        # 1. Inline backtick code spans: copy verbatim.
+        if ch == "`":
+            run = 1
+            while i + run < n and line[i + run] == "`":
+                run += 1
+            pos = i + run
+            close_at = -1
+            while pos < n:
+                if line[pos] == "`":
+                    c_run = 1
+                    while pos + c_run < n and line[pos + c_run] == "`":
+                        c_run += 1
+                    if c_run == run:
+                        close_at = pos
+                        break
+                    pos += c_run
+                else:
+                    pos += 1
+            end = (close_at + run) if close_at != -1 else (i + run)
+            out.append(line[i:end])
+            i = end
+            continue
+
+        # 2. Existing Markdown links and images: copy verbatim.
+        if ch == "[" or (ch == "!" and i + 1 < n and line[i + 1] == "["):
+            span_end = _match_markdown_link_span(line, i)
+            if span_end != -1:
+                out.append(line[i:span_end])
+                i = span_end
+                continue
+
+        # 3. Angle-bracketed autolinks (<https://...>) and HTML tags (<a href="...">): copy verbatim.
+        if ch == "<":
+            if lower.startswith("https://", i + 1) or lower.startswith("http://", i + 1):
+                gt = i + 1
+                while gt < n and line[gt] != ">" and not line[gt].isspace():
+                    gt += 1
+                if gt < n and line[gt] == ">":
+                    out.append(line[i : gt + 1])
+                    i = gt + 1
+                    continue
+            elif i + 1 < n and ((line[i + 1].isascii() and line[i + 1].isalpha()) or line[i + 1] == "/"):
+                gt = i + 1
+                quote = ""
+                while gt < n and line[gt] != "\n":
+                    c = line[gt]
+                    if quote:
+                        if c == quote:
+                            quote = ""
+                    elif c in ('"', "'"):
+                        quote = c
+                    elif c == ">":
+                        break
+                    gt += 1
+                if gt < n and line[gt] == ">":
+                    out.append(line[i : gt + 1])
+                    i = gt + 1
+                    continue
+
+        # 4. Bare http(s) URLs.
+        scheme_len = 0
+        if lower.startswith("https://", i):
+            scheme_len = 8
+        elif lower.startswith("http://", i):
+            scheme_len = 7
+
+        if scheme_len:
+            prev = line[i - 1] if i > 0 else ""
+            if not prev or not ((prev.isascii() and (prev.isalnum() or prev == "_")) or prev == "+"):
+                j = i + scheme_len
+                while j < n and not line[j].isspace() and ord(line[j]) >= 0x20 and line[j] not in _URL_STOP_CHARS:
+                    j += 1
+                end = j
+                while end > i + scheme_len:
+                    tail = line[end - 1]
+                    if tail in _URL_TRAILING_PUNCT:
+                        end -= 1
+                    elif tail == ")" and line[i:end].count(")") > line[i:end].count("("):
+                        end -= 1
+                    elif tail == "]" and line[i:end].count("]") > line[i:end].count("["):
+                        end -= 1
+                    elif tail == "}" and line[i:end].count("}") > line[i:end].count("{"):
+                        end -= 1
+                    else:
+                        break
+                url = line[i:end]
+                if len(url) > scheme_len and "_" in url:
+                    label = url.replace("[", "\\[").replace("]", "\\]")
+                    dest = url.replace("(", "%28").replace(")", "%29")
+                    out.append(f"[{label}]({dest})")
+                else:
+                    out.append(url)
+                i = end
+                continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def protect_markdown_urls(text: str) -> str:
+    """Protect bare underscore URLs across multi-line Markdown while leaving fenced code blocks intact."""
+    if not text or "_" not in text:
+        return text
+    lower = text.lower()
+    if "http://" not in lower and "https://" not in lower:
+        return text
+    lines = text.split("\n")
+    out: list[str] = []
+    fence: tuple[str, int, str] | None = None
+    for line in lines:
+        if fence is not None:
+            out.append(line)
+            fence = _update_fence(line, fence)
+            continue
+        next_fence = _update_fence(line, None)
+        if next_fence is not None:
+            out.append(line)
+            fence = next_fence
+            continue
+        out.append(_protect_bare_urls_line(line))
+    return "\n".join(out)
+
+
 def _strip_markdown_plain(text: str, *, strip_images: bool = False) -> str:
     """Strip common inline Markdown syntax to produce crisp plain text for headers and titles."""
     imgs = _iter_markdown_images(text)
@@ -187,7 +427,21 @@ def _strip_markdown_plain(text: str, *, strip_images: bool = False) -> str:
     cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = _BOLD_STRIKE_RE.sub(r"\2", cleaned)
     cleaned = _ITALIC_STAR_RE.sub(r"\1", cleaned)
-    cleaned = _ITALIC_UNDER_RE.sub(r"\1", cleaned)
+    if "_" in cleaned:
+        parts_out: list[str] = []
+        cursor = 0
+        for m in _PLAIN_URL_RE.finditer(cleaned):
+            seg = cleaned[cursor : m.start()]
+            seg = _BOLD_UNDER_RE.sub(r"\1", seg)
+            seg = _ITALIC_UNDER_RE.sub(r"\1", seg)
+            parts_out.append(seg)
+            parts_out.append(m.group(0))
+            cursor = m.end()
+        tail = cleaned[cursor:]
+        tail = _BOLD_UNDER_RE.sub(r"\1", tail)
+        tail = _ITALIC_UNDER_RE.sub(r"\1", tail)
+        parts_out.append(tail)
+        cleaned = "".join(parts_out)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -470,9 +724,10 @@ def build_markdown_card(
                 out_cells: list[str] = []
                 for cell in norm_cells:
                     cell_text = _BR_RE.sub("\n", cell)
-                    out_cells.append(
-                        rewrite_inline_images(cell_text, row_label=row_label, queued=queued_table_imgs)
+                    rewritten_cell = rewrite_inline_images(
+                        cell_text, row_label=row_label, queued=queued_table_imgs
                     )
+                    out_cells.append(protect_markdown_urls(rewritten_cell))
                 processed_rows.append(out_cells)
 
             if use_native:
@@ -527,7 +782,9 @@ def build_markdown_card(
             if heading_match:
                 level = len(heading_match.group(1))
                 if level <= 4:
-                    clean_heading = rewrite_inline_images(heading_match.group(2).strip(), queued=None)
+                    clean_heading = _protect_bare_urls_line(
+                        rewrite_inline_images(heading_match.group(2).strip(), queued=None)
+                    )
                     if not (
                         clean_heading.startswith("**")
                         and clean_heading.endswith("**")
@@ -545,7 +802,7 @@ def build_markdown_card(
 
         imgs = _iter_markdown_images(line)
         if not imgs:
-            md_buf.append(line)
+            md_buf.append(_protect_bare_urls_line(line))
             i += 1
             continue
 
@@ -573,7 +830,7 @@ def build_markdown_card(
             continue
 
         queued_inline: list[tuple[str, str, str]] = []
-        md_buf.append(rewrite_inline_images(line, queued=queued_inline))
+        md_buf.append(_protect_bare_urls_line(rewrite_inline_images(line, queued=queued_inline)))
         if queued_inline:
             flush_md()
             for img_key, alt_text, title in queued_inline:
@@ -862,7 +1119,7 @@ def build_secret_input_card(
 
 def build_secret_result_card(title: str, lines: Sequence[str], *, template: str = "green") -> dict[str, Any]:
     """Build a form-free Card JSON 2.0 replacement payload so submitted inputs are destroyed."""
-    body_text = "\n".join(str(ln) for ln in lines if str(ln).strip())
+    body_text = protect_markdown_urls("\n".join(str(ln) for ln in lines if str(ln).strip()))
     return {
         "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
@@ -938,14 +1195,15 @@ def format_turn_footer(
 
 def build_streaming_card_spec(initial_text: str, summary: str = "") -> dict[str, Any]:
     """Build a CardKit v1 streaming Card JSON 2.0 spec with a single stream_md element."""
-    content = initial_text or "💭 思考中…"
+    raw_content = initial_text or "💭 思考中…"
+    content = protect_markdown_urls(raw_content)
     return {
         "schema": "2.0",
         "config": {
             "streaming_mode": True,
             "update_multi": True,
             "wide_screen_mode": True,
-            "summary": {"content": clean_card_summary(summary or content)},
+            "summary": {"content": clean_card_summary(summary or raw_content)},
         },
         "body": {
             "elements": [
@@ -961,13 +1219,14 @@ def build_streaming_card_spec(initial_text: str, summary: str = "") -> dict[str,
 
 def build_live_patch_card(live_markdown: str, *, summary: str = "") -> dict[str, Any]:
     """Build a schema 2.0 live-progress card safe for non-CardKit im/v1/messages PATCH updates."""
-    content = live_markdown or "💭 思考中…"
+    raw_content = live_markdown or "💭 思考中…"
+    content = protect_markdown_urls(raw_content)
     return {
         "schema": "2.0",
         "config": {
             "update_multi": True,
             "wide_screen_mode": True,
-            "summary": {"content": clean_card_summary(summary or content)},
+            "summary": {"content": clean_card_summary(summary or raw_content)},
         },
         "body": {
             "elements": [
@@ -1136,7 +1395,7 @@ def build_collapsible_process_panel(
         retry_label = i18n.tr("**重试记录**", "**Retries**", lang=eff_lang)
         sections.append(retry_label + "\n" + "\n".join(f"- {r}" for r in norm_retries))
 
-    body_md = "\n\n".join(sections) or i18n.tr("（无详细信息）", "(no details)", lang=eff_lang)
+    body_md = protect_markdown_urls("\n\n".join(sections)) or i18n.tr("（无详细信息）", "(no details)", lang=eff_lang)
     capped_md = _truncate_utf8(body_md, max(256, int(max_bytes)))
 
     return {
@@ -1248,5 +1507,6 @@ __all__ = [
     "format_turn_footer",
     "has_markdown_formatting",
     "normalize_secret_kind",
+    "protect_markdown_urls",
     "sanitize_process_text",
 ]
