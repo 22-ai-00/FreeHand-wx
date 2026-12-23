@@ -376,3 +376,85 @@ def test_server_and_cli_notify_feishu_text_mentions_end_to_end(tmp_path, monkeyp
         feishu.stop()
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_gateway_manager_notify_owner_auto_reply_and_mentions_guards(tmp_path):
+    feishu_calls: list[tuple[str, dict, dict]] = []
+
+    class _FakeChannel:
+        async def send(self, to, payload, opts=None):
+            feishu_calls.append((to, dict(payload), dict(opts or {})))
+            return SimpleNamespace(success=True, message_id=f"om_{len(feishu_calls)}", error=None, raw={"code": 0})
+
+    class _StubTelegramAdapter:
+        platform = "telegram"
+        max_message_chars = 4000
+
+        def __init__(self) -> None:
+            self.sent: list[OutboundMessage] = []
+
+        def send(self, message: OutboundMessage) -> str:
+            self.sent.append(message)
+            return f"tg_{len(self.sent)}"
+
+        def status(self) -> dict[str, str]:
+            return {"platform": self.platform, "state": "connected"}
+
+    store = ChannelStore(tmp_path / "channels.json")
+    store.allow_owner("feishu", "ou_owner")
+    store.allow_owner("telegram", "tg_owner")
+    store.record_owner_dm("feishu", "oc_owner_dm", user_id="ou_owner")
+    store.record_owner_dm("telegram", "tg_owner_dm", user_id="tg_owner")
+
+    telegram = _StubTelegramAdapter()
+    feishu = FeishuAdapter(
+        {"app_id": "cli_test", "app_secret": "sec_test", "bot_open_id": "ou_self"},
+        channel=_FakeChannel(),
+    )
+    gw = GatewayManager(SimpleNamespace(), store=store, adapters={"telegram": telegram, "feishu": feishu})
+    try:
+        # Ensure Telegram is primary and ranked ahead of Feishu.
+        assert [c[0] for c in gw._owner_dm_candidates()] == ["telegram", "feishu"]
+
+        # auto + reply_to + chat_id (no explicit platform) fails closed with zero sends.
+        bad_reply = gw.notify_owner("hi", channel="auto", reply_to="om_123", chat_id="oc_456")
+        assert bad_reply["delivered"] is False
+        assert bad_reply["error_code"] == "invalid_request"
+        assert telegram.sent == []
+        assert feishu_calls == []
+
+        # auto + mentions + chat_id (no explicit platform) fails closed with zero sends.
+        bad_mentions_chat = gw.notify_owner(
+            "hi",
+            channel="auto",
+            mentions=["ou_peer:PeerBot"],
+            chat_id="oc_456",
+        )
+        assert bad_mentions_chat["delivered"] is False
+        assert bad_mentions_chat["error_code"] == "invalid_request"
+        assert bad_mentions_chat["chat_id"] == "oc_456"
+        assert telegram.sent == []
+        assert feishu_calls == []
+
+        # auto + mentions skips Telegram even when Telegram is primary, delivering via Feishu with mention intact.
+        ok_mentions = gw.notify_owner("Ping peer", channel="auto", mentions=["ou_peer:PeerBot"])
+        assert ok_mentions["delivered"] is True
+        assert ok_mentions["platform"] == "feishu"
+        assert ok_mentions["chat_id"] == "oc_owner_dm"
+        assert telegram.sent == []
+        assert len(feishu_calls) == 1
+        assert feishu_calls[0][1]["text"] == '<at user_id="ou_peer">PeerBot</at> Ping peer'
+
+        # auto + mentions with only a non-Feishu owner DM paired fails closed with zero sends.
+        tg_store = ChannelStore(tmp_path / "tg_only_channels.json")
+        tg_store.allow_owner("telegram", "tg_owner")
+        tg_store.record_owner_dm("telegram", "tg_owner_dm", user_id="tg_owner")
+        tg_only = _StubTelegramAdapter()
+        gw_tg_only = GatewayManager(SimpleNamespace(), store=tg_store, adapters={"telegram": tg_only})
+        bad_no_feishu = gw_tg_only.notify_owner("Ping peer", channel="auto", mentions=["ou_peer:PeerBot"])
+        assert bad_no_feishu["delivered"] is False
+        assert bad_no_feishu["error_code"] == "invalid_request"
+        assert bad_no_feishu["attempts"] == []
+        assert tg_only.sent == []
+    finally:
+        feishu.stop()
