@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
@@ -90,18 +92,64 @@ def validate(value: Any) -> dict[str, Any]:
     return value
 
 
-def summary_max_tokens(cfg: dict[str, Any]) -> int:
+@lru_cache(maxsize=1)
+def _bundled_model_limits() -> dict[str, int]:
+    try:
+        path = Path(__file__).resolve().parent.parent / "model-metadata.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(models, dict):
+            return {}
+        return {
+            k: v["max_output_tokens"]
+            for k, v in models.items()
+            if isinstance(v, dict)
+            and type(v.get("max_output_tokens")) is int
+            and v["max_output_tokens"] > 0
+        }
+    except (OSError, ValueError):
+        return {}
+
+
+def _bundled_model_output_limit(model: Any) -> int | None:
+    raw = str(model or "").strip()
+    if not raw:
+        return None
+    limits = _bundled_model_limits()
+    if not limits:
+        return None
+    plain = raw.split("@", 1)[0]
+    bare = plain.rsplit("/", 1)[-1]
+    stem = bare.split(":", 1)[0]
+    keys = dict.fromkeys(
+        (raw, plain, bare, stem, raw.lower(), plain.lower(), bare.lower(), stem.lower())
+    )
+    for key in keys:
+        limit = limits.get(key)
+        if type(limit) is int and limit > 0:
+            return limit
+    return None
+
+
+def summary_max_tokens(cfg: dict[str, Any], *, model_limit: int | None = None) -> int:
     """Output token budget for a compaction summary request.
 
     Reasoning models count thinking tokens against max_output_tokens/max_tokens;
     at xhigh/max effort, 16,384 can be consumed by thinking before summary text finishes.
-    Uses 64,000 (matching the 64k ceiling of older models) unless an explicit cap is set.
+    Uses up to 64,000 clamped to known model output limits unless an explicit cap is set.
     """
     explicit = cfg.get("max_output_tokens")
     if explicit:
         return int(explicit)
     effort = str(cfg.get("reasoning_effort") or "").strip().lower()
-    return HIGH_EFFORT_SUMMARY_MAX_TOKENS if effort in HIGH_SUMMARY_EFFORTS else SUMMARY_MAX_TOKENS
+    if effort not in HIGH_SUMMARY_EFFORTS:
+        return SUMMARY_MAX_TOKENS
+    limit = (
+        model_limit
+        if (type(model_limit) is int and model_limit > 0)
+        else _bundled_model_output_limit(cfg.get("model"))
+    )
+    return min(HIGH_EFFORT_SUMMARY_MAX_TOKENS, limit) if limit else HIGH_EFFORT_SUMMARY_MAX_TOKENS
 
 
 def settings(cfg: dict[str, Any]) -> dict[str, Any]:
