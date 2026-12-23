@@ -649,3 +649,104 @@ def test_topic_summary_skips_metadata_links_dates_and_parentheticals(tmp_path):
     assert "「智能体们」群" in recalled
     assert "核心业务与表达红线" in recalled
     assert "宿主机运行环境" in recalled
+
+
+def test_topic_summary_yaml_inline_comments(tmp_path):
+    root = tmp_path / "ray-home"
+
+    p_folded = _write_topic(
+        root,
+        "folded-comment",
+        (
+            "---\n"
+            "summary: > # folded\n"
+            "  First folded line # keep hash\n"
+            "  Second folded line.\n"
+            "aliases: [folded]\n"
+            "---\n"
+            "# Folded Comment\n"
+            "Body text.\n"
+        ),
+    )
+    assert recall._parse_topic_file(p_folded)["summary"] == "First folded line # keep hash Second folded line."
+
+    p_literal = _write_topic(
+        root,
+        "literal-comment",
+        (
+            "---\n"
+            "summary: | # literal\n"
+            "  Literal line one.\n"
+            "  Literal line two # kept.\n"
+            "---\n"
+            "# Literal Comment\n"
+            "Body text.\n"
+        ),
+    )
+    assert recall._parse_topic_file(p_literal)["summary"] == "Literal line one. Literal line two # kept."
+
+    p_dquoted = _write_topic(
+        root,
+        "dquoted-comment",
+        '---\nsummary: "Useful summary" # note\n---\n# Double Quoted\nBody.\n',
+    )
+    assert recall._parse_topic_file(p_dquoted)["summary"] == "Useful summary"
+
+    p_squoted = _write_topic(
+        root,
+        "squoted-comment",
+        "---\nsummary: 'Useful summary' # note\n---\n# Single Quoted\nBody.\n",
+    )
+    assert recall._parse_topic_file(p_squoted)["summary"] == "Useful summary"
+
+    p_hash_in_dquote = _write_topic(
+        root,
+        "hash-dquote",
+        '---\nsummary: "Keep # hash" # trailing comment\n---\n# Hash Double Quote\nBody.\n',
+    )
+    assert recall._parse_topic_file(p_hash_in_dquote)["summary"] == "Keep # hash"
+    assert recall._strip_yaml_inline_comment('"Say \\"hi\\" # inside\\\\" # comment') == '"Say \\"hi\\" # inside\\\\"'
+
+    p_hash_in_squote = _write_topic(
+        root,
+        "hash-squote",
+        "---\nsummary: 'It''s #1' # trailing comment\n---\n# Hash Single Quote\nBody.\n",
+    )
+    assert recall._strip_yaml_inline_comment("'It''s #1' # trailing comment") == "'It''s #1'"
+    assert recall._parse_topic_file(p_hash_in_squote)["summary"] == "It''s #1"
+
+    p_plain_hash = _write_topic(
+        root,
+        "plain-hash",
+        "---\nsummary: plain foo#bar # trailing comment\n---\n# Plain Hash\nBody.\n",
+    )
+    assert recall._parse_topic_file(p_plain_hash)["summary"] == "plain foo#bar"
+
+    p_apostrophe = _write_topic(
+        root,
+        "unquoted-apostrophe",
+        "---\nsummary: don't break # note\n---\n# Unquoted Apostrophe\nBody.\n",
+    )
+    assert recall._parse_topic_file(p_apostrophe)["summary"] == "don't break"
+
+    p_deferred = _write_topic(
+        root,
+        "deferred-comment",
+        (
+            "---\n"
+            "summary: # deferred\n"
+            "  Deferred indented summary line.\n"
+            "  Continuation # intact.\n"
+            "---\n"
+            "# Deferred Comment\n"
+            "Body.\n"
+        ),
+    )
+    assert recall._parse_topic_file(p_deferred)["summary"] == "Deferred indented summary line. Continuation # intact."
+
+    p_md_header = _write_topic(
+        root,
+        "md-header-hash",
+        "# Markdown Header Summary\nSummary: Keep # tag in markdown\nBody.\n",
+    )
+    assert recall._parse_topic_file(p_md_header)["summary"] == "Keep # tag in markdown"
