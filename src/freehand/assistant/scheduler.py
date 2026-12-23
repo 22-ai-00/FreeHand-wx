@@ -15,6 +15,7 @@ import json
 import math
 import os
 import queue
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -653,32 +654,94 @@ def _parse_focus_expand_interval_s(state: dict[str, Any]) -> float:
     return assistant_home.DEFAULT_FOCUS_EXPAND_INTERVAL_S
 
 
+_LEADING_CHANNEL_TAG_RE = re.compile(r"^\[channel:[^\n\]]+\]\s*")
+_INTERNAL_EPISODE_SOURCE_PREFIXES = ("worker-handback", "schedule:", "reflection:", "secret-card:")
+_INTERNAL_USER_TEXT_PREFIXES = ("[worker-handback]", "[secret-card-saved]", "[harness]")
+_LEGACY_IDLE_EXPLORE_PROMPT_PREFIX = (
+    "Silently explore and advance the top open idea shown in `[Pre-filter output]`."
+)
+
+
+def _default_idle_explore_prompt(
+    *,
+    ideas_cli: str | None = None,
+    notify_cli: str | None = None,
+) -> str:
+    ideas_cmd = ideas_cli or assistant_home.ideas_cli_command()
+    notify_cmd = notify_cli or assistant_home.notify_cli_command()
+    return (
+        "Silently run one idle-learning pass using the JSON in `[Pre-filter output]`.\n"
+        "- If `mode == \"idea\"` (or omitted): advance the top open idea; update its status/notes via "
+        f"`{ideas_cmd} update <id> --status exploring` or `done <id>`, and distill durable insights into "
+        "`MEMORY.md` / `topics/` / `MAP.md` (`[[links]]`).\n"
+        "- If `mode == \"focus_expand\"`: run concentric learning around `topic_slug` (`topic_title`, "
+        "`related_topics`, `recent_signals`). Inner ring: tighten the owner's workflows, scripts, or skills "
+        "for this topic. Outer ring: explore 1 adjacent layer of best practices or sharper mental models, "
+        "then distill reusable takeaways into `topics/<slug>.md`, `MAP.md`, `MEMORY.md`, `skills/`, or `bin/`.\n"
+        f"- Stay quiet by default (`handback='on_error'`). ONLY call `{notify_cmd} \"...\"` for a genuinely "
+        "high-value result worth interrupting the owner; for low-urgency notes, queue a single-surface mention "
+        f"with `{notify_cmd} \"...\" --mention` instead."
+    )
+
+
+def _is_legacy_idle_explore_prompt(prompt: str) -> bool:
+    clean = str(prompt or "").strip()
+    if not clean.startswith(_LEGACY_IDLE_EXPLORE_PROMPT_PREFIX):
+        return False
+    if "focus_expand" in clean:
+        return False
+    return ("--status exploring" in clean and "MEMORY.md" in clean and "--mention" in clean)
+
+
+def _clean_focus_episode_text(text: str) -> str:
+    from freehand.assistant import recall
+
+    cleaned = recall.strip_recalled_memory(str(text or ""))
+    while True:
+        leading = cleaned.lstrip()
+        stripped = _LEADING_CHANNEL_TAG_RE.sub("", leading, count=1)
+        if stripped == leading:
+            break
+        cleaned = stripped
+    cleaned = recall.strip_recalled_memory(cleaned)
+    return " ".join(cleaned.split())
+
+
 def _recent_episode_snippets(db_path: Path, now: float, *, days: int = 7, limit: int = 20) -> list[dict[str, str]]:
     if not db_path.is_file():
         return []
     cutoff = now - max(1, int(days)) * 86400.0
+    target_limit = max(1, int(limit))
+    fetch_limit = min(max(target_limit * 4, 40), 200)
     try:
         with contextlib.closing(_open_readonly(db_path)) as conn:
             rows = conn.execute(
                 """
-                SELECT user_text, assistant_text
+                SELECT source, user_text, assistant_text
                 FROM episodes
                 WHERE timestamp >= ?
                 ORDER BY timestamp DESC, id DESC
                 LIMIT ?
                 """,
-                (cutoff, max(1, int(limit))),
+                (cutoff, fetch_limit),
             ).fetchall()
     except (sqlite3.Error, OSError):
         return []
     out: list[dict[str, str]] = []
     for row in rows:
-        user_txt = " ".join(str(row["user_text"] or "").split())
+        source = str(row["source"] or "").strip()
+        if source.startswith(_INTERNAL_EPISODE_SOURCE_PREFIXES):
+            continue
+        user_txt = _clean_focus_episode_text(str(row["user_text"] or ""))
+        if user_txt.startswith(_INTERNAL_USER_TEXT_PREFIXES):
+            continue
         asst_txt = " ".join(str(row["assistant_text"] or "").split())
         if not user_txt and not asst_txt:
             continue
         snippet = _clip(f"{user_txt} -> {asst_txt}" if (user_txt and asst_txt) else (user_txt or asst_txt), 180)
         out.append({"user_text": user_txt, "assistant_text": asst_txt, "snippet": snippet})
+        if len(out) >= target_limit:
+            break
     return out
 
 
@@ -882,8 +945,36 @@ class SchedulerManager:
                             meta = {}
                         if isinstance(meta, dict) and meta.get("preset") == "living":
                             conn.execute("UPDATE schedules SET handback = 'on_error' WHERE id = ?", (row["id"],))
+            self._migrate_legacy_living_presets(conn)
             self._initialized_path = path
         return conn
+
+    @staticmethod
+    def _migrate_legacy_living_presets(conn: sqlite3.Connection) -> None:
+        """Upgrade untouched pre-v0.2.13 living idle-explore prompts to handle both idea and focus_expand."""
+        rows = conn.execute(
+            "SELECT id, prompt, metadata_json FROM schedules WHERE name = 'idle-explore' AND target = 'worker'"
+        ).fetchall()
+        to_upgrade: list[str] = []
+        for row in rows:
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except ValueError:
+                meta = {}
+            if not (isinstance(meta, dict) and meta.get("preset") == "living"):
+                continue
+            if _is_legacy_idle_explore_prompt(str(row["prompt"] or "")):
+                to_upgrade.append(str(row["id"]))
+        if not to_upgrade:
+            return
+        new_prompt = _default_idle_explore_prompt()
+        now = time.time()
+        with conn:
+            for sid in to_upgrade:
+                conn.execute(
+                    "UPDATE schedules SET prompt = ?, updated_at = ? WHERE id = ?",
+                    (new_prompt, now, sid),
+                )
 
     def _fetch_row_locked(self, conn: sqlite3.Connection, sched_id: str) -> sqlite3.Row:
         needle = str(sched_id or "").strip()
@@ -1209,23 +1300,17 @@ class SchedulerManager:
 
     def install_living_presets(self, *, enable: bool = False) -> dict[str, Any]:
         """Idempotently install idle-explore (30 min heartbeat) and daily-reflection (22:00 cron)."""
+        if self.db_path.is_file():
+            with self._lock, contextlib.closing(self._connect()):
+                pass
         existing = self.list_schedules()
         by_name = {s["name"]: s for s in existing}
         cron_cli = assistant_home.cron_cli_command()
         ideas_cli = assistant_home.ideas_cli_command()
         notify_cli = assistant_home.notify_cli_command()
-        explore_prompt = (
-            "Silently run one idle-learning pass using the JSON in `[Pre-filter output]`.\n"
-            "- If `mode == \"idea\"` (or omitted): advance the top open idea; update its status/notes via "
-            f"`{ideas_cli} update <id> --status exploring` or `done <id>`, and distill durable insights into "
-            "`MEMORY.md` / `topics/` / `MAP.md` (`[[links]]`).\n"
-            "- If `mode == \"focus_expand\"`: run concentric learning around `topic_slug` (`topic_title`, "
-            "`related_topics`, `recent_signals`). Inner ring: tighten the owner's workflows, scripts, or skills "
-            "for this topic. Outer ring: explore 1 adjacent layer of best practices or sharper mental models, "
-            "then distill reusable takeaways into `topics/<slug>.md`, `MAP.md`, `MEMORY.md`, `skills/`, or `bin/`.\n"
-            f"- Stay quiet by default (`handback='on_error'`). ONLY call `{notify_cli} \"...\"` for a genuinely "
-            "high-value result worth interrupting the owner; for low-urgency notes, queue a single-surface mention "
-            f"with `{notify_cli} \"...\" --mention` instead."
+        explore_prompt = _default_idle_explore_prompt(
+            ideas_cli=ideas_cli,
+            notify_cli=notify_cli,
         )
         specs = (
             (

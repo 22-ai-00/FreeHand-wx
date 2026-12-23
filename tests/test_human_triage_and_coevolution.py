@@ -742,3 +742,136 @@ def test_reflection_prompts_include_focus_blind_spots_and_outer_ring_tags(tmp_pa
         p_en = reflection.build_reflection_prompt(tier, home, ctx, lang="en")
         assert "--tags focus-expand,co-evolve" in p_en
         assert "blind spots" in p_en and "high-leverage" in p_en
+def test_focus_expand_filters_internal_episodes_and_channel_tags(tmp_path, capsys):
+    root = tmp_path / "ray-clean-signals"
+    home = assistant_home.AssistantHome(root)
+    home.bootstrap()
+    now = 1_800_000_000.0
+
+    ep_store = episodes.EpisodeStore(root / "episodes.sqlite")
+    # Only internal system episodes and no topics -> must skip quietly instead of synthesizing recent-focus.
+    ep_store.record_episode(
+        session_id="canon-1",
+        epoch_id=1,
+        turn_index=1,
+        source="worker-handback:abc1234567",
+        user_text="[worker-handback] 1 background worker(s) finished. (Origin channel: feishu:oc_1)",
+        assistant_text="Completed background check for feishu and ray.",
+        timestamp=now - 60.0,
+    )
+    ep_store.record_episode(
+        session_id="canon-1",
+        epoch_id=1,
+        turn_index=2,
+        source="canonical",
+        user_text="[worker-handback] Legacy unlabeled handback text",
+        assistant_text="Summary",
+        timestamp=now - 50.0,
+    )
+    ep_store.record_episode(
+        session_id="canon-1",
+        epoch_id=1,
+        turn_index=3,
+        source="secret-card:sc-1",
+        user_text="[secret-card-saved] Updated provider key",
+        assistant_text="Saved",
+        timestamp=now - 40.0,
+    )
+    assert sched_mod.check_idle_explore(root, now_ts=now) == 1
+    assert capsys.readouterr().out == ""
+
+    # Real Feishu owner message wrapped in recalled-memory + channel tag about kernel QA (not feishu/ray).
+    ep_store.record_episode(
+        session_id="canon-1",
+        epoch_id=1,
+        turn_index=4,
+        source="gateway:feishu",
+        user_text=(
+            "<recalled-memory>\n- feishu-collab: Feishu bot notes\n</recalled-memory>\n"
+            "[channel: feishu | secret-card: ray gateway secret-card]\n"
+            "Please audit kernel panic crash dumps on desktop OS."
+        ),
+        assistant_text="Checking desktop OS kernel panic logs.",
+        timestamp=now - 30.0,
+    )
+    (root / "topics" / "feishu-collab.md").write_text(
+        "---\naliases:\n  - feishu\n  - ray\n---\n# Feishu Collab\nBot collab guide.\n",
+        encoding="utf-8",
+    )
+    (root / "topics" / "kernel-qa.md").write_text(
+        "---\naliases:\n  - kernel\n  - desktop OS\n---\n# Kernel QA\nCrash dump triage.\n",
+        encoding="utf-8",
+    )
+
+    assert sched_mod.check_idle_explore(root, now_ts=now) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mode"] == "focus_expand"
+    assert payload["topic_slug"] == "kernel-qa"
+    assert len(payload["recent_signals"]) == 1
+    sig = payload["recent_signals"][0]
+    assert "[worker-handback]" not in sig
+    assert "[channel:" not in sig
+    assert "<recalled-memory>" not in sig
+    assert "Please audit kernel panic crash dumps on desktop OS." in sig
+
+
+def test_legacy_living_idle_explore_prompt_migrates_safely(tmp_path):
+    db_path = tmp_path / "schedules.sqlite"
+    mgr_init = sched_mod.SchedulerManager(None, db_path=db_path)
+    legacy_prompt = (
+        "Silently explore and advance the top open idea shown in `[Pre-filter output]`.\n"
+        "- Update its status/notes via `ray ideas update <id> --status exploring` or `done <id>`.\n"
+        "- Record genuinely durable insights in `MEMORY.md` / `topics/` / `MAP.md` (`[[links]]`).\n"
+        "- ONLY call `ray notify \"...\"` if you produce a concrete, high-value result worth interrupting "
+        "the owner; for low-urgency notes, queue a single-surface mention with `ray notify \"...\" --mention` instead."
+    )
+    living = mgr_init.add_schedule(
+        name="idle-explore",
+        kind="heartbeat",
+        interval_s=1800.0,
+        prompt=legacy_prompt,
+        target="worker",
+        handback="on_error",
+        metadata={"preset": "living"},
+        enabled=True,
+    )
+    custom_living = mgr_init.add_schedule(
+        name="idle-explore",
+        kind="heartbeat",
+        interval_s=3600.0,
+        prompt="Custom owner idle exploration instructions.",
+        target="worker",
+        handback="on_error",
+        metadata={"preset": "living"},
+        enabled=True,
+    )
+    non_living = mgr_init.add_schedule(
+        name="idle-explore",
+        kind="heartbeat",
+        interval_s=3600.0,
+        prompt=legacy_prompt,
+        target="worker",
+        handback="always",
+        metadata={},
+        enabled=True,
+    )
+
+    # install_living_presets() on an already-enabled legacy DB must also run the migration immediately.
+    mgr_reopened = sched_mod.SchedulerManager(None, db_path=db_path)
+    preset_res = mgr_reopened.install_living_presets(enable=True)
+    idle_kept = next(s for s in preset_res["existing"] if s["id"] == living["id"])
+    assert 'mode == "focus_expand"' in idle_kept["prompt"]
+    upgraded = mgr_reopened.get_schedule(living["id"])
+    assert 'mode == "focus_expand"' in upgraded["prompt"]
+    assert 'mode == "idea"' in upgraded["prompt"]
+    assert upgraded["handback"] == "on_error"
+    assert upgraded["enabled"] is True
+
+    # Custom prompt and non-living schedule must remain untouched.
+    assert mgr_reopened.get_schedule(custom_living["id"])["prompt"] == "Custom owner idle exploration instructions."
+    assert mgr_reopened.get_schedule(non_living["id"])["prompt"] == legacy_prompt
+
+    # Idempotent on subsequent opens (updated_at unchanged).
+    first_updated_at = upgraded["updated_at"]
+    mgr_again = sched_mod.SchedulerManager(None, db_path=db_path)
+    assert mgr_again.get_schedule(living["id"])["updated_at"] == first_updated_at
