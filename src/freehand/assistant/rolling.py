@@ -200,10 +200,24 @@ def _epoch_path(session_dir: Path) -> Path:
     return session_dir / ".state" / "epoch.json"
 
 
+def _turn_fingerprint(fields: dict[str, Any]) -> str:
+    payload = "\x1f".join([
+        str(fields.get("user_text") or ""),
+        str(fields.get("assistant_text") or ""),
+        str(fields.get("tool_summary") or ""),
+    ])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
 def _default_epoch_state() -> dict[str, Any]:
     return {
         "epoch_id": 1,
         "carried_turns": 0,
+        "next_turn_index": 1,
+        "last_turn_fp": "",
+        "last_turn_pos": -1,
+        "last_turn_index": 0,
+        "recorded_turns": {},
         "last_turn_ts": None,
         "last_rollover_ts": None,
         "last_rollover_reason": "",
@@ -272,12 +286,27 @@ def record_completed_turn(
     epoch_id = int(ep_state.get("epoch_id") or 1)
     carried = int(ep_state.get("carried_turns") or 0)
     idx = len(turns) - 1
-    if idx < carried:
-        return None
     start, end = turns[idx]
     turn_items = items[start:end]
-    turn_index = idx - carried + 1
     fields = episodes.extract_turn_fields(turn_items, fallback_assistant=fallback_assistant)
+    fp = _turn_fingerprint(fields)
+    recorded_raw = ep_state.get("recorded_turns")
+    has_recorded_map = "recorded_turns" in ep_state and isinstance(recorded_raw, dict)
+    recorded = dict(recorded_raw) if isinstance(recorded_raw, dict) else {}
+    next_idx = int(ep_state.get("next_turn_index") or max(1, idx - carried + 1))
+
+    last_pos = int(ep_state.get("last_turn_pos", -1))
+    last_fp = str(ep_state.get("last_turn_fp") or "")
+    last_tidx = int(ep_state.get("last_turn_index") or 0)
+    if idx == last_pos and fp == last_fp and last_tidx >= 1:
+        turn_index = last_tidx
+    elif idx < carried and ((not has_recorded_map) or recorded.get(str(idx)) == fp):
+        return None
+    else:
+        # Monotonic turn_index ensures /rewind or transcript trimming never overwrites prior episodes.
+        turn_index = max(next_idx, 1)
+        next_idx = turn_index + 1
+
     ep_store = store or episodes.EpisodeStore()
     rec = ep_store.record_episode(
         session_id=session_dir.name,
@@ -291,6 +320,12 @@ def record_completed_turn(
         source=source,
         timestamp=ts,
     )
+    recorded[str(idx)] = fp
+    ep_state["next_turn_index"] = max(next_idx, turn_index + 1)
+    ep_state["last_turn_fp"] = fp
+    ep_state["last_turn_pos"] = idx
+    ep_state["last_turn_index"] = turn_index
+    ep_state["recorded_turns"] = recorded
     ep_state["last_turn_ts"] = ts
     save_epoch_state(session_dir, ep_state)
     return rec
@@ -401,9 +436,17 @@ def rollover_session(
         if keep_turns is not None:
             requested = max(0, int(keep_turns))
             effective_keep = 0 if requested == 0 else min(requested, total - 1)
+        elif effective_reason == "threshold":
+            # Shrink kept tail gradually until kept items fit under max_tokens instead of wiping immediately.
+            effective_keep = min(cfg.keep_turns, max(0, total - 1))
+            while effective_keep > 0:
+                tail_start = turns[total - effective_keep][0]
+                if episodes.estimate_tokens(items[tail_start:]) < cfg.max_tokens:
+                    break
+                effective_keep -= 1
         elif total > cfg.keep_turns:
             effective_keep = cfg.keep_turns
-        elif force or effective_reason == "threshold":
+        elif force:
             effective_keep = 0
         else:
             effective_keep = max(0, total - 1)
@@ -450,12 +493,27 @@ def rollover_session(
                 range_start = float(meta_t0)
             else:
                 range_start = range_end
-        new_turn_indices = list(range(carried, total))
-        for pos in new_turn_indices:
+        recorded_raw = ep_state.get("recorded_turns")
+        has_recorded_map = "recorded_turns" in ep_state and isinstance(recorded_raw, dict)
+        recorded = dict(recorded_raw) if isinstance(recorded_raw, dict) else {}
+        next_idx = int(ep_state.get("next_turn_index") or max(1, total - carried + 1))
+        if not has_recorded_map:
+            next_idx = 1
+        for pos in range(total):
             start, end = turns[pos]
             turn_items = items[start:end]
-            turn_index = pos - carried + 1
             fields = episodes.extract_turn_fields(turn_items)
+            fp = _turn_fingerprint(fields)
+            if recorded.get(str(pos)) == fp:
+                continue
+            if not has_recorded_map and pos < carried:
+                continue
+            if not has_recorded_map:
+                turn_index = pos - carried + 1
+                next_idx = max(next_idx, turn_index + 1)
+            else:
+                turn_index = max(next_idx, 1)
+                next_idx = turn_index + 1
             rec = ep_store.record_episode(
                 session_id=session_dir.name,
                 epoch_id=epoch_id,
@@ -469,6 +527,7 @@ def rollover_session(
                 timestamp=range_end,
                 preserve_existing_meta=True,
             )
+            recorded[str(pos)] = fp
             archived_ids.append(int(rec["id"]))
 
         # Step 2: Write immutable epoch snapshot JSON under assistant_home/epochs/ BEFORE touching transcript.json.
@@ -547,9 +606,18 @@ def rollover_session(
         with journal_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(journal_rec, ensure_ascii=False) + "\n")
 
+        kept_recorded = {
+            str(i): _turn_fingerprint(episodes.extract_turn_fields(items[s:e]))
+            for i, (s, e) in enumerate(kept_turns)
+        }
         new_state = {
             "epoch_id": next_epoch,
             "carried_turns": len(kept_turns),
+            "next_turn_index": 1,
+            "last_turn_fp": kept_recorded.get(str(len(kept_turns) - 1), ""),
+            "last_turn_pos": -1,
+            "last_turn_index": 0,
+            "recorded_turns": kept_recorded,
             "last_turn_ts": ep_state.get("last_turn_ts"),
             "last_rollover_ts": ts,
             "last_rollover_reason": effective_reason,
@@ -589,7 +657,14 @@ def rollover_controller(
     """Run rollover_session on a Hub Controller and synchronize its in-memory Agent state."""
     if not allow_busy and getattr(controller, "busy", False):
         return {"rolled": False, "reason": "busy", "error": "Cannot rollover while a turn is running."}
+    # Wait for any trailing background snapshot outside controller.lock so checkpoint.lock is released
+    # before session.locked() runs (the snapshot callback itself acquires controller.lock).
+    last_snap = getattr(controller, "_last_snap", None)
+    if last_snap is not None and hasattr(last_snap, "wait"):
+        last_snap.wait(timeout=10.0)
     with controller.lock:
+        if not allow_busy and getattr(controller, "busy", False):
+            return {"rolled": False, "reason": "busy", "error": "Cannot rollover while a turn is running."}
         res = rollover_session(
             controller.dir,
             force=force,

@@ -281,12 +281,17 @@ def _inspect_session_outcome(session_dir: Path) -> tuple[str, str, str]:
         return "interrupted", "", "Worker interrupted by daemon restart (session missing)."
     last_turn_end: dict[str, Any] | None = None
     saw_user = False
+    saw_assistant_after_user = False
     try:
         for ev in export.journal(session_dir):
             kind = ev.get("kind")
             if kind == "user" and not ev.get("queued"):
                 saw_user = True
+                saw_assistant_after_user = False
                 last_turn_end = None
+            elif kind == "assistant" and saw_user:
+                if str(ev.get("text") or "").strip():
+                    saw_assistant_after_user = True
             elif kind == "turn_end":
                 last_turn_end = ev
             elif kind == "interrupt":
@@ -296,13 +301,27 @@ def _inspect_session_outcome(session_dir: Path) -> tuple[str, str, str]:
     if last_turn_end is not None and (saw_user or last_turn_end.get("status")):
         turn_status = str(last_turn_end.get("status") or "")
         turn_summary = str(last_turn_end.get("summary") or "").strip()
-        if turn_status in ("replied", "done"):
+        if turn_status in ("replied", "done", "completed"):
             final_text = _last_assistant_text(session_dir) or turn_summary
             return "completed", _clip_summary(final_text), ""
         if turn_status in _FAILED_TURN_STATUSES:
             return "failed", "", _clip_summary(turn_summary or f"Worker stopped: {turn_status}", 600)
         if turn_status == "interrupted":
             return "interrupted", "", "Worker interrupted by daemon restart."
+    meta = assistant_home._read_json(session_dir / ".state" / "meta.json")
+    meta_status = str(meta.get("status") or "").strip().lower()
+    finish_summary = str(meta.get("finish_summary") or "").strip()
+    if meta_status in ("replied", "done", "completed"):
+        final_text = _last_assistant_text(session_dir) or finish_summary
+        return "completed", _clip_summary(final_text), ""
+    if meta_status in _FAILED_TURN_STATUSES:
+        return "failed", "", _clip_summary(finish_summary or f"Worker stopped: {meta_status}", 600)
+    if meta_status == "idle" and saw_user and saw_assistant_after_user:
+        final_text = _last_assistant_text(session_dir) or finish_summary
+        if final_text:
+            return "completed", _clip_summary(final_text), ""
+    if meta_status == "interrupted":
+        return "interrupted", "", "Worker interrupted by daemon restart."
     return "interrupted", "", "Worker interrupted by daemon restart before completing."
 
 
@@ -872,8 +891,36 @@ class WorkerManager:
                     controller.listeners.remove(inbox.put)
             with self._lock:
                 self._active_watchers.discard(wid)
+            if finalized and not self._shutting_down:
+                self._evict_controller(controller)
             if finalized or not self._shutting_down:
                 self._drain_queue()
+
+    def _evict_controller(self, controller: Controller) -> None:
+        sid = controller.dir.name
+        canonical_sid = assistant_home.get_canonical_session_id()
+        if (canonical_sid and sid == canonical_sid) or assistant_home.is_canonical_session(controller.dir):
+            return
+        should_close = False
+        hub = self.hub
+        controllers = getattr(hub, "controllers", None) if hub is not None else None
+        hub_lock = getattr(hub, "lock", None) if hub is not None else None
+        if isinstance(controllers, dict):
+            lock_ctx = hub_lock if hub_lock is not None else contextlib.nullcontext()
+            with lock_ctx:
+                cur = controllers.get(sid)
+                if cur is controller and not getattr(controller, "busy", False):
+                    controllers.pop(sid, None)
+                    should_close = True
+                elif cur is None and not getattr(controller, "busy", False):
+                    should_close = True
+        if should_close:
+            close_fn = getattr(controller, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+            else:
+                controller.closed = True
 
     def _finalize_worker(self, wid: str, generation: int, status: str, summary: str, error: str) -> bool:
         now = time.time()
@@ -966,13 +1013,16 @@ class WorkerManager:
         """Cancel a queued or running worker without affecting the canonical foreground session."""
         if not self.db_path.is_file():
             raise WorkerNotFoundError(f"No worker matches {worker_id!r}.")
+        hook: Callable[[dict[str, Any]], None] | None = None
+        canceled_queued = False
+        schedule = False
         with self._lock, contextlib.closing(self._connect()) as conn:
             row = self._fetch_row_locked(conn, worker_id)
             rec = _row_to_dict(row)
             wid = rec["id"]
             if rec["status"] == "queued":
                 with conn:
-                    conn.execute(
+                    cur = conn.execute(
                         """
                         UPDATE workers
                         SET status = 'canceled', error = 'Canceled before start.', finished_at = ?
@@ -980,15 +1030,20 @@ class WorkerManager:
                         """,
                         (time.time(), wid),
                     )
-                schedule = should_handback(rec.get("handback"), "canceled")
-                canceled_queued = True
-            else:
-                schedule = False
-                canceled_queued = False
+                if cur.rowcount > 0:
+                    hook = self._finalize_hooks.pop(wid, None)
+                    schedule = should_handback(rec.get("handback"), "canceled")
+                    canceled_queued = True
         if canceled_queued:
+            worker_rec = self.get_worker(wid)
+            if hook is not None:
+                try:
+                    hook(worker_rec)
+                except Exception:  # noqa: BLE001
+                    pass
             if schedule:
                 self._schedule_handback()
-            return {"worker": self.get_worker(wid), "canceled": True, "already_terminal": False}
+            return {"worker": worker_rec, "canceled": True, "already_terminal": False}
 
         if rec["status"] != "running":
             return {"worker": rec, "canceled": False, "already_terminal": True}

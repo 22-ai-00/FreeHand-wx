@@ -94,6 +94,7 @@ STRIP_API_KEY_ENVS: tuple[str, ...] = (
     "ANTHROPIC_BASE_URL",
     "FREEHAND_API_KEY",
     "FREEHAND_API_BASE",
+    "FREEHAND_BRIDGE_TOKEN",
 )
 
 _BUILTIN_DENY_TOOLS: frozenset[str] = frozenset({
@@ -344,9 +345,14 @@ class _StandaloneBridgeHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            for chunk in sse_iter:
-                self.wfile.write(chunk)
-                self.wfile.flush()
+            try:
+                for chunk in sse_iter:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            finally:
+                close_fn = getattr(sse_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
             return
         try:
             res = execute_chat_completions_rich(payload, headers=req_headers)
@@ -403,7 +409,7 @@ def resolve_bridge_endpoint(
         for state in (daemon.read_state(), attach._read_hub_state()):
             if state is not None and daemon.ping(state) is not None:
                 base = str(state["url"]).split("/?", 1)[0].rstrip("/")
-                return f"{base}/api/bridge/v1", str(state["token"])
+                return f"{base}/api/bridge/v1", str(state.get("bridge_token") or state["token"])
     except Exception:  # noqa: BLE001
         pass
     if not start_ephemeral:
@@ -2355,100 +2361,108 @@ class AgyACPSessionManager:
             raise first_event[1]
 
         def _gen() -> Iterator[bytes]:
-            cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
-            created = int(time.time())
-            chunks: list[str] = []
-            yield _sse_event({
-                "id": cid,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": raw_model,
-                "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
-            })
-            pending: tuple[str, Any] | None = first_event
-            while True:
-                if pending is not None:
-                    kind, data = pending
-                    pending = None
-                else:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        self._drop_session(key, expected=sess)
-                        yield _sse_event({"error": {"message": "agy-sub timed out", "code": "CLI_TIMEOUT"}})
-                        yield b"data: [DONE]\n\n"
-                        return
-                    try:
-                        kind, data = sess.next_event(rem)
-                    except BridgeError as exc:
-                        self._drop_session(key, expected=sess)
-                        yield _sse_event({"error": {"message": str(exc), "code": exc.code}})
-                        yield b"data: [DONE]\n\n"
-                        return
-                if kind == "text":
-                    piece = str(data)
-                    if piece:
-                        chunks.append(piece)
+            completed = False
+            try:
+                cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+                created = int(time.time())
+                chunks: list[str] = []
+                yield _sse_event({
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": raw_model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                })
+                pending: tuple[str, Any] | None = first_event
+                while True:
+                    if pending is not None:
+                        kind, data = pending
+                        pending = None
+                    else:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            self._drop_session(key, expected=sess)
+                            yield _sse_event({"error": {"message": "agy-sub timed out", "code": "CLI_TIMEOUT"}})
+                            yield b"data: [DONE]\n\n"
+                            return
+                        try:
+                            kind, data = sess.next_event(rem)
+                        except BridgeError as exc:
+                            self._drop_session(key, expected=sess)
+                            yield _sse_event({"error": {"message": str(exc), "code": exc.code}})
+                            yield b"data: [DONE]\n\n"
+                            return
+                    if kind == "text":
+                        piece = str(data)
+                        if piece:
+                            chunks.append(piece)
+                            yield _sse_event({
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": raw_model,
+                                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                            })
+                    elif kind == "tool_call":
+                        tc = sess.complete_tool_call(data)
+                        fn = tc["function"]
                         yield _sse_event({
                             "id": cid,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": raw_model,
-                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": tc["id"],
+                                        "type": "function",
+                                        "function": {"name": fn["name"], "arguments": fn["arguments"]},
+                                    }]
+                                },
+                                "finish_reason": None,
+                            }],
                         })
-                elif kind == "tool_call":
-                    tc = sess.complete_tool_call(data)
-                    fn = tc["function"]
-                    yield _sse_event({
-                        "id": cid,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": raw_model,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {
-                                "tool_calls": [{
-                                    "index": 0,
-                                    "id": tc["id"],
-                                    "type": "function",
-                                    "function": {"name": fn["name"], "arguments": fn["arguments"]},
-                                }]
-                            },
-                            "finish_reason": None,
-                        }],
-                    })
-                    yield _sse_event({
-                        "id": cid,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": raw_model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                        "usage": map_acp_usage(
-                            None,
-                            fallback_prompt_chars=sess.last_prompt_chars,
-                            text="".join(chunks),
-                            tool_calls=[tc],
-                        ),
-                    })
-                    yield b"data: [DONE]\n\n"
-                    return
-                elif kind == "done":
-                    full_text = "".join(chunks).strip()
-                    usage = sess.complete_turn(full_text, data if isinstance(data, dict) else {})
-                    yield _sse_event({
-                        "id": cid,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": raw_model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        "usage": usage,
-                    })
-                    yield b"data: [DONE]\n\n"
-                    return
-                elif kind == "error":
+                        yield _sse_event({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": raw_model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                            "usage": map_acp_usage(
+                                None,
+                                fallback_prompt_chars=sess.last_prompt_chars,
+                                text="".join(chunks),
+                                tool_calls=[tc],
+                            ),
+                        })
+                        yield b"data: [DONE]\n\n"
+                        completed = True
+                        return
+                    elif kind == "done":
+                        full_text = "".join(chunks).strip()
+                        usage = sess.complete_turn(full_text, data if isinstance(data, dict) else {})
+                        yield _sse_event({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": raw_model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "usage": usage,
+                        })
+                        yield b"data: [DONE]\n\n"
+                        completed = True
+                        return
+                    elif kind == "error":
+                        self._drop_session(key, expected=sess)
+                        yield _sse_event({"error": {"message": str(data), "code": getattr(data, "code", "CLI_FAILED")}})
+                        yield b"data: [DONE]\n\n"
+                        return
+            finally:
+                # Early client disconnect or /stop must drop the parked session so stale prompt threads never leak.
+                if not completed:
                     self._drop_session(key, expected=sess)
-                    yield _sse_event({"error": {"message": str(data), "code": getattr(data, "code", "CLI_FAILED")}})
-                    yield b"data: [DONE]\n\n"
-                    return
 
         return _gen()
 
@@ -3189,8 +3203,13 @@ def stream_chat_completions(
             return raw_model, gen
         except _FallbackToReplay:
             pass
+    replay_payload = payload
+    if backend == "agy-sub":
+        replay_payload = {**payload, "engine": ACP_ENGINE_REPLAY}
+        if isinstance(payload.get("freehand_bridge"), dict):
+            replay_payload["freehand_bridge"] = {**payload["freehand_bridge"], "engine": ACP_ENGINE_REPLAY}
     res = execute_chat_completions_rich(
-        {**payload, "engine": ACP_ENGINE_REPLAY} if backend == "agy-sub" else payload,
+        replay_payload,
         timeout_s=timeout_s,
         runner=runner,
         headers=headers,

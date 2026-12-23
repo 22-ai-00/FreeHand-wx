@@ -542,6 +542,10 @@ GITIGNORE_ENTRIES: tuple[str, ...] = (
     "*.db",
     "*.db*",
     "*.lock",
+    ".*.tmp",
+    "auth.json",
+    "*credential*",
+    "id_rsa*",
     "attachments/",
     "logs/",
     "sessions/",
@@ -574,6 +578,10 @@ _FORBIDDEN_FILE_PATTERNS = (
     "*.db",
     "*.db*",
     "*.lock",
+    ".*.tmp",
+    "auth.json",
+    "*credential*",
+    "id_rsa*",
     "*.pyc",
     ".ds_store",
 )
@@ -938,7 +946,7 @@ def atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
@@ -1271,6 +1279,8 @@ class AssistantHome:
             "-c",
             "core.fsmonitor=false",
             "-c",
+            "core.quotePath=false",
+            "-c",
             "commit.gpgsign=false",
             "-c",
             "user.name=Ray",
@@ -1284,6 +1294,8 @@ class AssistantHome:
             env=_git_env(),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=check,
         )
@@ -1341,8 +1353,42 @@ class AssistantHome:
             if remaining:
                 self._git("rm", "--cached", "-f", "--", *remaining, check=False)
 
+    def _status_entries(self) -> list[tuple[str, str]]:
+        proc = self._git("status", "--porcelain", "-z", "-uall", check=False)
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        tokens = proc.stdout.split("\0")
+        entries: list[tuple[str, str]] = []
+        idx = 0
+        while idx < len(tokens):
+            rec = tokens[idx]
+            idx += 1
+            if len(rec) < 4:
+                continue
+            xy = rec[:2]
+            path = rec[3:]
+            if "R" in xy or "C" in xy:
+                if idx < len(tokens):
+                    idx += 1
+            if path:
+                entries.append((xy, path))
+        return entries
+
     def _stage_allowed(self) -> list[str]:
-        self._git("add", "-A", check=True)
+        # Enumerate paths before staging so forbidden files never enter .git/objects/ via `git add -A`.
+        allowed: list[str] = []
+        seen: set[str] = set()
+        for xy, rel_path in self._status_entries():
+            # Already-staged entries without unstaged worktree changes (e.g. git rm/mv) must not be passed to git add.
+            if xy != "??" and xy[1] == " ":
+                continue
+            if not rel_path or _is_forbidden_path(rel_path) or rel_path in seen:
+                continue
+            seen.add(rel_path)
+            allowed.append(rel_path)
+        for i in range(0, len(allowed), 200):
+            chunk = allowed[i : i + 200]
+            self._git("add", "--", *chunk, check=True)
         self._unstage_forbidden()
         proc = self._git("diff", "--cached", "--name-only", "-z", check=False)
         if proc.returncode != 0 or not proc.stdout:
@@ -1437,7 +1483,10 @@ class AssistantHome:
     ) -> dict[str, Any]:
         """Auto-commit any changes to tracked persona, memory, skills, or bin files."""
         with _LOCK:
-            self.bootstrap()
+            if not (self.git_dir.is_dir() and self.self_path.is_file()):
+                self.bootstrap()
+            else:
+                self._ensure_private_root()
             status = self._git("status", "--porcelain", check=False)
             head = self._head_sha()
             if status.returncode != 0 or not status.stdout.strip():
@@ -1549,6 +1598,22 @@ class AssistantHome:
                     "commit": sha,
                     "short": short,
                     "subject": subject,
+                }
+            dirty_files = sorted({
+                rel_path
+                for xy, rel_path in self._status_entries()
+                if xy != "??" or not _is_forbidden_path(rel_path)
+            })
+            if dirty_files:
+                return {
+                    "ok": False,
+                    "refused": True,
+                    "reason": "dirty_worktree",
+                    "error": (
+                        "Refusing to veto: assistant home has uncommitted changes "
+                        f"({', '.join(dirty_files[:5])}). Commit or discard them first."
+                    ),
+                    "dirty_files": dirty_files,
                 }
             parent_sha = parent_proc.stdout.strip()
             parent_subj_proc = self._git("log", "-n1", "--format=%s", parent_sha, check=False)

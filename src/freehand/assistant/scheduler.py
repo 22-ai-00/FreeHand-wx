@@ -261,40 +261,49 @@ class CronExpression:
         )
 
     def next_after(self, ts: float, *, tz: _dt.tzinfo | None = None) -> float:
-        base = _dt.datetime.fromtimestamp(float(ts), tz=tz)
-        candidate = base.replace(second=0, microsecond=0) + _dt.timedelta(minutes=1)
+        after_ts = float(ts)
+        start_ts = (math.floor(after_ts) // 60 + 1) * 60
+        candidate = _dt.datetime.fromtimestamp(start_ts, tz=tz).replace(second=0, microsecond=0)
         horizon_year = candidate.year + 5
         while candidate.year <= horizon_year:
             if candidate.month not in self.months:
                 year, month = candidate.year, candidate.month + 1
                 if month > 12:
                     year, month = year + 1, 1
-                candidate = candidate.replace(year=year, month=month, day=1, hour=0, minute=0)
+                candidate = candidate.replace(year=year, month=month, day=1, hour=0, minute=0, fold=0)
                 continue
             if not self._day_matches(candidate):
                 last_day = calendar.monthrange(candidate.year, candidate.month)[1]
                 if candidate.day < last_day:
-                    candidate = candidate.replace(day=candidate.day + 1, hour=0, minute=0)
+                    candidate = candidate.replace(day=candidate.day + 1, hour=0, minute=0, fold=0)
                 else:
                     year, month = candidate.year, candidate.month + 1
                     if month > 12:
                         year, month = year + 1, 1
-                    candidate = candidate.replace(year=year, month=month, day=1, hour=0, minute=0)
+                    candidate = candidate.replace(year=year, month=month, day=1, hour=0, minute=0, fold=0)
                 continue
             if candidate.hour not in self.hours:
                 if candidate.hour < 23:
-                    candidate = candidate.replace(hour=candidate.hour + 1, minute=0)
+                    candidate = candidate.replace(hour=candidate.hour + 1, minute=0, fold=0)
                 else:
-                    candidate = (candidate + _dt.timedelta(days=1)).replace(hour=0, minute=0)
+                    candidate = (candidate + _dt.timedelta(days=1)).replace(hour=0, minute=0, fold=0)
                 continue
             if candidate.minute not in self.minutes:
                 later = [m for m in sorted(self.minutes) if m > candidate.minute]
                 if later:
-                    candidate = candidate.replace(minute=later[0])
+                    candidate = candidate.replace(minute=later[0], fold=0)
                 else:
-                    candidate = (candidate + _dt.timedelta(hours=1)).replace(minute=0)
+                    candidate = (candidate + _dt.timedelta(hours=1)).replace(minute=0, fold=0)
                 continue
-            return candidate.timestamp()
+            # Pick the earliest UTC instant strictly after `ts` across DST fall-back fold=0/1.
+            best_ts: float | None = None
+            for fold in (0, 1):
+                cand_ts = candidate.replace(fold=fold).timestamp()
+                if cand_ts > after_ts and (best_ts is None or cand_ts < best_ts):
+                    best_ts = cand_ts
+            if best_ts is not None:
+                return best_ts
+            candidate = (candidate + _dt.timedelta(minutes=1)).replace(fold=0)
         raise ScheduleError(f"Cron expression {self.raw!r} did not match within 5 years.")
 
 
@@ -1291,12 +1300,12 @@ class SchedulerManager:
         try:
             with self._lock, contextlib.closing(self._connect()) as conn:
                 row = conn.execute(
-                    "SELECT kind, webhook_token FROM schedules WHERE id = ?",
+                    "SELECT kind, enabled, webhook_token FROM schedules WHERE id = ?",
                     (str(sched_id or "").strip(),),
                 ).fetchone()
         except (sqlite3.Error, OSError):
             return False
-        if row is None or row["kind"] != "webhook":
+        if row is None or row["kind"] != "webhook" or not row["enabled"]:
             return False
         expected = str(row["webhook_token"] or "")
         return bool(expected) and hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
@@ -1505,27 +1514,49 @@ class SchedulerManager:
                         run_id,
                     ),
                 )
-                conn.execute(
-                    """
-                    UPDATE schedules
-                    SET last_run_at = ?,
-                        last_status = ?,
-                        last_error = ?,
-                        run_count = run_count + ?,
-                        skip_count = skip_count + ?,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        now,
-                        status,
-                        _clip(error, 600),
-                        1 if increment_run else 0,
-                        1 if increment_skip else 0,
-                        now,
-                        sched_id,
-                    ),
-                )
+                if status == "skipped":
+                    # Preserve last_run_at on skips so idle-explore cooldown only measures real executions.
+                    conn.execute(
+                        """
+                        UPDATE schedules
+                        SET last_status = ?,
+                            last_error = ?,
+                            run_count = run_count + ?,
+                            skip_count = skip_count + ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            status,
+                            _clip(error, 600),
+                            1 if increment_run else 0,
+                            1 if increment_skip else 0,
+                            now,
+                            sched_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE schedules
+                        SET last_run_at = ?,
+                            last_status = ?,
+                            last_error = ?,
+                            run_count = run_count + ?,
+                            skip_count = skip_count + ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            now,
+                            status,
+                            _clip(error, 600),
+                            1 if increment_run else 0,
+                            1 if increment_skip else 0,
+                            now,
+                            sched_id,
+                        ),
+                    )
             row = conn.execute("SELECT * FROM schedule_runs WHERE id = ?", (run_id,)).fetchone()
         return _row_to_run(row)
 

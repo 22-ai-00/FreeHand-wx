@@ -1664,8 +1664,8 @@ class FeishuAdapter(PlatformAdapter):
                     model=str(prev.get("model") or ""),
                     models=list(prev.get("models") or []),
                     api_key=api_key,
-                    api_key_env=str(prev.get("api_key_env") or ""),
-                    auth=str(prev.get("auth") or ""),
+                    api_key_env="" if api_key else str(prev.get("api_key_env") or ""),
+                    auth="api_key" if api_key else str(prev.get("auth") or ""),
                     effort=str(prev.get("effort") or ""),
                     engine=str(prev.get("engine") or ""),
                     activate=bool(prev.get("active")),
@@ -1697,19 +1697,24 @@ class FeishuAdapter(PlatformAdapter):
                 prev_raw = pstore.get_profile(prof_name, include_secret=True)
             except Exception:  # noqa: BLE001
                 prev_raw = {}
-            eff_proto = str(prev_raw.get("protocol") or "openai-chat")
+            inferred_preset = str(prev_raw.get("preset") or "")
+            if not inferred_preset and prof_name in asst_providers.PROVIDER_PRESETS:
+                cand_preset = asst_providers.PROVIDER_PRESETS[prof_name]
+                if cand_preset.get("auth") != "subscription_bridge":
+                    inferred_preset = prof_name
+            eff_proto = str(prev_raw.get("protocol") or ("" if inferred_preset else "openai-chat"))
             eff_base = base_url or str(prev_raw.get("api_base") or "")
             eff_model = model or str(prev_raw.get("model") or "")
             saved = pstore.add_profile(
                 prof_name,
-                preset=str(prev_raw.get("preset") or ""),
+                preset=inferred_preset,
                 protocol=eff_proto,
                 api_base=eff_base,
                 model=eff_model,
                 models=list(prev_raw.get("models") or []) or None,
                 api_key=api_key,
-                api_key_env=str(prev_raw.get("api_key_env") or ""),
-                auth=str(prev_raw.get("auth") or "api_key"),
+                api_key_env="" if api_key else str(prev_raw.get("api_key_env") or ""),
+                auth="api_key" if api_key else str(prev_raw.get("auth") or "api_key"),
                 effort=str(prev_raw.get("effort") or ""),
                 engine=str(prev_raw.get("engine") or ""),
                 activate=activate,
@@ -1769,6 +1774,8 @@ class FeishuAdapter(PlatformAdapter):
             if not val:
                 continue
             cfg[fname] = val
+            # Clear stale env indirection so the newly saved literal secret is not shadowed.
+            cfg.pop(f"{fname}_env", None)
             if is_sec:
                 masked_parts.append(f"{fname}={asst_providers.mask_secret(val)}")
         cstore.set_adapter_config(target, cfg)
@@ -1873,7 +1880,8 @@ class FeishuAdapter(PlatformAdapter):
             if not chat_id:
                 opts["reply_target_gone"] = "fail"
         else:
-            opts = {"receive_id_type": "chat_id"}
+            recv_type = "open_id" if str(chat_id or "").strip().startswith("ou_") else "chat_id"
+            opts = {"receive_id_type": recv_type}
         res = await channel.send(chat_id, payload, opts)
         if getattr(res, "success", False):
             mid = str(getattr(res, "message_id", "") or "").strip()
@@ -1918,6 +1926,9 @@ class FeishuAdapter(PlatformAdapter):
         return self._deliver_raw(chat_id, msg_type, content, reply_to, reply_in_thread=reply_in_thread)
 
     def _default_resolve_dirs(self) -> list[Path]:
+        import tempfile
+        from freehand import session
+
         dirs: list[Path] = []
         configured = self.config.get("resolve_dirs")
         if isinstance(configured, (list, tuple)):
@@ -1931,6 +1942,15 @@ class FeishuAdapter(PlatformAdapter):
                     dirs.append(candidate)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            sdir = session.sessions_dir()
+            if sdir not in dirs:
+                dirs.append(sdir)
+        except Exception:  # noqa: BLE001
+            pass
+        for tmp_cand in (Path(tempfile.gettempdir()), Path("/tmp")):
+            if tmp_cand.exists() and tmp_cand not in dirs:
+                dirs.append(tmp_cand)
         return dirs
 
     def _deliver_text_chunk(
@@ -2122,7 +2142,7 @@ class FeishuAdapter(PlatformAdapter):
                         res = await channel.send_card_by_reference(
                             chat_id,
                             card_id,
-                            receive_id_type="chat_id",
+                            receive_id_type="open_id" if str(chat_id or "").strip().startswith("ou_") else "chat_id",
                             reply_to=reply_to or None,
                         )
                         mid = str(getattr(res, "message_id", "") or "").strip()
@@ -2188,7 +2208,7 @@ class FeishuAdapter(PlatformAdapter):
                         res = await channel.send_card_by_reference(
                             chat_id,
                             card_id,
-                            receive_id_type="chat_id",
+                            receive_id_type="open_id" if str(chat_id or "").strip().startswith("ou_") else "chat_id",
                             reply_to=reply_to or None,
                         )
                         mid = str(getattr(res, "message_id", "") or "").strip()
@@ -2292,7 +2312,7 @@ class FeishuAdapter(PlatformAdapter):
                     res = await channel.send_card_by_reference(
                         chat_id,
                         card_id,
-                        receive_id_type="chat_id",
+                        receive_id_type="open_id" if str(chat_id or "").strip().startswith("ou_") else "chat_id",
                         reply_to=reply_to or None,
                     )
                     mid = str(getattr(res, "message_id", "") or "").strip()
@@ -2357,7 +2377,7 @@ class FeishuAdapter(PlatformAdapter):
                     res = await channel.send_card_by_reference(
                         chat_id,
                         card_id,
-                        receive_id_type="chat_id",
+                        receive_id_type="open_id" if str(chat_id or "").strip().startswith("ou_") else "chat_id",
                         reply_to=reply_to or None,
                     )
                     mid = str(getattr(res, "message_id", "") or "").strip()

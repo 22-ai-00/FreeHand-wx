@@ -322,6 +322,7 @@ class _DeliveryStream:
         last_progress_at = 0.0
         reacted_thinking = False
         in_handback = False
+        foreign_turn = False
         turn_card_handle: dict[str, Any] | None = None
         turn_card_create_failed = False
         tool_steps: list[dict[str, Any]] = []
@@ -337,6 +338,27 @@ class _DeliveryStream:
         last_live_update_at = 0.0
         live_dirty = False
         model_call_seen_at = 0.0
+
+        def _is_foreign_origin(ev: dict[str, Any]) -> bool:
+            origin = ev.get("origin")
+            if not isinstance(origin, dict):
+                return False
+            plat = str(origin.get("platform") or "").strip()
+            cid = str(origin.get("chat_id") or "").strip()
+            if not plat and not cid:
+                return False
+            if plat and plat != self.adapter.platform:
+                return True
+            if cid and cid != self.chat_id:
+                return True
+            return False
+
+        if getattr(self.controller, "busy", False):
+            active_orig_fn = getattr(self.controller, "active_origin", None)
+            if callable(active_orig_fn):
+                cur_orig = active_orig_fn()
+                if isinstance(cur_orig, dict) and _is_foreign_origin({"origin": cur_orig}):
+                    foreign_turn = True
 
         def _turn_mode() -> str:
             nonlocal turn_display_mode
@@ -511,7 +533,7 @@ class _DeliveryStream:
                 try:
                     ev = self.inbox.get(timeout=wait_s)
                 except queue.Empty:
-                    if live_card and not in_handback:
+                    if live_card and not in_handback and not foreign_turn:
                         now_idle = time.monotonic()
                         if turn_card_handle is not None and live_dirty:
                             _flush_live_card()
@@ -530,13 +552,20 @@ class _DeliveryStream:
                     break
                 kind = ev.get("type")
                 ev_source = str(ev.get("source") or "")
+                is_foreign = _is_foreign_origin(ev)
                 if kind == "user":
+                    if is_foreign:
+                        if not ev.get("queued"):
+                            foreign_turn = True
+                        continue
                     if ev_source.startswith(_PROACTIVE_SOURCES):
+                        foreign_turn = False
                         in_handback = True
                         self._progress_id = None
                         self._progress_ids.clear()
                         _reset_turn_state()
                     elif not ev.get("queued"):
+                        foreign_turn = False
                         in_handback = False
                         self.started_at = time.monotonic()
                         self._retrying = False
@@ -544,7 +573,7 @@ class _DeliveryStream:
                         if live_card:
                             _reset_turn_state()
                 elif kind == "steered_note":
-                    if in_handback or not live_card:
+                    if is_foreign or foreign_turn or in_handback or not live_card:
                         continue
                     raw_note = str(ev.get("text") or "").strip()
                     if raw_note:
@@ -555,7 +584,7 @@ class _DeliveryStream:
                             if _turn_mode() == "cot" or turn_card_handle is not None:
                                 _flush_live_card(force=True)
                 elif kind == "model_call":
-                    if in_handback:
+                    if is_foreign or foreign_turn or in_handback:
                         continue
                     if step_text.strip():
                         last_text = step_text
@@ -569,7 +598,7 @@ class _DeliveryStream:
                         reacted_thinking = True
                         self._react_thinking(self.reply_to)
                 elif kind in ("reasoning", "thinking", "thinking_delta", "thought"):
-                    if in_handback or not live_card:
+                    if is_foreign or foreign_turn or in_handback or not live_card:
                         continue
                     self._retrying = False
                     active_retry_text = ""
@@ -589,6 +618,8 @@ class _DeliveryStream:
                         live_dirty = True
                         _flush_live_card(force=(turn_card_handle is None))
                 elif kind in ("text", "text_delta"):
+                    if is_foreign or foreign_turn:
+                        continue
                     self._retrying = False
                     if not in_handback:
                         delta = str(ev.get("delta") if ev.get("delta") is not None else (ev.get("text") or ""))
@@ -601,7 +632,7 @@ class _DeliveryStream:
                             live_dirty = True
                             _flush_live_card(force=(turn_card_handle is None))
                 elif kind == "retry":
-                    if in_handback:
+                    if is_foreign or foreign_turn or in_handback:
                         continue
                     self._retrying = True
                     try:
@@ -648,7 +679,7 @@ class _DeliveryStream:
                             )
                             self._update_progress(progress_text)
                 elif kind == "transport_fallback":
-                    if in_handback:
+                    if is_foreign or foreign_turn or in_handback:
                         continue
                     now = time.monotonic()
                     fb_interval = max(self.progress_interval_s, _RETRY_NOTICE_MIN_INTERVAL_S)
@@ -669,11 +700,15 @@ class _DeliveryStream:
                         else:
                             self._update_progress(fb_text)
                 elif kind == "retry_end":
+                    if is_foreign or foreign_turn:
+                        continue
                     self._retrying = False
                     if live_card:
                         active_retry_text = ""
                         live_dirty = True
                 elif kind in ("tool_start", "tool_end"):
+                    if is_foreign or foreign_turn:
+                        continue
                     if kind == "tool_start":
                         self._retrying = False
                     if in_handback:
@@ -754,6 +789,9 @@ class _DeliveryStream:
                                 progress_text = f"{label} `{name}`: {desc.splitlines()[0][:100]}"
                         self._update_progress(progress_text)
                 elif kind == "turn_end":
+                    if is_foreign or foreign_turn:
+                        foreign_turn = False
+                        continue
                     self._retrying = False
                     if in_handback or ev_source.startswith(_PROACTIVE_SOURCES):
                         # Proactive sources deliver their own replies to avoid duplicate messages.
@@ -906,6 +944,8 @@ class _DeliveryStream:
                     _reset_turn_state()
                 elif kind == "idle":
                     self._retrying = False
+                    if self.controller.busy or not self.inbox.empty():
+                        continue
                     break
         finally:
             self._retrying = False
@@ -1133,7 +1173,9 @@ class GatewayManager:
             return
         try:
             bridge_url = f"{hub.url}/api/bridge/v1" if getattr(hub, "url", "") else ""
-            bridge_token = str(getattr(hub, "token", "") or "") if bridge_url else ""
+            bridge_token = str(getattr(hub, "bridge_token", "") or getattr(hub, "token", "") or "") if (
+                bridge_url
+            ) else ""
             overrides = store.profile_overrides_by_name(
                 name,
                 bridge_url=bridge_url,
@@ -2402,7 +2444,7 @@ class GatewayManager:
             if not chunk_reply_to:
                 chunk_meta.pop("reply_in_thread", None)
             try:
-                adapter.send(
+                res = adapter.send(
                     OutboundMessage(
                         chat_id=chat_id,
                         text=chunk,
@@ -2411,7 +2453,8 @@ class GatewayManager:
                         metadata=chunk_meta,
                     )
                 )
-                sent = True
+                if res is not None:
+                    sent = True
             except ValueError:
                 raise
             except Exception:  # noqa: BLE001

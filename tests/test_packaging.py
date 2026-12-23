@@ -127,7 +127,7 @@ def test_update_uses_the_installer(tmp_path):
     pkg = tmp_path / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
     pkg.parent.mkdir(parents=True)
     pip = [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall"]
-    assert cli.update_command(tmp_path, pkg) == pip + ["git+https://github.com/22-ai-00/FreeHand-wx"]
+    assert cli.update_command(tmp_path, pkg) == pip + ["git+https://github.com/22-ai-00/ray"]
     (tmp_path / "pipx_metadata.json").write_text("{}")
     assert cli.update_command(tmp_path, pkg) == ["pipx", "upgrade", "freehand-ai"]
     (tmp_path / "uv-receipt.toml").write_text("")

@@ -943,6 +943,11 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
             lines.append(t(f"备用降级链：{chain}（冷却={cd:g}s）", f"Fallbacks: {chain} (cooldown={cd:g}s)"))
         return "\n".join(lines)
     if cmd == "/secret":
+        if not msg.is_dm:
+            return t(
+                "出于安全考虑，请私聊机器人使用 `/secret` 录入凭据（群聊已禁用）。",
+                "For security, run `/secret` in a direct message with the bot (disabled in group chats).",
+            )
         if msg.platform != "feishu":
             return t(
                 "交互式密文录入卡片目前仅支持飞书。\n"
@@ -1091,7 +1096,9 @@ def handle_command(manager: Any, msg: InboundMessage) -> str | None:
             try:
                 chosen_model = model_part.strip() or None if sep else None
                 hub_url = str(getattr(manager.hub, "url", "") or "").rstrip("/")
-                hub_token = str(getattr(manager.hub, "token", "") or "")
+                hub_token = str(
+                    getattr(manager.hub, "bridge_token", "") or getattr(manager.hub, "token", "") or ""
+                )
                 prof, overrides = store.use_profile(
                     candidate_prof,
                     model=chosen_model,

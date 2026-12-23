@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import datetime as _dt
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ MAX_DAILY_WORKERS = 20
 MAX_WEEKLY_JOURNALS = 7
 MAX_WEEKLY_IDEAS = 25
 DEFAULT_REFLECTION_MAX_TURNS = 12
+_REFLECTION_STATE_LOCK = threading.RLock()
 
 
 def _default_state() -> dict[str, Any]:
@@ -47,7 +49,21 @@ def load_reflection_state(home_root: Path | None = None) -> dict[str, Any]:
 
 
 def save_reflection_state(home_root: Path | None, state: dict[str, Any]) -> None:
-    assistant_home.atomic_write_json(_state_path(home_root), state, mode=0o600)
+    with _REFLECTION_STATE_LOCK:
+        assistant_home.atomic_write_json(_state_path(home_root), state, mode=0o600)
+
+
+def _update_reflection_cursor(
+    home_root: Path | None,
+    tier: str,
+    ctx: dict[str, Any],
+    now_ts: float,
+) -> dict[str, Any]:
+    with _REFLECTION_STATE_LOCK:
+        latest = load_reflection_state(home_root)
+        merged = _advance_cursor(tier, latest, ctx, now_ts)
+        assistant_home.atomic_write_json(_state_path(home_root), merged, mode=0o600)
+        return dict(merged[tier])
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection:
@@ -197,9 +213,12 @@ def _collect_context(tier: str, home: assistant_home.AssistantHome, state: dict[
 
     if tier == "daily":
         last_run_ts = (state.get("daily") or {}).get("last_run_ts")
-        since_ts = day_start_ts
-        if isinstance(last_run_ts, (int, float)) and last_run_ts > day_start_ts:
-            since_ts = float(last_run_ts)
+        floor_ts = now_ts - 48.0 * 3600.0
+        # Anchor daily window to last_run_ts (bounded at 48h) so 22:00-23:59 activity is never skipped.
+        if isinstance(last_run_ts, (int, float)) and 0.0 < last_run_ts <= now_ts:
+            since_ts = max(float(last_run_ts), floor_ts)
+        else:
+            since_ts = max(day_start_ts, floor_ts)
         eps = _collect_episodes_since_ts(home.episodes_db_path, since_ts, limit=MAX_DAILY_EPISODES)
         workers = _collect_workers_since_ts(home.workers_db_path, since_ts, limit=MAX_DAILY_WORKERS)
         has_activity = bool(eps or workers)
@@ -216,8 +235,10 @@ def _collect_context(tier: str, home: assistant_home.AssistantHome, state: dict[
             "counts": {"episodes": len(eps), "workers": len(workers)},
         }
 
+    last_week = str((state.get("weekly") or {}).get("last_week") or "")
     journals = _collect_recent_journals(home.journal_dir, today, days=7)
     active_ideas = ideas_mod.readonly_list(home.ideas_db_path, status="active", limit=MAX_WEEKLY_IDEAS)
+    already_ran = last_week == week_key
     has_material = bool(journals or active_ideas)
     return {
         "date": today.isoformat(),
@@ -227,8 +248,8 @@ def _collect_context(tier: str, home: assistant_home.AssistantHome, state: dict[
         "workers": [],
         "journals": journals,
         "ideas": active_ideas,
-        "would_run": has_material,
-        "reason": "" if has_material else "no_journals_or_ideas",
+        "would_run": (not already_ran) and has_material,
+        "reason": "already_ran_this_week" if already_ran else ("" if has_material else "no_journals_or_ideas"),
         "counts": {"journals": len(journals), "ideas": len(active_ideas)},
     }
 
@@ -589,9 +610,7 @@ def run_reflection(
     new_cursor = state[clean_tier]
     if ok:
         git_res = home.commit_turn(session_id=sdir.name, reason=f"reflect:{clean_tier}", timestamp=now)
-        new_state = _advance_cursor(clean_tier, state, ctx, now)
-        save_reflection_state(home.root, new_state)
-        new_cursor = new_state[clean_tier]
+        new_cursor = _update_reflection_cursor(home.root, clean_tier, ctx, now)
 
     return {
         "ok": ok,

@@ -361,7 +361,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"',;]+"), r"\1<redacted>"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1<redacted>"),
     (re.compile(r"(?i)(x-api-key\s*[:=]\s*)[^\s\"',;]+"), r"\1<redacted>"),
-    (re.compile(r"(https?://)[^/@\s]+:[^/@\s]+@"), r"\1<redacted>@"),
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+:[^/\s@]*@"), r"\1<redacted>@"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}"), "sk-<redacted>"),
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"), "<redacted-token>"),
     (re.compile(r"\bt-[A-Za-z0-9]{16,}"), "<redacted-token>"),
@@ -384,10 +384,10 @@ _FAILOVER_ERROR_RE = re.compile(
     r"eof occurred|broken pipe|remote end closed|proxy|socks|tunnel|"
     r"rate[- ]?limit|too many requests|overloaded|insufficient_quota|quota|no credit|"
     r"unauthorized|forbidden|authentication|not signed in|sign in|login required|"
-    r"not logged in|auth_required|needlogin|no api key|did not accept|"
+    r"not logged in|auth_required|needlogin|no api key|invalid[ _-]?api[ _-]?key|did not accept|"
     r"could not be read|no assistant text or tool calls|invalid json|bad gateway|"
     r"service unavailable|gateway timeout|internal server error|"
-    r"bridge|cli_failed|parked-mcp|subscription|\bacp\b)"
+    r"bridge|cli_failed|cli_not_found|parked-mcp|subscription|\bacp\b)"
 )
 _NO_FAILOVER_BODY_RE = re.compile(
     r"(?i)(rejected the compacted conversation|reasoning_effort|\beffort\b.*(?:invalid|unsupported|must be))"
@@ -884,19 +884,34 @@ class ProviderStore:
         if clean_key:
             record["api_key"] = clean_key
 
+        stale_profile_env = ""
         with self._lock:
             data = self._load()
             prev = data["profiles"].get(prof_name)
+            same_endpoint = (
+                isinstance(prev, dict)
+                and str(prev.get("api_base") or "").strip().rstrip("/") == eff_base
+                and str(prev.get("protocol") or "").strip() == eff_proto
+                and str(prev.get("auth") or "api_key") in ("api_key", "auto")
+                and eff_auth in ("api_key", "auto")
+            )
             if (
                 isinstance(prev, dict)
                 and prev.get("api_key")
                 and not clean_key
                 and not api_key_env
-                and eff_auth != "none"
+                and same_endpoint
             ):
-                # Preserve existing literal key when updating unrelated fields.
+                # Preserve existing literal key only when endpoint, protocol, and API-key auth stay unchanged.
                 record["api_key"] = prev["api_key"]
                 record["api_key_env"] = prev.get("api_key_env") or _profile_key_env(prof_name)
+            elif (
+                isinstance(prev, dict)
+                and prev.get("api_key")
+                and not record.get("api_key")
+                and prev.get("api_key_env") == _profile_key_env(prof_name)
+            ):
+                stale_profile_env = str(prev["api_key_env"])
             if isinstance(prev, dict):
                 if not eff_effort and prev.get("effort"):
                     record["effort"] = str(prev["effort"])
@@ -908,6 +923,8 @@ class ProviderStore:
             self._save(data)
             active = str(data.get("active") or "")
 
+        if stale_profile_env:
+            _sync_key_to_auth(stale_profile_env, None)
         if record.get("api_key") and record.get("api_key_env"):
             _sync_key_to_auth(str(record["api_key_env"]), str(record["api_key"]))
         return _redact_profile(prof_name, record, active)
@@ -1188,6 +1205,13 @@ def active_profile_overrides(
     return profile_to_overrides(active, prof, bridge_url=bridge_url, bridge_token=bridge_token)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward Authorization or x-api-key headers across HTTP 30x redirects."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
 def _probe_loopback(url: str, *, timeout: float = 0.5) -> dict[str, Any]:
     req = urllib.request.Request(url, method="GET")
     try:
@@ -1347,7 +1371,8 @@ def test_profile(
         if opener is not None:
             with opener(req, timeout=timeout) as resp:
                 return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
-        with net.urlopen(req, timeout=timeout) as resp:
+        no_redir = net.build_opener_for_url(req.full_url, _NoRedirect())
+        with no_redir.open(req, timeout=timeout) as resp:
             return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
 
     if proto == runtime_providers.ANTHROPIC:

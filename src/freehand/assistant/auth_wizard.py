@@ -94,6 +94,7 @@ _CHANNEL_TEMPLATES: dict[str, tuple[tuple[str, str, bool], ...]] = {
 def redact_detail(text: str) -> str:
     """Strip email addresses and token-like substrings before storing, printing JSON, or replying in chat."""
     cleaned = " ".join(str(text or "").split())
+    cleaned = asst_providers.redact_error_text(cleaned, limit=220)
     cleaned = _EMAIL_RE.sub("<redacted>", cleaned)
     for pat in _SECRET_RES:
         cleaned = pat.sub("<redacted>", cleaned)
@@ -655,7 +656,8 @@ def probe_endpoint_models(
         headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         req = urllib.request.Request(url, method="GET", headers=headers)
-        with net.urlopen(req, timeout=timeout) as resp:
+        no_redir = net.build_opener_for_url(url, asst_providers._NoRedirect())
+        with no_redir.open(req, timeout=timeout) as resp:
             raw_bytes = resp.read(524_288)
         parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
     except Exception:  # noqa: BLE001

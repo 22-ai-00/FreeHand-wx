@@ -480,6 +480,7 @@ def test_delivery_stream_retry_fallback_throttle_redaction_and_error_reply(
         assert err_kw in adapter.sent[1].text and "upstream broken pipe" in adapter.sent[1].text
         assert adapter.deleted[0] == ("oc_1", "m-1")
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)
@@ -591,6 +592,7 @@ def test_feishu_typing_reaction_clears_initial_and_queued_on_turn_end(tmp_path, 
         _wait_for(lambda: len(typing_removed) == 2)
         assert set(typing_removed) == {("om_init", "typ_1"), ("om_queued_1", "typ_2")}
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)

@@ -7,9 +7,12 @@ prefixes stay intact, and strips recalled blocks before persisting episodes.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import re
+import sqlite3
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -98,6 +101,8 @@ _LATIN_STOPWORDS = frozenset({
     "you", "our", "their", "them", "they", "she", "him", "his", "her", "its", "just",
     "also", "very", "more", "some", "any", "all", "did", "does", "done", "please",
     "tell", "remember", "recall", "mentioned", "before", "earlier", "last", "time",
+    "is", "to", "in", "on", "of", "it", "at", "by", "as", "an", "be", "do", "no",
+    "so", "up", "we", "he", "me", "my", "us", "or", "if",
 })
 
 _CJK_STOP_BIGRAMS = frozenset({
@@ -806,18 +811,57 @@ def _extract_expansion_tokens(
     return out
 
 
-def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tuple[list[str], list[str]]:
-    """Read-only topic recall with aliases, supersedes damping, and bidirectional 2-hop PPR."""
-    topics_map: dict[str, dict[str, Any]] = {}
-    map_entries = _scan_map_entries(home_root / "MAP.md")
+_TOPIC_CACHE_LOCK = threading.RLock()
+_TOPIC_GRAPH_CACHE: dict[tuple[Any, ...], tuple[dict[str, dict[str, Any]], dict[str, list[str]]]] = {}
+_TOPIC_CACHE_MAX = 32
+
+
+def _compile_token_matchers(tokens: list[str]) -> list[tuple[str, re.Pattern[str] | None]]:
+    out: list[tuple[str, re.Pattern[str] | None]] = []
+    for tok in tokens:
+        if tok and tok.isascii():
+            out.append((tok, re.compile(rf"\b{re.escape(tok)}\b", re.ASCII)))
+        else:
+            out.append((tok, None))
+    return out
+
+
+def _matched_tokens(matchers: list[tuple[str, re.Pattern[str] | None]], haystack: str) -> list[str]:
+    return [tok for tok, pat in matchers if (pat.search(haystack) is not None if pat is not None else tok in haystack)]
+
+
+def _load_topic_graph(home_root: Path) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
+    map_path = home_root / "MAP.md"
     topics_dir = home_root / "topics"
+    try:
+        map_st = map_path.stat()
+        map_sig: tuple[int, int] | None = (map_st.st_mtime_ns, map_st.st_size)
+    except OSError:
+        map_sig = None
+    topic_files: list[Path] = []
+    topics_sig_items: list[tuple[str, int, int]] = []
     if topics_dir.is_dir():
         for path in sorted(topics_dir.glob("*.md")):
             if path.name.startswith("."):
                 continue
-            parsed = _parse_topic_file(path)
-            if parsed:
-                topics_map[parsed["slug"]] = parsed
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            topic_files.append(path)
+            topics_sig_items.append((path.name, st.st_mtime_ns, st.st_size))
+    cache_key = (str(home_root.resolve()), map_sig, tuple(topics_sig_items))
+    with _TOPIC_CACHE_LOCK:
+        cached = _TOPIC_GRAPH_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    topics_map: dict[str, dict[str, Any]] = {}
+    map_entries = _scan_map_entries(map_path)
+    for path in topic_files:
+        parsed = _parse_topic_file(path)
+        if parsed:
+            topics_map[parsed["slug"]] = parsed
     # Fill summaries/links for slugs referenced only in MAP.md.
     for slug, m_entry in map_entries.items():
         if slug not in topics_map:
@@ -827,18 +871,30 @@ def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tu
             for lk in m_entry["links"]:
                 if lk != slug and lk not in superseded_set and lk not in topics_map[slug]["links"]:
                     topics_map[slug]["links"].append(lk)
+    superseded_by = _build_superseded_by(topics_map) if topics_map else {}
+    value = (topics_map, superseded_by)
+    with _TOPIC_CACHE_LOCK:
+        if len(_TOPIC_GRAPH_CACHE) >= _TOPIC_CACHE_MAX:
+            _TOPIC_GRAPH_CACHE.clear()
+        _TOPIC_GRAPH_CACHE[cache_key] = value
+    return value
+
+
+def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tuple[list[str], list[str]]:
+    """Read-only topic recall with aliases, supersedes damping, and bidirectional 2-hop PPR."""
+    topics_map, superseded_by = _load_topic_graph(home_root)
     if not topics_map:
         return [], []
 
-    superseded_by = _build_superseded_by(topics_map)
+    matchers = _compile_token_matchers(tokens)
     query_norm = _norm(strip_recalled_memory(query)) if query else ""
     raw_scores: dict[str, float] = {}
     for slug, info in topics_map.items():
         aliases_text = " ".join(info["aliases"])
         header_norm = _norm(f"{slug} {info['title']} {aliases_text}")
         body_norm = _norm(f"{info['summary']}\n{info['body']}")
-        header_hits = [t for t in tokens if t in header_norm]
-        body_hits = [t for t in tokens if t in body_norm]
+        header_hits = _matched_tokens(matchers, header_norm)
+        body_hits = _matched_tokens(matchers, body_norm)
         exact_aliases = [a for a in info["aliases"] if _alias_in_query(a, query_norm)]
         if not body_hits and not header_hits and not exact_aliases:
             continue
@@ -906,6 +962,11 @@ def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tu
     return lines, expansion_tokens
 
 
+def _fts_or_expr(query_tokens: list[str]) -> str:
+    cleaned = [str(t).strip() for t in query_tokens if str(t).strip()]
+    return " OR ".join('"' + t.replace('"', '""') + '"' for t in cleaned)
+
+
 def _recall_episodes(
     db_path: Path,
     query: str,
@@ -921,37 +982,60 @@ def _recall_episodes(
     if not db_path.is_file():
         return []
     exp_tokens = [t for t in (expansion_tokens or []) if t and t not in set(tokens)]
+    excluded_ids: set[int] = set()
+    candidates_by_id: dict[int, dict[str, Any]] = {}
+    fuzzy_pool: list[dict[str, Any]] = []
+    search_sql = (
+        "SELECT e.id, e.timestamp, e.user_text, e.assistant_text, e.tool_summary, "
+        "bm25(episodes_fts, 2.0, 1.5, 1.0) AS score "
+        "FROM episodes_fts "
+        "JOIN episodes e ON e.id = episodes_fts.rowid "
+        "WHERE episodes_fts MATCH ? "
+        "ORDER BY score ASC, e.timestamp DESC "
+        "LIMIT ?"
+    )
+    search_limit = max(max_items * 6, 18)
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    # Open a single strictly read-only connection (zero RW handles, zero DDL, no unused snippet building).
     try:
-        store = episodes.EpisodeStore(db_path)
-        excluded_ids: set[int] = set()
-        if session_id:
-            eff_excl = exclude_recent if active_turns is None else min(exclude_recent, max(0, int(active_turns)))
-            if eff_excl > 0:
-                excluded_ids = {int(r["id"]) for r in store.recent(limit=eff_excl, session_id=session_id)}
-        search_limit = max(max_items * 6, 18)
-        candidates_by_id: dict[int, dict[str, Any]] = {
-            int(r["id"]): r
-            for r in store.search(query, limit=search_limit, match_any=True, query_tokens=tokens)
-        }
-        if exp_tokens:
-            exp_rows = store.search(
-                " ".join(exp_tokens),
-                limit=search_limit,
-                match_any=True,
-                query_tokens=exp_tokens,
-            )
-            for row in exp_rows:
-                candidates_by_id.setdefault(int(row["id"]), row)
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            if session_id:
+                eff_excl = exclude_recent if active_turns is None else min(exclude_recent, max(0, int(active_turns)))
+                if eff_excl > 0:
+                    excl_rows = conn.execute(
+                        "SELECT id FROM episodes WHERE (session_id = ? OR session_id LIKE ?) "
+                        "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                        (str(session_id), f"{session_id}%", eff_excl),
+                    ).fetchall()
+                    excluded_ids = {int(r["id"]) for r in excl_rows}
+            direct_expr = _fts_or_expr(tokens)
+            if direct_expr:
+                for row in conn.execute(search_sql, (direct_expr, search_limit)).fetchall():
+                    candidates_by_id[int(row["id"])] = dict(row)
+            if exp_tokens:
+                exp_expr = _fts_or_expr(exp_tokens)
+                if exp_expr:
+                    for row in conn.execute(search_sql, (exp_expr, search_limit)).fetchall():
+                        candidates_by_id.setdefault(int(row["id"]), dict(row))
+            if len(candidates_by_id) < max_items + len(excluded_ids):
+                rows = conn.execute(
+                    "SELECT id, timestamp, user_text, assistant_text, tool_summary "
+                    "FROM episodes ORDER BY timestamp DESC, id DESC LIMIT 40"
+                ).fetchall()
+                fuzzy_pool = [dict(r) for r in rows]
     except Exception:  # noqa: BLE001  (recall must never break a live turn)
         return []
 
+    direct_matchers = _compile_token_matchers(tokens)
+    exp_matchers = _compile_token_matchers(exp_tokens) if exp_tokens else []
     ranked: list[tuple[int, float, dict[str, Any]]] = []
     for rid, row in candidates_by_id.items():
         if rid in excluded_ids:
             continue
         haystack = _norm(f"{row.get('user_text', '')}\n{row.get('assistant_text', '')}\n{row.get('tool_summary', '')}")
-        direct_hits = [t for t in tokens if t in haystack]
-        exp_hits = [t for t in exp_tokens if t in haystack] if exp_tokens else []
+        direct_hits = _matched_tokens(direct_matchers, haystack)
+        exp_hits = _matched_tokens(exp_matchers, haystack) if exp_matchers else []
 
         direct_qual = bool(direct_hits)
         if direct_qual:
@@ -992,10 +1076,20 @@ def _recall_episodes(
         q_grams = _char_ngrams(strip_recalled_memory(query))
         if len(q_grams) >= 2:
             seen_ids = set(excluded_ids) | {int(r["id"]) for r in kept_rows}
-            try:
-                recent_rows = store.recent(limit=40)
-            except Exception:  # noqa: BLE001
-                recent_rows = []
+            recent_rows = fuzzy_pool
+            if not recent_rows:
+                try:
+                    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                        conn.row_factory = sqlite3.Row
+                        recent_rows = [
+                            dict(r)
+                            for r in conn.execute(
+                                "SELECT id, timestamp, user_text, assistant_text, tool_summary "
+                                "FROM episodes ORDER BY timestamp DESC, id DESC LIMIT 40"
+                            ).fetchall()
+                        ]
+                except Exception:  # noqa: BLE001
+                    recent_rows = []
             fuzzy: list[tuple[float, dict[str, Any]]] = []
             for row in recent_rows:
                 rid = int(row["id"])
@@ -1012,7 +1106,8 @@ def _recall_episodes(
         return []
     lines: list[str] = []
     for row in kept_rows:
-        date_tag = str(row.get("iso_time") or "")[:10] or "past"
+        ts_val = row.get("timestamp")
+        date_tag = episodes._format_ts(float(ts_val))[:10] if ts_val is not None else "past"
         u_snip = _clip_line(row.get("user_text") or "", 140)
         a_snip = _clip_line(row.get("assistant_text") or "", 160)
         parts: list[str] = []
@@ -1020,8 +1115,6 @@ def _recall_episodes(
             parts.append(f"U: {u_snip}")
         if a_snip:
             parts.append(f"A: {a_snip}")
-        if not parts and row.get("snippet"):
-            parts.append(_clip_line(row["snippet"], 180))
         lines.append(f"- [ep#{row['id']} {date_tag}] " + " | ".join(parts))
     return lines
 

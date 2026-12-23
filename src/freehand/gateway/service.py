@@ -791,11 +791,15 @@ def install_service(
     unit_base, unit_name = _normalize_systemd_unit_name(label)
     path = service_file_path("linux", label=unit_base, scope=resolved_scope)
     if resolved_scope == "system":
-        hint = f"systemctl daemon-reload && systemctl enable --now {shlex.quote(unit_name)}"
+        hint = (
+            f"systemctl daemon-reload && systemctl enable {shlex.quote(unit_name)} "
+            f"&& systemctl restart {shlex.quote(unit_name)}"
+        )
     else:
         hint = (
             f"systemctl --user daemon-reload && "
-            f"systemctl --user enable --now {shlex.quote(unit_name)}"
+            f"systemctl --user enable {shlex.quote(unit_name)} && "
+            f"systemctl --user restart {shlex.quote(unit_name)}"
         )
     result = {
         "platform": "linux",
@@ -891,8 +895,9 @@ def install_service(
     started = False
     if resolved_scope == "system":
         reload_cmd = ["systemctl", "daemon-reload"]
-        enable_cmd = ["systemctl", "enable", "--now", unit_name]
-        commands.extend([reload_cmd, enable_cmd])
+        enable_cmd = ["systemctl", "enable", unit_name]
+        restart_cmd = ["systemctl", "restart", unit_name]
+        commands.extend([reload_cmd, enable_cmd, restart_cmd])
         rc1, out1, err1 = _invoke_runner(runner, reload_cmd, env=sub_env)
         if rc1 != 0:
             err_msg = (err1 or out1 or f"daemon-reload exit {rc1}").strip()
@@ -902,18 +907,27 @@ def install_service(
             start_error = err_msg
         else:
             rc2, out2, err2 = _invoke_runner(runner, enable_cmd, env=sub_env)
-            if rc2 == 0:
-                started = True
-            else:
-                err_msg = (err2 or out2 or f"enable --now exit {rc2}").strip()
+            if rc2 != 0:
+                err_msg = (err2 or out2 or f"enable exit {rc2}").strip()
                 if _is_systemd_unavailable_error(err_msg):
                     result["commands"] = commands
                     return _fallback_daemon(err_msg)
                 start_error = err_msg
+            else:
+                rc3, out3, err3 = _invoke_runner(runner, restart_cmd, env=sub_env)
+                if rc3 == 0:
+                    started = True
+                else:
+                    err_msg = (err3 or out3 or f"restart exit {rc3}").strip()
+                    if _is_systemd_unavailable_error(err_msg):
+                        result["commands"] = commands
+                        return _fallback_daemon(err_msg)
+                    start_error = err_msg
     else:
         reload_cmd = ["systemctl", "--user", "daemon-reload"]
-        enable_cmd = ["systemctl", "--user", "enable", "--now", unit_name]
-        commands.extend([reload_cmd, enable_cmd])
+        enable_cmd = ["systemctl", "--user", "enable", unit_name]
+        restart_cmd = ["systemctl", "--user", "restart", unit_name]
+        commands.extend([reload_cmd, enable_cmd, restart_cmd])
         rc1, out1, err1 = _invoke_runner(runner, reload_cmd, env=sub_env)
         if rc1 != 0:
             err_msg = (err1 or out1 or f"daemon-reload exit {rc1}").strip()
@@ -923,24 +937,32 @@ def install_service(
             start_error = err_msg
         else:
             rc2, out2, err2 = _invoke_runner(runner, enable_cmd, env=sub_env)
-            if rc2 == 0:
-                started = True
-                linger_user = str(user).strip() if user is not None else getpass.getuser()
-                linger_cmd = ["loginctl", "enable-linger", linger_user]
-                commands.append(linger_cmd)
-                lrc, lout, lerr = _invoke_runner(runner, linger_cmd, env=sub_env)
-                if lrc == 0:
-                    result["linger_enabled"] = True
-                else:
-                    result["linger_enabled"] = False
-                    result["linger_error"] = (lerr or lout or f"exit {lrc}").strip()
-                    result["linger_tip"] = f"sudo loginctl enable-linger {shlex.quote(linger_user)}"
-            else:
-                err_msg = (err2 or out2 or f"enable --now exit {rc2}").strip()
+            if rc2 != 0:
+                err_msg = (err2 or out2 or f"enable exit {rc2}").strip()
                 if _is_systemd_unavailable_error(err_msg):
                     result["commands"] = commands
                     return _fallback_daemon(err_msg)
                 start_error = err_msg
+            else:
+                rc3, out3, err3 = _invoke_runner(runner, restart_cmd, env=sub_env)
+                if rc3 == 0:
+                    started = True
+                    linger_user = str(user).strip() if user is not None else getpass.getuser()
+                    linger_cmd = ["loginctl", "enable-linger", linger_user]
+                    commands.append(linger_cmd)
+                    lrc, lout, lerr = _invoke_runner(runner, linger_cmd, env=sub_env)
+                    if lrc == 0:
+                        result["linger_enabled"] = True
+                    else:
+                        result["linger_enabled"] = False
+                        result["linger_error"] = (lerr or lout or f"exit {lrc}").strip()
+                        result["linger_tip"] = f"sudo loginctl enable-linger {shlex.quote(linger_user)}"
+                else:
+                    err_msg = (err3 or out3 or f"restart exit {rc3}").strip()
+                    if _is_systemd_unavailable_error(err_msg):
+                        result["commands"] = commands
+                        return _fallback_daemon(err_msg)
+                    start_error = err_msg
 
     result["commands"] = commands
     result["started"] = started
