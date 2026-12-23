@@ -657,8 +657,35 @@ def _parse_focus_expand_interval_s(state: dict[str, Any]) -> float:
 _LEADING_CHANNEL_TAG_RE = re.compile(r"^\[channel:[^\n\]]+\]\s*")
 _INTERNAL_EPISODE_SOURCE_PREFIXES = ("worker-handback", "schedule:", "reflection:", "secret-card:")
 _INTERNAL_USER_TEXT_PREFIXES = ("[worker-handback]", "[secret-card-saved]", "[harness]")
-_LEGACY_IDLE_EXPLORE_PROMPT_PREFIX = (
-    "Silently explore and advance the top open idea shown in `[Pre-filter output]`."
+_LEGACY_CLI_BIN_NAME = r"(?i:(?:ray|freehand(?:-wx)?)(?:\.exe)?)"
+_LEGACY_CLI_PY_NAME = r"(?i:python(?:w|\d+(?:\.\d+)*t?)?(?:\.exe)?)"
+_LEGACY_CLI_UNQUOTED_DIR = r"[A-Za-z0-9_@%+=:,./\\-]+[/\\]"
+_LEGACY_CLI_QUOTED_DIR = r"""'(?:[^'`\r\n]|'"'"')*[/\\]"""
+_LEGACY_CLI_PREFIX_PAT = (
+    rf"(?:(?:{_LEGACY_CLI_UNQUOTED_DIR})?{_LEGACY_CLI_BIN_NAME}"
+    rf"|{_LEGACY_CLI_QUOTED_DIR}{_LEGACY_CLI_BIN_NAME}'"
+    rf"|(?:{_LEGACY_CLI_UNQUOTED_DIR})?{_LEGACY_CLI_PY_NAME} -m freehand"
+    rf"|{_LEGACY_CLI_QUOTED_DIR}{_LEGACY_CLI_PY_NAME}' -m freehand)"
+)
+
+
+def _legacy_idle_explore_prompt_pattern(ideas_pat: str, notify_first_pat: str, notify_second_pat: str) -> str:
+    return (
+        r"Silently explore and advance the top open idea shown in `\[Pre-filter output\]`\.[ \t]*\n"
+        rf"- Update its status/notes via `{ideas_pat} update <id> --status exploring` or `done <id>`\.[ \t]*\n"
+        r"- Record genuinely durable insights in `MEMORY\.md` / `topics/` / `MAP\.md` \(`\[\[links\]\]`\)\.[ \t]*\n"
+        rf'- ONLY call `{notify_first_pat} "\.\.\."` if you produce a concrete, high-value result worth '
+        r"interrupting the owner; for low-urgency notes, queue a single-surface mention with "
+        rf'`{notify_second_pat} "\.\.\." --mention` instead\.'
+    )
+
+
+_LEGACY_IDLE_EXPLORE_PROMPT_RE = re.compile(
+    _legacy_idle_explore_prompt_pattern(
+        rf"(?P<cli>{_LEGACY_CLI_PREFIX_PAT}) ideas",
+        r"(?P=cli) notify",
+        r"(?P=cli) notify",
+    )
 )
 
 
@@ -685,12 +712,15 @@ def _default_idle_explore_prompt(
 
 
 def _is_legacy_idle_explore_prompt(prompt: str) -> bool:
-    clean = str(prompt or "").strip()
-    if not clean.startswith(_LEGACY_IDLE_EXPLORE_PROMPT_PREFIX):
+    clean = str(prompt or "").replace("\r\n", "\n").strip()
+    if not clean:
         return False
-    if "focus_expand" in clean:
-        return False
-    return ("--status exploring" in clean and "MEMORY.md" in clean and "--mention" in clean)
+    if _LEGACY_IDLE_EXPLORE_PROMPT_RE.fullmatch(clean) is not None:
+        return True
+    cur_ideas = re.escape(assistant_home.ideas_cli_command())
+    cur_notify = re.escape(assistant_home.notify_cli_command())
+    cur_pattern = _legacy_idle_explore_prompt_pattern(cur_ideas, cur_notify, cur_notify)
+    return re.fullmatch(cur_pattern, clean) is not None
 
 
 def _clean_focus_episode_text(text: str) -> str:
