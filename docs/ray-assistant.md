@@ -113,6 +113,17 @@ proxy settings (including SOCKS proxies via `socksio`).
   in place with pure final reply only), and `verbose` (single-card mode, keeps collapsed process panel and
   footer).
 
+### macOS launchd-Aware Daemon Restart (`v0.2.15`)
+
+- **`ray daemon restart` / `ray gateway restart`**: detects macOS `launchd`-managed LaunchAgents in
+  `~/Library/LaunchAgents` (default `com.freehand.gateway` or `--label <label>`) via plist parsing plus
+  `launchctl print` (falling back to `launchctl list`), enforcing `FREEHAND_HOME` / `FREEHAND_ASSISTANT_HOME`
+  ownership checks so another home's agent is never matched.
+- **Self-restart detach & self-heal**: outside the launchd job's process tree, stops any stale unmanaged daemon
+  first, bootstraps unloaded plists, runs `launchctl kickstart -k` (with `bootout` + `bootstrap` + `kickstart`
+  fallback), and waits for `/api/ping`. Inside the job's own ancestor PPID chain, spawns a detached helper
+  supporting `--delay` and `--wait-idle` (using `python3`/`python` on frozen CLI builds).
+
 ### Systemd-Aware Daemon Restart & Same-Cgroup Protection (`v0.2.10`)
 
 - **`ray daemon restart` / `ray gateway restart`**: detects Linux `systemd`-managed daemons (both `user` and
@@ -230,7 +241,7 @@ You can also use standard sign-in (`ray login openai`, `ray login anthropic`, et
 # Start in background (persistent mode disables idle auto-shutdown)
 ray daemon start
 
-# Check status / stop / restart (Linux systemd-aware options: --wait-idle, --delay, --label)
+# Check status / stop / restart (Linux systemd & macOS launchd-aware options: --wait-idle, --delay, --label)
 ray daemon status
 ray daemon restart
 ray gateway restart --wait-idle 30 --delay 1.0 --label custom-ray

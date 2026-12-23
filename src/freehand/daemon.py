@@ -219,16 +219,19 @@ def restart(
     wait_idle: float = 0.0,
     delay: float = 1.0,
 ) -> dict[str, Any]:
-    """Restart the persistent daemon, preserving Linux systemd service ownership.
+    """Restart the persistent daemon, preserving Linux systemd or macOS launchd ownership.
 
-    When managed by a Linux systemd service, delegates to `systemctl [--user] restart`.
-    If called from inside that service's own cgroup (where `KillMode=control-group` would
-    kill an in-cgroup restart mid-flight), automatically detaches via `systemd-run [--user]`.
+    When managed by a Linux systemd service, delegates to `systemctl [--user] restart` and
+    detaches via `systemd-run [--user]` if called from inside that service's cgroup. When
+    managed by a macOS launchd LaunchAgent, delegates to `launchctl kickstart -k` (bootstrapping
+    unloaded plists and stopping stale unmanaged daemons first), and spawns a detached helper
+    when called from inside the launchd job's own process tree.
     """
     if use_systemd:
         from freehand.gateway import service as gw_service
 
-        if gw_service.resolve_platform("auto") == "linux":
+        platform = gw_service.resolve_platform("auto")
+        if platform == "linux":
             current = status()
             old_pid = current.get("pid") if current.get("running") else None
             current_url = current.get("url") if current.get("running") else None
@@ -256,6 +259,38 @@ def restart(
                     old_pid=old_pid,
                     current_url=current_url,
                     status_fn=status,
+                )
+        elif platform == "macos":
+            current = status()
+            old_pid = current.get("pid") if current.get("running") else None
+            current_url = current.get("url") if current.get("running") else None
+            managed = gw_service.detect_managed_launchd_service(
+                daemon_pid=old_pid,
+                label=service_label,
+            )
+            if managed is not None:
+                if port is not None or not start_gateway:
+                    flag = "--port" if port is not None else "--no-gateway"
+                    raise RuntimeError(
+                        f"Daemon is managed by launchd service {managed['label']}; "
+                        f"cannot apply {flag} via `daemon restart`. "
+                        "Update the service plist with `ray gateway service-config --install` "
+                        "or unload the service first."
+                    )
+                return gw_service.restart_launchd_service(
+                    managed["label"],
+                    domain=managed["domain"],
+                    plist_path=managed["plist_path"],
+                    loaded=bool(managed["loaded"]),
+                    unmanaged_running=bool(managed["unmanaged_running"]),
+                    detach=bool(managed["in_same_job"]),
+                    delay_s=delay,
+                    wait_idle_s=wait_idle,
+                    timeout_s=timeout,
+                    old_pid=old_pid,
+                    current_url=current_url,
+                    status_fn=status,
+                    stop_fn=lambda: stop(force=True),
                 )
 
     stop(force=True)

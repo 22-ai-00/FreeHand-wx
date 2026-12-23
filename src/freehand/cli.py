@@ -1054,6 +1054,14 @@ def cmd_daemon(args: argparse.Namespace) -> int:
             return 1
         if getattr(args, "json", False):
             print(json.dumps(info))
+        elif info.get("managed_by") == "launchd":
+            label = info.get("label") or "launchd service"
+            if info.get("detached"):
+                print(f"Scheduled detached launchd restart for {label}.")
+            else:
+                pid = info.get("pid")
+                pid_part = f" (PID {pid})" if pid else ""
+                print(f"Restarted launchd service {label}{pid_part} at {info.get('url', '')}")
         elif info.get("detached"):
             unit = info.get("unit") or "systemd service"
             transient = info.get("transient_unit") or ""
@@ -3649,17 +3657,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-gateway", action="store_true",
                    help=t("仅运行常驻 Hub，不启动通道适配器", "run the persistent Hub without starting adapters"))
     p.add_argument("--wait-idle", type=float, default=0.0,
-                   help=t("脱离 cgroup 重启前等待守护进程空闲的最大秒数（仅 systemd 托管重启生效）",
-                          "max seconds to wait for daemon idle before detached systemd restart"))
+                   help=t("脱离重启前等待守护进程空闲的最大秒数（systemd/launchd 托管重启生效）",
+                          "max seconds to wait for daemon idle before detached systemd/launchd restart"))
     p.add_argument("--delay", type=float, default=1.0,
-                   help=t("脱离 cgroup 触发 systemd 重启前的缓冲秒数（默认 1.0）",
-                          "grace delay in seconds before detached systemd restart triggers (default 1.0)"))
+                   help=t("脱离重启触发前的缓冲秒数（默认 1.0）",
+                          "grace delay in seconds before detached systemd/launchd restart triggers (default 1.0)"))
     p.add_argument(
         "--label",
         default="",
         help=t(
-            "自定义 systemd 服务名/标签（仅 restart 生效）",
-            "custom systemd service label/unit name (restart only)",
+            "自定义 systemd/launchd 服务名/标签（仅 restart 生效）",
+            "custom systemd/launchd service label/unit name (restart only)",
         ),
     )
     p.add_argument("--json", action="store_true", help=t("输出 JSON 格式", "print JSON output"))
@@ -3679,17 +3687,18 @@ def main(argv: list[str] | None = None) -> int:
         gp.add_argument("--port", type=int, default=None)
         if name == "restart":
             gp.add_argument("--wait-idle", type=float, default=0.0,
-                            help=t("脱离 cgroup 重启前等待守护进程空闲的最大秒数",
-                                   "max seconds to wait for daemon idle before detached systemd restart"))
+                            help=t("脱离重启前等待守护进程空闲的最大秒数",
+                                   "max seconds to wait for daemon idle before detached systemd/launchd restart"))
             gp.add_argument("--delay", type=float, default=1.0,
-                            help=t("脱离 cgroup 触发 systemd 重启前的缓冲秒数（默认 1.0）",
-                                   "grace delay in seconds before detached systemd restart triggers (default 1.0)"))
+                            help=t("脱离重启触发前的缓冲秒数（默认 1.0）",
+                                   "grace delay in seconds before detached systemd/launchd restart triggers "
+                                   "(default 1.0)"))
             gp.add_argument(
                 "--label",
                 default="",
                 help=t(
-                    "自定义 systemd 服务名/标签",
-                    "custom systemd service label/unit name",
+                    "自定义 systemd/launchd 服务名/标签",
+                    "custom systemd/launchd service label/unit name",
                 ),
             )
         gp.add_argument("--json", action="store_true")

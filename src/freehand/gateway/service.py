@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from freehand.assistant import home as assistant_home
-from freehand.runtime import auth, pylaunch
+from freehand.runtime import auth, osutil, pylaunch
 
 DEFAULT_LAUNCHD_LABEL = "com.freehand.gateway"
 DEFAULT_SYSTEMD_NAME = "freehand-gateway"
@@ -30,6 +30,78 @@ _WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _WIN_TASK_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _USER_MANAGER_SERVICE_RE = re.compile(r"^user@\d+\.service$")
 _SYSTEMD_UNIT_SCAN_MAX_BYTES = 32 * 1024
+_LAUNCHD_PLIST_SCAN_MAX_BYTES = 128 * 1024
+_DEFAULT_LAUNCHD_LABELS: frozenset[str] = frozenset({DEFAULT_LAUNCHD_LABEL, "com.ray.gateway"})
+_RAY_CLI_NAMES: frozenset[str] = frozenset({"ray", "freehand", "freehand-wx"})
+_LAUNCHD_PID_PRINT_RE = re.compile(r"(?m)^\s*pid\s*=\s*(\d+)\s*$")
+_LAUNCHD_PID_LIST_RE = re.compile(r'"PID"\s*=\s*(\d+)\s*;')
+_LAUNCHD_PATH_PRINT_RE = re.compile(r"(?m)^\s+path\s*=\s*(.+?)\s*$")
+_LAUNCHD_DETACHED_RESTART_SCRIPT = (
+    "import json, os, subprocess, sys, time, urllib.request\n"
+    "home, wait_s, delay_s, ctl, domain, label, plist_path, loaded_f, unm_f = (\n"
+    "    sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4],\n"
+    "    sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8] == '1', sys.argv[9] == '1',\n"
+    ")\n"
+    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+    "def _read_state():\n"
+    "    try:\n"
+    "        with open(os.path.join(home, 'web.json'), encoding='utf-8') as f:\n"
+    "            st = json.load(f)\n"
+    "        base = str(st.get('url', '')).split('/?', 1)[0]\n"
+    "        tok = str(st.get('token', ''))\n"
+    "        return base, tok\n"
+    "    except Exception:\n"
+    "        return '', ''\n"
+    "deadline = time.monotonic() + max(0.0, wait_s)\n"
+    "while wait_s > 0 and time.monotonic() < deadline:\n"
+    "    try:\n"
+    "        base, tok = _read_state()\n"
+    "        if not base or not tok:\n"
+    "            break\n"
+    "        req = urllib.request.Request(base + '/api/ping', headers={'Authorization': 'Bearer ' + tok})\n"
+    "        with opener.open(req, timeout=2.0) as r:\n"
+    "            ans = json.loads(r.read() or b'{}')\n"
+    "        if not ans.get('busy'):\n"
+    "            break\n"
+    "    except Exception:\n"
+    "        break\n"
+    "    time.sleep(0.5)\n"
+    "if delay_s > 0:\n"
+    "    time.sleep(delay_s)\n"
+    "if unm_f:\n"
+    "    try:\n"
+    "        base, tok = _read_state()\n"
+    "        if base and tok:\n"
+    "            hdrs = {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'}\n"
+    "            req = urllib.request.Request(base + '/api/shutdown', data=b'{\"force\": true}',\n"
+    "                                         method='POST', headers=hdrs)\n"
+    "            try:\n"
+    "                with opener.open(req, timeout=3.0):\n"
+    "                    pass\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "            stop_deadline = time.monotonic() + 5.0\n"
+    "            while time.monotonic() < stop_deadline:\n"
+    "                try:\n"
+    "                    preq = urllib.request.Request(base + '/api/ping',\n"
+    "                                                  headers={'Authorization': 'Bearer ' + tok})\n"
+    "                    with opener.open(preq, timeout=1.0):\n"
+    "                        pass\n"
+    "                except Exception:\n"
+    "                    break\n"
+    "                time.sleep(0.1)\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "target = f'{domain}/{label}'\n"
+    "if not loaded_f and plist_path:\n"
+    "    subprocess.call([ctl, 'bootstrap', domain, plist_path])\n"
+    "rc = subprocess.call([ctl, 'kickstart', '-k', target])\n"
+    "if rc != 0 and plist_path:\n"
+    "    subprocess.call([ctl, 'bootout', target])\n"
+    "    subprocess.call([ctl, 'bootstrap', domain, plist_path])\n"
+    "    rc = subprocess.call([ctl, 'kickstart', '-k', target])\n"
+    "raise SystemExit(rc)\n"
+)
 _SYSTEMD_SHOW_PROPS: tuple[str, ...] = (
     "LoadState",
     "ActiveState",
@@ -1526,5 +1598,541 @@ def restart_systemd_service(
             raise RuntimeError(
                 f"Systemd service {normalized_unit} restarted, but daemon did not become ready "
                 f"within {float(timeout_s):.0f}s; check `{journal_hint}`."
+            )
+        time.sleep(0.25)
+
+
+def _launchd_domain() -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return f"gui/{uid}"
+
+
+def _resolve_launchctl(*, runner: CommandRunner | None = None) -> str | None:
+    if runner is not None:
+        return "launchctl"
+    found = shutil.which("launchctl")
+    if found:
+        return found
+    fallback = Path("/bin/launchctl")
+    if fallback.is_file() and os.access(fallback, os.X_OK):
+        return str(fallback)
+    return None
+
+
+def _is_ray_launchd_argv(argv: Sequence[str]) -> bool:
+    args = [str(item) for item in argv]
+    for i in range(1, len(args) - 1):
+        if (args[i], args[i + 1]) not in (("daemon", "run"), ("gateway", "run")):
+            continue
+        if i == 1:
+            if Path(args[0]).name.lower() in _RAY_CLI_NAMES:
+                return True
+            continue
+        prev = args[i - 1]
+        prefix = args[:i - 1]
+        first_name = Path(args[0]).name.lower()
+        if prev == "freehand":
+            if "-m" in prefix:
+                return True
+            if "-c" in prefix and any("runpy.run_module" in tok for tok in prefix):
+                return True
+            if first_name in ("env", "uv"):
+                return True
+        elif Path(prev).name.lower() in _RAY_CLI_NAMES and first_name in ("env", "uv"):
+            return True
+    return False
+
+
+def _launchd_env_matches_home(
+    env_map: dict[str, str],
+    *,
+    require_explicit: bool = False,
+) -> bool:
+    cur_fh = auth.home().expanduser().resolve()
+    cur_ah = assistant_home.assistant_home().expanduser().resolve()
+    unit_fh = env_map.get("FREEHAND_HOME")
+    unit_ah = env_map.get("FREEHAND_ASSISTANT_HOME")
+    if unit_fh:
+        if Path(unit_fh).expanduser().resolve() != cur_fh:
+            return False
+    if unit_ah:
+        if Path(unit_ah).expanduser().resolve() != cur_ah:
+            return False
+    if unit_fh or unit_ah:
+        return True
+    if require_explicit:
+        return False
+    default_fh = (Path.home() / ".freehand").expanduser().resolve()
+    default_ah = (Path.home() / ".ray-fh").expanduser().resolve()
+    return cur_fh == default_fh and cur_ah == default_ah
+
+
+def _parse_launchctl_print(stdout: str) -> dict[str, Any]:
+    text = str(stdout or "")
+    pid_match = _LAUNCHD_PID_PRINT_RE.search(text)
+    pid_val = int(pid_match.group(1)) if pid_match else None
+    pid = pid_val if (pid_val is not None and pid_val > 0) else None
+
+    path = ""
+    env_map: dict[str, str] = {}
+    args: list[str] = []
+    lines = text.splitlines()
+    idx = 0
+    in_nested = False
+    while idx < len(lines):
+        line = lines[idx]
+        env_hdr = re.match(r"^(\s*)environment\s*=\s*\{\s*$", line)
+        if env_hdr is not None:
+            hdr_len = len(env_hdr.group(1))
+            idx += 1
+            while idx < len(lines):
+                sub = lines[idx]
+                close_m = re.match(r"^(\s*)\}\s*$", sub)
+                if close_m is not None and len(close_m.group(1)) <= hdr_len:
+                    break
+                if " => " in sub:
+                    key, val = sub.split(" => ", 1)
+                    key_s = key.strip()
+                    if key_s:
+                        env_map[key_s] = val.strip()
+                idx += 1
+            idx += 1
+            continue
+
+        arg_hdr = re.match(r"^(\s*)arguments\s*=\s*\{\s*$", line)
+        if arg_hdr is not None:
+            hdr_len = len(arg_hdr.group(1))
+            item_ws: str | None = None
+            idx += 1
+            while idx < len(lines):
+                sub = lines[idx]
+                close_m = re.match(r"^(\s*)\}\s*$", sub)
+                if close_m is not None and len(close_m.group(1)) <= hdr_len:
+                    break
+                if item_ws is None:
+                    if not sub.strip():
+                        idx += 1
+                        continue
+                    lead = sub[:len(sub) - len(sub.lstrip(" \t"))]
+                    if len(lead) > hdr_len:
+                        item_ws = lead
+                        args.append(sub[len(item_ws):])
+                    else:
+                        args.append(sub)
+                elif sub.startswith(item_ws):
+                    args.append(sub[len(item_ws):])
+                elif args:
+                    args[-1] += "\n" + sub
+                else:
+                    args.append(sub)
+                idx += 1
+            idx += 1
+            continue
+
+        if not in_nested and not path:
+            path_m = _LAUNCHD_PATH_PRINT_RE.match(line)
+            if path_m is not None:
+                path = path_m.group(1).strip()
+        if re.match(r"^\s+.+=\s*\{\s*$", line):
+            in_nested = True
+        elif in_nested and re.match(r"^\s*\}\s*$", line):
+            in_nested = False
+        idx += 1
+
+    return {"pid": pid, "path": path, "env": env_map, "args": args}
+
+
+def _parse_launchctl_list(stdout: str) -> dict[str, Any]:
+    text = str(stdout or "")
+    pid_match = _LAUNCHD_PID_LIST_RE.search(text)
+    pid_val = int(pid_match.group(1)) if pid_match else None
+    pid = pid_val if (pid_val is not None and pid_val > 0) else None
+    args: list[str] = []
+    block_m = re.search(r'"ProgramArguments"\s*=\s*\((.*?)\)\s*;', text, re.DOTALL)
+    if block_m is not None:
+        for raw in re.findall(r'"((?:[^"\\]|\\.)*)"', block_m.group(1)):
+            args.append(raw.replace('\\"', '"').replace("\\\\", "\\"))
+    return {"pid": pid, "args": args}
+
+
+def _read_parent_pid(pid: int) -> int | None:
+    try:
+        ps_bin = shutil.which("ps") or "/bin/ps"
+        proc = subprocess.run(
+            [ps_bin, "-o", "ppid=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        val = int((proc.stdout or "").strip())
+        return val if val > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_same_launchd_job(
+    target_pids: Sequence[int | None],
+    *,
+    self_pid: int | None = None,
+    parent_pid_fn: Callable[[int], int | None] | None = None,
+    max_depth: int = 32,
+) -> bool:
+    targets = {int(p) for p in target_pids if p is not None and int(p) > 1}
+    if not targets:
+        return False
+    cur = int(os.getpid() if self_pid is None else self_pid)
+    if cur in targets:
+        return True
+    get_ppid = parent_pid_fn or _read_parent_pid
+    visited: set[int] = {cur}
+    for _ in range(max(0, int(max_depth))):
+        ppid = get_ppid(cur)
+        if ppid is None or ppid <= 0:
+            break
+        if ppid in targets:
+            return True
+        if ppid == 1 or ppid in visited:
+            break
+        visited.add(ppid)
+        cur = ppid
+    return False
+
+
+def _probe_launchd_job(
+    ctl: str,
+    domain: str,
+    label: str,
+    *,
+    runner: CommandRunner | None = None,
+) -> dict[str, Any]:
+    rc, out, _err = _invoke_runner(runner, [ctl, "print", f"{domain}/{label}"])
+    if rc == 0:
+        parsed = _parse_launchctl_print(out)
+        return {
+            "loaded": True,
+            "pid": parsed["pid"],
+            "path": parsed["path"],
+            "env": parsed["env"],
+            "args": parsed["args"],
+        }
+    rc2, out2, _err2 = _invoke_runner(runner, [ctl, "list", label])
+    if rc2 == 0:
+        parsed2 = _parse_launchctl_list(out2)
+        return {
+            "loaded": True,
+            "pid": parsed2["pid"],
+            "path": "",
+            "env": {},
+            "args": parsed2["args"],
+        }
+    return {"loaded": False, "pid": None, "path": "", "env": {}, "args": []}
+
+
+def _load_launchd_plist(path: Path) -> dict[str, Any] | None:
+    try:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _LAUNCHD_PLIST_SCAN_MAX_BYTES:
+            return None
+        data = plistlib.loads(path.read_bytes())
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _plist_argv(data: dict[str, Any]) -> list[str]:
+    raw_args = data.get("ProgramArguments")
+    argv = [str(item) for item in raw_args] if isinstance(raw_args, list) else []
+    program = data.get("Program")
+    if program is not None and str(program):
+        prog_str = str(program)
+        if not argv or argv[0] != prog_str:
+            argv.insert(0, prog_str)
+    return argv
+
+
+def detect_managed_launchd_service(
+    daemon_pid: int | None = None,
+    label: str = "",
+    *,
+    plist_dirs: Sequence[Path] | None = None,
+    runner: CommandRunner | None = None,
+) -> dict[str, Any] | None:
+    """Detect whether the persistent daemon is managed by a macOS launchd LaunchAgent.
+
+    Scans `plist_dirs` (defaulting to `~/Library/LaunchAgents`) for Ray/FreeHand plists,
+    enforces `FREEHAND_HOME` / `FREEHAND_ASSISTANT_HOME` ownership checks so another home's
+    agent is never matched, probes `launchctl print` (falling back to `launchctl list`),
+    and checks whether the caller runs inside the launchd job's ancestor process tree.
+    """
+    if runner is None and resolve_platform("auto") != "macos":
+        return None
+    ctl = _resolve_launchctl(runner=runner)
+    if not ctl:
+        return None
+    domain = _launchd_domain()
+    raw_label = str(label or "").strip()
+    explicit_label = raw_label[:-6] if raw_label.endswith(".plist") else raw_label
+    dirs: tuple[Path, ...] = (
+        (Path.home() / "Library" / "LaunchAgents",)
+        if plist_dirs is None
+        else tuple(Path(item) for item in plist_dirs)
+    )
+
+    disk_seen_labels: set[str] = set()
+    candidates: list[tuple[str, Path | None]] = []
+    queued_labels: set[str] = set()
+
+    for plist_dir in dirs:
+        try:
+            if not plist_dir.is_dir():
+                continue
+            entries = sorted(plist_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.endswith(".plist"):
+                continue
+            data = _load_launchd_plist(entry)
+            if data is None:
+                continue
+            cand_label = str(data.get("Label") or "").strip() or entry.stem
+            if explicit_label and cand_label != explicit_label:
+                continue
+            # Track seen disk labels so a rejected plist is never re-probed as a missing-plist fallback.
+            disk_seen_labels.add(cand_label)
+            if not _is_ray_launchd_argv(_plist_argv(data)):
+                continue
+            raw_env = data.get("EnvironmentVariables")
+            env_vars = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+            require_explicit = cand_label not in _DEFAULT_LAUNCHD_LABELS
+            if not _launchd_env_matches_home(env_vars, require_explicit=require_explicit):
+                continue
+            if cand_label not in queued_labels:
+                queued_labels.add(cand_label)
+                candidates.append((cand_label, entry))
+
+    if explicit_label:
+        if explicit_label not in disk_seen_labels and explicit_label not in queued_labels:
+            candidates.append((explicit_label, None))
+    elif DEFAULT_LAUNCHD_LABEL not in disk_seen_labels and DEFAULT_LAUNCHD_LABEL not in queued_labels:
+        candidates.append((DEFAULT_LAUNCHD_LABEL, None))
+
+    matches: list[dict[str, Any]] = []
+    for cand_label, plist_path in candidates:
+        probe = _probe_launchd_job(ctl, domain, cand_label, runner=runner)
+        loaded = bool(probe["loaded"])
+        if plist_path is None:
+            if not loaded:
+                continue
+            if not _is_ray_launchd_argv(probe["args"]):
+                continue
+            require_explicit = cand_label not in _DEFAULT_LAUNCHD_LABELS
+            if not _launchd_env_matches_home(probe["env"], require_explicit=require_explicit):
+                continue
+            resolved_plist = str(probe["path"] or "")
+        else:
+            resolved_plist = str(plist_path)
+        launchd_pid = probe["pid"]
+        in_same_job = _is_same_launchd_job((daemon_pid, launchd_pid))
+        unmanaged_running = bool(daemon_pid and launchd_pid != daemon_pid)
+        matches.append({
+            "managed_by": "launchd",
+            "label": cand_label,
+            "domain": domain,
+            "plist_path": resolved_plist,
+            "loaded": loaded,
+            "launchd_pid": launchd_pid,
+            "in_same_job": in_same_job,
+            "unmanaged_running": unmanaged_running,
+        })
+
+    if not matches:
+        return None
+
+    def _rank(item: dict[str, Any]) -> tuple[int, int, int, int]:
+        pid_match = 1 if (daemon_pid is not None and item["launchd_pid"] == daemon_pid) else 0
+        loaded_score = 1 if item["loaded"] else 0
+        disk_score = 1 if item["plist_path"] else 0
+        default_score = 1 if item["label"] == DEFAULT_LAUNCHD_LABEL else 0
+        return (pid_match, loaded_score, disk_score, default_score)
+
+    return max(matches, key=_rank)
+
+
+def restart_launchd_service(
+    label: str,
+    *,
+    domain: str = "",
+    plist_path: str = "",
+    loaded: bool = True,
+    unmanaged_running: bool = False,
+    detach: bool = False,
+    delay_s: float = 1.0,
+    wait_idle_s: float = 0.0,
+    timeout_s: float = 30.0,
+    old_pid: int | None = None,
+    current_url: str | None = None,
+    status_fn: Callable[[], dict[str, Any]] | None = None,
+    stop_fn: Callable[[], Any] | None = None,
+    runner: CommandRunner | None = None,
+) -> dict[str, Any]:
+    """Restart a managed macOS launchd LaunchAgent service.
+
+    When `detach=True` (caller runs inside the launchd job's own process tree), spawns a
+    detached helper process that optionally waits for `/api/ping` idle, stops any stale
+    unmanaged daemon, bootstraps unloaded plists, and calls `launchctl kickstart -k`.
+    """
+    ctl = _resolve_launchctl(runner=runner)
+    if not ctl:
+        raise RuntimeError(f"Cannot restart launchd service {label}: launchctl not found.")
+    resolved_domain = str(domain or "").strip() or _launchd_domain()
+    target = f"{resolved_domain}/{label}"
+    kickstart_cmd = [ctl, "kickstart", "-k", target]
+    delay_val = max(0.0, float(delay_s))
+    wait_idle_val = max(0.0, float(wait_idle_s))
+
+    if detach:
+        if not getattr(sys, "frozen", False):
+            py_bin: str | None = sys.executable
+        else:
+            py_bin = shutil.which("python3") or shutil.which("python")
+        if py_bin:
+            helper_cmd = [
+                py_bin,
+                "-c",
+                _LAUNCHD_DETACHED_RESTART_SCRIPT,
+                str(auth.home()),
+                f"{wait_idle_val:.3f}",
+                f"{delay_val:.3f}",
+                ctl,
+                resolved_domain,
+                label,
+                str(plist_path or ""),
+                "1" if loaded else "0",
+                "1" if unmanaged_running else "0",
+            ]
+        elif wait_idle_val > 0.0:
+            manual = " ".join(shlex.quote(part) for part in kickstart_cmd)
+            raise RuntimeError(
+                f"Cannot honor --wait-idle for {label} in a frozen CLI build "
+                "because neither `python3` nor `python` was found on PATH. "
+                f"Re-run with `--wait-idle 0` or run `{manual}` from outside the launchd job."
+            )
+        else:
+            sh_bin = shutil.which("sh") or "/bin/sh"
+            q_ctl = shlex.quote(ctl)
+            q_domain = shlex.quote(resolved_domain)
+            q_target = shlex.quote(target)
+            parts: list[str] = []
+            if delay_val > 0.0:
+                parts.append(f"sleep {delay_val:.3f}")
+            if not loaded and plist_path:
+                q_plist = shlex.quote(str(plist_path))
+                parts.append(f"{q_ctl} bootstrap {q_domain} {q_plist} >/dev/null 2>&1 || true")
+            kick = f"{q_ctl} kickstart -k {q_target}"
+            if plist_path:
+                q_plist = shlex.quote(str(plist_path))
+                parts.append(
+                    f"{kick} || ({q_ctl} bootout {q_target} >/dev/null 2>&1 || true; "
+                    f"{q_ctl} bootstrap {q_domain} {q_plist} >/dev/null 2>&1 || true; {kick})"
+                )
+            else:
+                parts.append(kick)
+            helper_cmd = [sh_bin, "-c", "; ".join(parts)]
+
+        osutil.popen_detached(
+            helper_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        result: dict[str, Any] = {
+            "managed_by": "launchd",
+            "label": label,
+            "domain": resolved_domain,
+            "detached": True,
+            "scheduled": True,
+            "in_same_job": True,
+            "delay_s": delay_val,
+            "wait_idle_s": wait_idle_val,
+            "commands": [helper_cmd],
+        }
+        if current_url:
+            result["url"] = current_url
+        return result
+
+    if unmanaged_running and stop_fn is not None:
+        stop_fn()
+
+    commands: list[list[str]] = []
+    if not loaded and plist_path:
+        bootstrap_cmd = [ctl, "bootstrap", resolved_domain, str(plist_path)]
+        commands.append(bootstrap_cmd)
+        # Ignore already-loaded errors (e.g. exit 37); kickstart below verifies final state.
+        _invoke_runner(runner, bootstrap_cmd)
+
+    commands.append(list(kickstart_cmd))
+    rc, out, err = _invoke_runner(runner, kickstart_cmd)
+    if rc != 0 and plist_path:
+        bootout_cmd = [ctl, "bootout", target]
+        bootstrap_cmd = [ctl, "bootstrap", resolved_domain, str(plist_path)]
+        commands.append(bootout_cmd)
+        _invoke_runner(runner, bootout_cmd)
+        commands.append(bootstrap_cmd)
+        _b_rc, b_out, b_err = _invoke_runner(runner, bootstrap_cmd)
+        commands.append(list(kickstart_cmd))
+        rc, out, err = _invoke_runner(runner, kickstart_cmd)
+        if rc != 0 and not (err or out).strip() and (b_err or b_out).strip():
+            err = b_err or b_out
+
+    if rc != 0:
+        detail = (err or out or f"exit {rc}").strip()
+        cmd_text = " ".join(shlex.quote(part) for part in kickstart_cmd)
+        raise RuntimeError(
+            f"Failed to restart launchd service {label} ({resolved_domain}) via `{cmd_text}`: {detail}"
+        )
+
+    if status_fn is None:
+        from freehand import daemon
+        probe = daemon.status
+    else:
+        probe = status_fn
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    last: dict[str, Any] = {}
+    while True:
+        try:
+            raw = probe()
+            last = raw if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001
+            last = {}
+        new_pid = last.get("pid")
+        pid_ready = old_pid is None or new_pid != old_pid or unmanaged_running
+        if last.get("running") and pid_ready:
+            ready = dict(last)
+            ready.update({
+                "url": last.get("url") or current_url or "",
+                "pid": new_pid,
+                "version": last.get("version"),
+                "build": last.get("build"),
+                "persistent": bool(last.get("persistent", True)),
+                "reused": False,
+                "stale": False,
+                "managed_by": "launchd",
+                "label": label,
+                "domain": resolved_domain,
+                "detached": False,
+                "in_same_job": False,
+                "commands": commands,
+            })
+            return ready
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"launchd restarted {label} ({resolved_domain}), but daemon did not become ready "
+                f"within {float(timeout_s):.0f}s."
             )
         time.sleep(0.25)
