@@ -233,6 +233,38 @@ def _clip_line(text: str, limit: int = 160) -> str:
     return clean[: max(1, limit - 1)].rstrip() + "…"
 
 
+def _strip_yaml_inline_comment(raw: str) -> str:
+    """Strip a YAML inline `# ...` comment outside quoted scalars."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    quote: str | None = None
+    i = 0
+    n = len(s)
+    if s[0] in ("'", '"'):
+        quote = s[0]
+        i = 1
+    while i < n:
+        ch = s[i]
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        elif quote == "'":
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        else:
+            if ch == "#" and (i == 0 or s[i - 1].isspace()):
+                return s[:i].strip()
+        i += 1
+    return s
+
+
 def _unquote(text: str) -> str:
     s = (text or "").strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
@@ -468,6 +500,7 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
                                 current_key = "supersedes"
                         elif key == "summary":
                             summary_block_lines.clear()
+                            val = _strip_yaml_inline_comment(val)
                             if val and val not in _YAML_BLOCK_SCALARS:
                                 explicit_summary = _unquote(val)
                                 current_key = None
