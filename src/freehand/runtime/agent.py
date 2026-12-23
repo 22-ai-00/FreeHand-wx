@@ -1510,7 +1510,7 @@ class Agent:
                     raise ValueError(stop)
                 content = _compaction.prompt(messages, self.provider, previous, split)
                 request.items = [self.provider.user([{"type": "input_text", "text": content}])]
-                cap = int(original_cfg.get("max_output_tokens") or 16384)
+                cap = _compaction.summary_max_tokens(original_cfg)
                 window = original_cfg.get("context_window")
                 if window:
                     cap = min(cap, int(window) - _compaction.estimate(request.items)

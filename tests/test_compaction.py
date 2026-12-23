@@ -564,3 +564,56 @@ def test_zero_budget_prevents_even_the_first_summary(tmp_path):
         assert not server.requests
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("effort,expected", [
+    (None, c.SUMMARY_MAX_TOKENS),
+    ("", c.SUMMARY_MAX_TOKENS),
+    ("none", c.SUMMARY_MAX_TOKENS),
+    ("low", c.SUMMARY_MAX_TOKENS),
+    ("medium", c.SUMMARY_MAX_TOKENS),
+    ("high", c.SUMMARY_MAX_TOKENS),
+    ("xhigh", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("max", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    (" XHIGH ", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+])
+def test_summary_max_tokens_scales_with_reasoning_effort(effort, expected):
+    cfg = {"reasoning_effort": effort, "max_output_tokens": None}
+    assert c.summary_max_tokens(cfg) == expected
+
+
+def test_summary_max_tokens_respects_explicit_cap():
+    assert c.summary_max_tokens({"reasoning_effort": "max", "max_output_tokens": 8192}) == 8192
+    assert c.summary_max_tokens({"reasoning_effort": "low", "max_output_tokens": 32768}) == 32768
+
+
+@pytest.mark.parametrize("effort,explicit,window,expected", [
+    ("high", None, 200000, c.SUMMARY_MAX_TOKENS),
+    ("xhigh", None, 200000, c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("max", None, 200000, c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("max", 12000, 200000, 12000),
+])
+def test_compaction_summary_request_uses_effort_scaled_cap(tmp_path, effort, explicit, window, expected):
+    a, _ = agent(tmp_path, reasoning_effort=effort, max_output_tokens=explicit, context_window=window,
+                 compaction={"enabled": True, "threshold_tokens": 100})
+    caps = []
+    def respond():
+        caps.append(a._summary_request.cfg["max_output_tokens"])
+        return {"status": "completed", "output": [say("checkpoint")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    assert a.compact_context(force=True)
+    assert caps == [expected]
+
+
+def test_compaction_high_effort_cap_still_clamped_by_context_window(tmp_path):
+    a, _ = agent(tmp_path, reasoning_effort="max", max_output_tokens=None, context_window=12000,
+                 compaction={"enabled": True, "threshold_tokens": 100})
+    caps = []
+    def respond():
+        caps.append(a._summary_request.cfg["max_output_tokens"])
+        return {"status": "completed", "output": [say("checkpoint")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    assert a.compact_context(force=True)
+    assert len(caps) == 1 and 256 <= caps[0] < 12000
