@@ -875,3 +875,109 @@ def test_legacy_living_idle_explore_prompt_migrates_safely(tmp_path):
     first_updated_at = upgraded["updated_at"]
     mgr_again = sched_mod.SchedulerManager(None, db_path=db_path)
     assert mgr_again.get_schedule(living["id"])["updated_at"] == first_updated_at
+
+
+def _make_legacy_idle_explore_prompt(ideas_cli: str, notify_cli: str) -> str:
+    return (
+        "Silently explore and advance the top open idea shown in `[Pre-filter output]`.\n"
+        f"- Update its status/notes via `{ideas_cli} update <id> --status exploring` or `done <id>`.\n"
+        "- Record genuinely durable insights in `MEMORY.md` / `topics/` / `MAP.md` (`[[links]]`).\n"
+        f'- ONLY call `{notify_cli} "..."` if you produce a concrete, high-value result worth '
+        "interrupting the owner; for low-urgency notes, queue a single-surface mention with "
+        f'`{notify_cli} "..." --mention` instead.'
+    )
+
+
+def test_legacy_idle_explore_matcher_and_migration_accepts_exact_variants(tmp_path, monkeypatch):
+    variants = [
+        _make_legacy_idle_explore_prompt("ray ideas", "ray notify"),
+        _make_legacy_idle_explore_prompt("freehand ideas", "freehand notify"),
+        _make_legacy_idle_explore_prompt("freehand-wx ideas", "freehand-wx notify"),
+        _make_legacy_idle_explore_prompt("ray ideas", "ray notify").replace("\n", " \t\r\n") + "  \r\n",
+        _make_legacy_idle_explore_prompt("/opt/ray/bin/freehand ideas", "/opt/ray/bin/freehand notify"),
+        _make_legacy_idle_explore_prompt(
+            "'/Users/alice/My Apps/bin/ray' ideas",
+            "'/Users/alice/My Apps/bin/ray' notify",
+        ),
+        _make_legacy_idle_explore_prompt(
+            "/usr/bin/python3 -m freehand ideas",
+            "/usr/bin/python3 -m freehand notify",
+        ),
+        _make_legacy_idle_explore_prompt(
+            assistant_home.ideas_cli_command(),
+            assistant_home.notify_cli_command(),
+        ),
+    ]
+    for prompt in variants:
+        assert sched_mod._is_legacy_idle_explore_prompt(prompt) is True
+
+    monkeypatch.setattr(assistant_home, "ideas_cli_command", lambda: "/opt/custom/my-ray-bin ideas")
+    monkeypatch.setattr(assistant_home, "notify_cli_command", lambda: "/opt/custom/my-ray-bin notify")
+    custom_runtime_prompt = _make_legacy_idle_explore_prompt(
+        "/opt/custom/my-ray-bin ideas",
+        "/opt/custom/my-ray-bin notify",
+    )
+    assert sched_mod._is_legacy_idle_explore_prompt(custom_runtime_prompt) is True
+    variants.append(custom_runtime_prompt)
+
+    db_path = tmp_path / "schedules.sqlite"
+    mgr_init = sched_mod.SchedulerManager(None, db_path=db_path)
+    created_ids = [
+        mgr_init.add_schedule(
+            name="idle-explore",
+            kind="heartbeat",
+            interval_s=1800.0,
+            prompt=prompt,
+            target="worker",
+            handback="on_error",
+            metadata={"preset": "living"},
+            enabled=True,
+        )["id"]
+        for prompt in variants
+    ]
+
+    mgr_reopened = sched_mod.SchedulerManager(None, db_path=db_path)
+    for sid in created_ids:
+        upgraded = mgr_reopened.get_schedule(sid)
+        assert 'mode == "focus_expand"' in upgraded["prompt"]
+        assert 'mode == "idea"' in upgraded["prompt"]
+
+
+def test_legacy_idle_explore_matcher_and_migration_preserves_customized_prompts(tmp_path):
+    base = _make_legacy_idle_explore_prompt("ray ideas", "ray notify")
+    appended = base + "\n- Focus only on Python repos."
+    edited_notify = base.replace("concrete, high-value result", "concrete, urgent result")
+    edited_memory = base.replace("genuinely durable insights", "only verified durable insights")
+    extra_blank_line = base.replace("\n- Record", "\n\n- Record")
+    mismatched_cli = _make_legacy_idle_explore_prompt("ray ideas", "freehand notify")
+
+    for customized in (appended, edited_notify, edited_memory, extra_blank_line, mismatched_cli):
+        assert sched_mod._is_legacy_idle_explore_prompt(customized) is False
+
+    db_path = tmp_path / "schedules.sqlite"
+    mgr_init = sched_mod.SchedulerManager(None, db_path=db_path)
+    appended_rec = mgr_init.add_schedule(
+        name="idle-explore",
+        kind="heartbeat",
+        interval_s=1800.0,
+        prompt=appended,
+        target="worker",
+        handback="on_error",
+        metadata={"preset": "living"},
+        enabled=True,
+    )
+    edited_rec = mgr_init.add_schedule(
+        name="idle-explore",
+        kind="heartbeat",
+        interval_s=1800.0,
+        prompt=edited_notify,
+        target="worker",
+        handback="on_error",
+        metadata={"preset": "living"},
+        enabled=True,
+    )
+
+    mgr_reopened = sched_mod.SchedulerManager(None, db_path=db_path)
+    mgr_reopened.install_living_presets(enable=True)
+    assert mgr_reopened.get_schedule(appended_rec["id"])["prompt"] == appended
+    assert mgr_reopened.get_schedule(edited_rec["id"])["prompt"] == edited_notify
