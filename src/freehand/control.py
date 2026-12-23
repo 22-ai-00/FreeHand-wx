@@ -13,6 +13,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -22,10 +23,12 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, session, ui
+from freehand.assistant import episodes as assistant_episodes
 from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
 from freehand.assistant import lifecycle as assistant_lifecycle
 from freehand.assistant import providers as asst_providers
+from freehand.assistant import recall as assistant_recall
 from freehand.runtime import imagefiles, osutil
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -40,6 +43,20 @@ _DEFAULT_GATEWAY_RETRY_BUDGET_S = 90.0
 _RETRY_CFG_KEYS = ("unbounded_connection_retries", "retry_budget_s", "stream_max_retries")
 _DISABLE_BUDGET_TOKENS = frozenset({"unlimited", "none", "off", "false", "inf", "infinity"})
 _MISSING = object()
+_LEADING_CHANNEL_TAG_RE = re.compile(r"^\[channel:[^\n\]]+\]\s*")
+
+
+def _clip_note(text: str, limit: int = 160) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _clean_active_turn_text(text: str, limit: int = 400) -> str:
+    cleaned = assistant_recall.strip_recalled_memory(text or "")
+    cleaned = _LEADING_CHANNEL_TAG_RE.sub("", cleaned.lstrip())
+    return _clip_note(cleaned, limit)
 
 
 def _failover_retry_budget_s() -> float:
@@ -397,6 +414,11 @@ class Controller:
         self._deferred_origins: list[dict[str, str] | None] = []
         self._turn_source: str = ""
         self._turn_origin: dict[str, str] | None = None
+        self.active_turn_text: str = ""
+        self.active_tool_count: int = 0
+        self.active_recent_steps: list[str] = []
+        self._pending_side_notes: list[str] = []
+        self._side_exchange_seq: int = 0
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
@@ -448,6 +470,18 @@ class Controller:
                           "transport_fallback"):
                 self.retry = None
             self.doing = doing(event, self.doing)
+            if kind == "tool_start":
+                self.active_tool_count += 1
+                args = event.get("args") if isinstance(event.get("args"), dict) else {}
+                raw_step = str(args.get("description") or "").strip()
+                if not raw_step:
+                    cmd = str(args.get("command") or "")
+                    raw_step = next((ln.strip() for ln in cmd.splitlines() if ln.strip()), "")
+                if not raw_step:
+                    raw_step = str(event.get("name") or "tool")
+                self.active_recent_steps.append(_clip_note(raw_step, 80))
+                if len(self.active_recent_steps) > 4:
+                    del self.active_recent_steps[:-4]
             if kind == "transport_fallback":
                 self.transport_notice = dict(event)
             elif kind in ("model_call", "turn_end"):
@@ -843,6 +877,58 @@ class Controller:
                     cfg[key] = value
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
+    def record_side_exchange(self, user_text: str, reply_text: str, *, source: str = "") -> None:
+        """Persist a busy-turn quick_reply immediately and queue a post-turn note for the active session."""
+        clean_user = str(user_text or "").strip()
+        clean_reply = str(reply_text or "").strip()
+        if not clean_user and not clean_reply:
+            return
+        with self.lock:
+            now_ms = int(time.time() * 1000)
+            self._side_exchange_seq = max(self._side_exchange_seq + 1, now_ms)
+            side_turn_idx = self._side_exchange_seq
+        ep_source = f"{source}:side" if source else "side_reply"
+        try:
+            assistant_episodes.EpisodeStore().record_episode(
+                session_id=self.dir.name,
+                epoch_id=0,
+                turn_index=side_turn_idx,
+                user_text=clean_user,
+                assistant_text=clean_reply,
+                source=ep_source,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        note = (
+            f"[Side Q&A handled while busy] User: {_clip_note(clean_user, 160)} -> "
+            f"Ray: {_clip_note(clean_reply, 220)}"
+        )
+        with self.lock:
+            self._pending_side_notes.append(note)
+
+    def _flush_pending_side_notes(self) -> None:
+        """Append queued side-exchange notes strictly between turns to preserve prompt caching."""
+        with self.lock:
+            notes = list(self._pending_side_notes)
+            self._pending_side_notes.clear()
+        if not notes:
+            return
+        agent = getattr(self, "agent", None)
+        append_fn = getattr(agent, "append_note", None)
+        if not callable(append_fn):
+            return
+        try:
+            for note in notes:
+                append_fn(note)
+            save_tx = getattr(agent, "save_transcript", None)
+            if callable(save_tx):
+                save_tx()
+            save_meta = getattr(agent, "save_meta", None)
+            if callable(save_meta):
+                save_meta()
+        except Exception:  # noqa: BLE001
+            pass
+
     def active_origin(self) -> dict[str, str] | None:
         """Return the gateway origin metadata for the currently running turn, if any."""
         with self.lock:
@@ -934,6 +1020,9 @@ class Controller:
             self.busy = True
             self._turn_source = source
             self._turn_origin = dict(origin) if origin else None
+            self.active_turn_text = _clean_active_turn_text(text)
+            self.active_tool_count = 0
+            self.active_recent_steps.clear()
             self.asked_at = time.time()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": self.asked_count(),
                    **({"source": source} if source else {})})
@@ -1003,7 +1092,9 @@ class Controller:
         try:
             message: str | None = text
             while message:
-                if not self.turn(message, images):
+                ok = self.turn(message, images)
+                self._flush_pending_side_notes()
+                if not ok:
                     break
                 with self.lock:
                     leftovers = self.agent.take_pending(limit=1)
@@ -1026,12 +1117,16 @@ class Controller:
                     else:
                         break
         finally:
+            self._flush_pending_side_notes()
             if self.tail:
                 self.tail.set()
             with self.lock:
                 self.mine()
                 self.busy = False
                 self.stopping = False
+                self.active_turn_text = ""
+                self.active_tool_count = 0
+                self.active_recent_steps.clear()
                 if self.deferred:
                     # A failed turn must not silently discard the follow-ups it never started.
                     self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
@@ -1073,6 +1168,11 @@ class Controller:
 
     def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+        self._flush_pending_side_notes()
+        with self.lock:
+            self.active_turn_text = _clean_active_turn_text(text)
+            self.active_tool_count = 0
+            self.active_recent_steps.clear()
         asked, at, sent = text, len(self.agent.items), time.time()
         tools_before = self.agent.meta["tool_calls"]
         entry = {"items": at, "commit": None, "text": asked[:4000], "time": sent}

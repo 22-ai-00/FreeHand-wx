@@ -47,6 +47,9 @@ DEFAULT_SELF_MD = """# SELF — Ray (文鳐)
    （新增模型、轮换密钥、配置通道或外部脚本密钥）时，绝不要让主人在聊天里贴明文；先主动通过 bash 调用
    `ray gateway secret-card --kind <provider|provider-key|channel|env> --target <name> --note '<用途>'`
    弹出飞书密文 Card 2.0 表单，再简短提示主人在卡片中填写（提交后卡片立即销毁，你会收到脱敏回执并自动继续原任务）。
+6. **认知伙伴与双向共进（Cognitive Partner & Co-Evolution）**：先一步到位把事办好、给明确结果；在此基础上，
+   当确实存在高信号洞察时，顺手点出 1–3 个主人可能没注意到的盲区、更优框架、二阶权衡或更高杠杆路径
+   （不说教、不凑字数）。把每次实践沉淀为可复用的心智模型、主题关联与趁手工具，让主人与 Ray 同步成长。
 """
 
 DEFAULT_SELF_MD_EN = """# SELF — Ray (文鳐)
@@ -76,6 +79,10 @@ and toolbox.
    `ray gateway secret-card --kind <provider|provider-key|channel|env> --target <name> --note '<purpose>'`
    via bash to open a password-masked Feishu Card 2.0 form, then briefly prompt the owner to fill it in
    (the card self-destructs on submit, you receive a redacted receipt, and you resume the original task).
+6. **Cognitive Partner & Co-Evolution**: deliver the concrete outcome cleanly first. On top of that, whenever
+   a genuinely high-signal insight exists, briefly surface 1-3 blind spots, sharper mental models, second-order
+   trade-offs, or higher-leverage paths the owner may have missed (never preachy, never filler). Distill each
+   win into reusable mental models, topic links, and handy tools so the owner and Ray grow together.
 """
 
 DEFAULT_MAP_MD = """# MAP — 统一心智地图与事项关联
@@ -129,6 +136,7 @@ description: 明确真实目标，遵循人类可行性阶梯排查与借力工�
 3. **跨主题综合创新**：把当前问题与 `MAP.md` / `topics/` 中的相关事项（`[[links]]`）关联起来，
    复用已验证模式或找到更简洁的捷径。
 4. **证据优先**：先运行校验、检查真实输出，再据实汇报结论。
+5. **交付前认知拔高自检**：核心结果已到位且存在真信号时，顺手补 1–3 点盲区、二阶权衡或更高杠杆路径；无真信号就利落收尾。
 """,
     "browser-control": """---
 name: browser-control
@@ -296,6 +304,9 @@ description: Clarify the real goal, apply the human-feasibility escalation ladde
 3. **Creative synthesis**: connect the problem to related matters in `MAP.md` / `topics/` (`[[links]]`) to reuse
    proven patterns or invent a cleaner shortcut.
 4. **Evidence before claiming**: run the check, inspect the actual output, and report exact verified facts.
+5. **Pre-delivery cognitive elevation check**: once the concrete result is done, if genuine high-signal
+   insight exists, add 1-3 concise points on blind spots, second-order trade-offs, or higher-leverage paths;
+   otherwise finish crisply without filler.
 """,
     "browser-control": """---
 name: browser-control
@@ -1888,6 +1899,93 @@ def get_proactive_prefs(home_root: Path | None = None) -> dict[str, Any]:
         "nudge_cooldown_factor": factor,
         "quiet_until": quiet_until,
     }
+
+
+DEFAULT_FOCUS_EXPAND_INTERVAL_S = 14400.0
+_MAX_FOCUS_TOPICS = 200
+
+
+def get_focus_learning_state(home_root: Path | None = None) -> dict[str, Any]:
+    """Strictly read-only lookup of concentric idle-learning state in assistant.json['focus_learning']."""
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    data = _read_json(root / "assistant.json")
+    raw = data.get("focus_learning")
+    cfg = raw if isinstance(raw, dict) else {}
+    try:
+        last_run_ts = max(0.0, float(cfg.get("last_run_ts") or 0.0))
+    except (TypeError, ValueError):
+        last_run_ts = 0.0
+    try:
+        interval_s = float(cfg.get("interval_s") or DEFAULT_FOCUS_EXPAND_INTERVAL_S)
+        if interval_s <= 0.0:
+            interval_s = DEFAULT_FOCUS_EXPAND_INTERVAL_S
+    except (TypeError, ValueError):
+        interval_s = DEFAULT_FOCUS_EXPAND_INTERVAL_S
+    topics: dict[str, float] = {}
+    raw_topics = cfg.get("topics")
+    if isinstance(raw_topics, dict):
+        for k, v in raw_topics.items():
+            slug = str(k or "").strip()
+            if not slug:
+                continue
+            try:
+                topics[slug] = max(0.0, float(v or 0.0))
+            except (TypeError, ValueError):
+                continue
+    return {
+        "last_run_ts": last_run_ts,
+        "topics": topics,
+        "interval_s": interval_s,
+    }
+
+
+def mark_focus_topic_studied(
+    slug: str,
+    home_root: Path | None = None,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Atomically record that a focus-expansion topic was studied in assistant.json['focus_learning']."""
+    clean_slug = str(slug or "").strip()
+    if not clean_slug:
+        raise ValueError("Focus topic slug must not be empty.")
+    root = Path(home_root).expanduser() if home_root is not None else _resolve_home_path()
+    target = root / "assistant.json"
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _LOCK:
+        data = _read_json(target)
+        raw = data.get("focus_learning")
+        cur = dict(raw) if isinstance(raw, dict) else {}
+        raw_topics = cur.get("topics")
+        topics: dict[str, float] = {}
+        if isinstance(raw_topics, dict):
+            for k, v in raw_topics.items():
+                name = str(k or "").strip()
+                if not name:
+                    continue
+                try:
+                    topics[name] = max(0.0, float(v or 0.0))
+                except (TypeError, ValueError):
+                    continue
+        topics[clean_slug] = ts
+        if len(topics) > _MAX_FOCUS_TOPICS:
+            newest = sorted(topics.items(), key=lambda kv: (-kv[1], kv[0]))[:_MAX_FOCUS_TOPICS]
+            topics = dict(newest)
+        try:
+            interval_s = float(cur.get("interval_s") or DEFAULT_FOCUS_EXPAND_INTERVAL_S)
+            if interval_s <= 0.0:
+                interval_s = DEFAULT_FOCUS_EXPAND_INTERVAL_S
+        except (TypeError, ValueError):
+            interval_s = DEFAULT_FOCUS_EXPAND_INTERVAL_S
+        updated = {
+            "last_run_ts": ts,
+            "topics": topics,
+            "interval_s": interval_s,
+        }
+        data["focus_learning"] = updated
+        data["updated"] = ts
+        atomic_write_json(target, data, mode=0o600)
+    return updated
 
 
 def queue_pending_mention(
