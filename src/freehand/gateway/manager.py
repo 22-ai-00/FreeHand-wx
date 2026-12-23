@@ -1735,13 +1735,22 @@ class GatewayManager:
                 "error": "reply_to and mentions require a single target platform and cannot be combined with channel='all'.",
                 "error_code": "invalid_request",
             }
-        if mode == "auto" and explicit_reply_to and not explicit_chat:
+        if mode == "auto" and explicit_reply_to:
             return {
                 "delivered": False,
                 "channel": "auto",
                 "platform": "",
                 "chat_id": "",
                 "error": "reply_to requires an explicit platform (e.g. --platform feishu).",
+                "error_code": "invalid_request",
+            }
+        if mode == "auto" and has_mentions and explicit_chat:
+            return {
+                "delivered": False,
+                "channel": "auto",
+                "platform": "",
+                "chat_id": explicit_chat,
+                "error": "mentions require an explicit platform (e.g. --platform feishu) when chat_id is set.",
                 "error_code": "invalid_request",
             }
 
@@ -1792,6 +1801,18 @@ class GatewayManager:
 
         if mode == "auto" and not explicit_chat:
             candidates = self._owner_dm_candidates()
+            if has_mentions:
+                candidates = [c for c in candidates if c[0] == "feishu"]
+                if not candidates:
+                    return {
+                        "delivered": False,
+                        "channel": "auto",
+                        "platform": "",
+                        "chat_id": "",
+                        "attempts": [],
+                        "error": "mentions require a paired Feishu owner DM or explicit --platform feishu.",
+                        "error_code": "invalid_request",
+                    }
             if not candidates:
                 return {
                     "delivered": False,
