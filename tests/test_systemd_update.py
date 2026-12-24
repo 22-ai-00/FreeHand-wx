@@ -558,6 +558,55 @@ def test_run_systemd_safe_update_outside_cgroup_and_system_scope(tmp_path):
         finally:
             mp.undo()
 
+        # Root-owned install prefix stays root even if the runtime unit sets User=alice.
+        mp_root = pytest.MonkeyPatch()
+        try:
+            root_prefix = tmp_path / "sys-prefix"
+            root_prefix.mkdir()
+            mp_root.setattr(
+                gw_service.os,
+                "stat",
+                lambda path, real_stat=os.stat: (
+                    types.SimpleNamespace(st_uid=0)
+                    if Path(path) == root_prefix.resolve()
+                    else real_stat(path)
+                ),
+            )
+            assert gw_service._resolve_system_upgrade_user(
+                [{"unit": "freehand-gateway.service", "scope": "system", "user": "alice"}],
+                runner=None,
+                install_prefix=root_prefix,
+            ) is None
+        finally:
+            mp_root.undo()
+
+        # Non-root install prefix uses its owner UID rather than a different User=.
+        mp_owner = pytest.MonkeyPatch()
+        try:
+            bob_prefix = tmp_path / "bob-prefix"
+            bob_prefix.mkdir()
+            mp_owner.setattr(
+                gw_service.os,
+                "stat",
+                lambda path, real_stat=os.stat: (
+                    types.SimpleNamespace(st_uid=1002)
+                    if Path(path) == bob_prefix.resolve()
+                    else real_stat(path)
+                ),
+            )
+            mp_owner.setattr(
+                pwd,
+                "getpwuid",
+                lambda uid: types.SimpleNamespace(pw_name="bob", pw_uid=uid, pw_gid=1002, pw_dir="/home/bob"),
+            )
+            assert gw_service._resolve_system_upgrade_user(
+                [{"unit": "freehand-gateway.service", "scope": "system", "user": "alice"}],
+                runner=None,
+                install_prefix=bob_prefix,
+            ) == ("bob", 1002, 1002, "/home/bob")
+        finally:
+            mp_owner.undo()
+
     # Missing both setpriv and runuser fails closed before stopping services.
     mp2 = pytest.MonkeyPatch()
     try:

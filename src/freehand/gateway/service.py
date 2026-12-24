@@ -1997,16 +1997,43 @@ def _resolve_system_upgrade_user(
     services: Sequence[dict[str, Any]],
     *,
     runner: CommandRunner | None,
+    install_prefix: Path | None = None,
 ) -> tuple[str, int | None, int | None, str | None] | None:
-    """Resolve the non-root account that should execute the upgrade inside a system-scope unit."""
+    """Resolve the account that should execute the upgrade inside a system-scope unit.
+
+    Prefers the owner of the installation prefix when inspectable so a root-owned system
+    prefix is upgraded as root even when the unit drops runtime privileges via ``User=``,
+    while a user-owned tool prefix is upgraded as its owning account (never as root).
+    """
+    try:
+        import pwd
+    except ImportError:
+        pwd = None  # type: ignore[assignment]
+
+    prefix_path = install_prefix if install_prefix is not None else (Path(sys.prefix) if runner is None else None)
+    if prefix_path is not None:
+        try:
+            prefix_uid: int | None = int(os.stat(prefix_path.resolve()).st_uid)
+        except OSError:
+            prefix_uid = None
+        if prefix_uid == 0:
+            return None
+        if prefix_uid is not None:
+            if pwd is not None:
+                try:
+                    pw = pwd.getpwuid(prefix_uid)
+                    return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir
+                except KeyError:
+                    pass
+            raise RuntimeError(
+                f"Cannot determine account name for non-root tool owner UID {prefix_uid}; "
+                "refusing to run system-scope upgrade as root."
+            )
+
     explicit_users: list[str] = []
-    saw_explicit_root = False
     for svc in services:
         raw_user = str(svc.get("user") or "").strip()
-        if not raw_user:
-            continue
-        if raw_user in ("root", "0"):
-            saw_explicit_root = True
+        if not raw_user or raw_user in ("root", "0"):
             continue
         if raw_user not in explicit_users:
             explicit_users.append(raw_user)
@@ -2018,32 +2045,6 @@ def _resolve_system_upgrade_user(
         )
 
     target: str | None = explicit_users[0] if explicit_users else None
-    if target is None and saw_explicit_root:
-        return None
-
-    try:
-        import pwd
-    except ImportError:
-        pwd = None  # type: ignore[assignment]
-
-    if target is None and runner is None:
-        try:
-            prefix_uid = int(os.stat(Path(sys.prefix).resolve()).st_uid)
-        except OSError:
-            prefix_uid = 0
-        if prefix_uid != 0:
-            if pwd is not None:
-                try:
-                    pw = pwd.getpwuid(prefix_uid)
-                    return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir
-                except KeyError:
-                    pass
-            raise RuntimeError(
-                f"Cannot determine account name for non-root tool owner UID {prefix_uid}; "
-                "refusing to run system-scope upgrade as root."
-            )
-        return None
-
     if target is None:
         return None
 
