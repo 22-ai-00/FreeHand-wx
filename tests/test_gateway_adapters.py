@@ -109,12 +109,102 @@ def test_feishu_parse_text_post_image_file_mentions_and_filters():
     assert fmsg is not None and fmsg.attachments[0].name == "a.pdf" and fmsg.attachments[0].url == "fk_1"
 
 
-def test_feishu_adapter_missing_sdk_graceful_error(monkeypatch):
+def test_feishu_adapter_missing_sdk_graceful_error(monkeypatch, caplog):
+    import logging
+
     monkeypatch.setitem(sys.modules, "lark_channel", None)
     adapter = FeishuAdapter({"app_id": "id", "app_secret": "sec"})
-    adapter.start(lambda msg: None)
+    with caplog.at_level(logging.ERROR, logger="freehand.gateway.adapters.feishu"):
+        adapter.start(lambda msg: None)
     st = adapter.status()
     assert st["state"] == "error" and "lark-channel-sdk" in (st["error"] or "")
+    assert any(
+        rec.levelno == logging.ERROR and "lark-channel-sdk" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_adapter_and_manager_startup_failures_log_error(tmp_path, caplog):
+    import logging
+
+    from freehand.gateway.adapters.dingtalk import DingTalkAdapter
+    from freehand.gateway.adapters.discord import DiscordAdapter
+    from freehand.gateway.adapters.email import EmailAdapter
+    from freehand.gateway.adapters.slack import SlackAdapter
+    from freehand.gateway.manager import GatewayManager
+    from freehand.gateway.security import ChannelStore
+
+    secret_val = "sk-never-log-this-secret-value-12345"
+
+    # Missing credentials on Feishu / Discord / Slack / DingTalk / Telegram / Email emit ERROR logs.
+    with caplog.at_level(logging.ERROR):
+        FeishuAdapter({}).start(lambda _m: None)
+        DiscordAdapter({}).start(lambda _m: None)
+        SlackAdapter({}).start(lambda _m: None)
+        DingTalkAdapter({}).start(lambda _m: None)
+        TelegramAdapter({}).start(lambda _m: None)
+        EmailAdapter({}).start(lambda _m: None)
+    err_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    for needle in (
+        "Feishu adapter requires app_id and app_secret",
+        "Discord adapter requires bot_token",
+        "Slack adapter requires both app_token",
+        "DingTalk adapter requires client_id",
+        "Telegram adapter requires bot_token",
+        "Email adapter requires imap_host",
+    ):
+        assert any(needle in msg for msg in err_msgs), needle
+
+    # _ensure_channel() failure logs redacted ERROR.
+    caplog.clear()
+
+    def boom_factory(**_kw):
+        raise RuntimeError(f"bad init {secret_val}")
+
+    bad_feishu = FeishuAdapter({"app_id": "cli_x", "app_secret": "sec_x"}, channel_factory=boom_factory)
+    with caplog.at_level(logging.ERROR, logger="freehand.gateway.adapters.feishu"):
+        bad_feishu.start(lambda _m: None)
+    assert bad_feishu.status()["state"] == "error"
+    assert any(r.levelno == logging.ERROR and "initialization failed" in r.getMessage() for r in caplog.records)
+    assert all(secret_val not in r.getMessage() for r in caplog.records)
+
+    # GatewayManager.start() and reload() log ERROR when an adapter raises or enters error state.
+    class _RaisingAdapter:
+        platform = "feishu"
+
+        def start(self, _on_msg):
+            raise RuntimeError(f"boom {secret_val}")
+
+        def stop(self):
+            return None
+
+        def status(self):
+            return {"platform": "feishu", "state": "error", "error": "boom"}
+
+    class _ErrStateAdapter:
+        platform = "discord"
+
+        def start(self, _on_msg):
+            return None
+
+        def stop(self):
+            return None
+
+        def status(self):
+            return {"platform": "discord", "state": "error", "error": f"missing pkg {secret_val}"}
+
+    store = ChannelStore(tmp_path / "channels.json")
+    mgr = GatewayManager(SimpleNamespace(), store=store, adapters={
+        "feishu": _RaisingAdapter(),
+        "discord": _ErrStateAdapter(),
+    })
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="freehand.gateway.manager"):
+        mgr.start()
+    mgr_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("feishu failed to start" in m for m in mgr_msgs)
+    assert any("discord entered error state on startup" in m for m in mgr_msgs)
+    assert all(secret_val not in m for m in mgr_msgs)
 
 
 def test_feishu_adapter_mocked_send_chunk_react_and_unreact():

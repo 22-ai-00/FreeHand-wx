@@ -139,6 +139,19 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Built-In Channel Dependencies & Post-Update Channel Health (`v0.2.21`)
+
+- **Default channel dependencies**: starting in `v0.2.21`, `lark-channel-sdk>=1.4.0`, `lark-oapi>=1.10.0`,
+  `segno>=1.6.0`, and `websockets>=13` are declared directly in `[project].dependencies` so bare installs
+  never drop Feishu or gateway channel support. Optional aliases `[feishu]`, `[channels]`, and `[all]`
+  remain intact for backward compatibility with existing scripts and `install.sh` / `install.ps1`.
+- **Recommended self-upgrade workflow**: always upgrade Ray using **`ray update`** (never hand-craft a bare
+  `uv tool install` command against the repo), and confirm `ray gateway status` reports enabled channels as
+  `connected`. `ray update` now self-heals missing `extras` back to `[all]` when `channels.json` enables an
+  external adapter, verifies enabled gateway channels reach `connected` via loopback `/api/gateway/status`
+  after systemd restarts (failing non-zero if any adapter enters `error`, without printing tokens), and
+  gateway adapters emit explicit `ERROR` logs on startup, init, or connection failures.
+
 ### Upstream FreeHand Sync (`c735295`) (`v0.2.20`)
 
 - **Interactive `request_user_input` questions (upstream `#971`)**: synced asynchronous and blocking

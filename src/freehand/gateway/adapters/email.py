@@ -5,6 +5,7 @@ import email
 import email.policy
 import email.utils
 import imaplib
+import logging
 import smtplib
 import ssl
 import threading
@@ -16,6 +17,7 @@ from freehand.gateway.security import resolve_secret
 from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
 
 MAX_MESSAGE_CHARS = 32000
+logger = logging.getLogger(__name__)
 
 
 def _decode_text_part(msg: email.message.Message) -> str:
@@ -211,6 +213,7 @@ class EmailAdapter(PlatformAdapter):
         if not (self.imap_host and self.smtp_host and self.address and self.password):
             self._static_state = "error"
             self._static_error = "Email adapter requires imap_host, smtp_host, address, and password."
+            logger.error("ERROR: %s", self._static_error)
             return
         self._loop = ReconnectLoop(self.platform, self._run_poll)
         self._loop.start()

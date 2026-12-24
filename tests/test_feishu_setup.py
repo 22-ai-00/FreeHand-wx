@@ -590,6 +590,9 @@ def test_setup_wizard_feishu_qr_default_fallback_and_manual_choice(tmp_path, mon
 
 
 def test_version_023_extras_skill_and_docs():
+    import ast
+    import re
+
     assert RAY_VERSION == "0.2.20"
     assert __version__ == "0.1.6"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -597,11 +600,12 @@ def test_version_023_extras_skill_and_docs():
     assert 'feishu = ["lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0"]' in pyproject
     assert 'channels = ["lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
     assert 'all = ["lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
-    # Core runtime dependencies must NOT include lark-channel-sdk, lark-oapi, or segno.
-    core_block = pyproject.split("[project.optional-dependencies]", 1)[0]
-    assert "lark-channel-sdk" not in core_block
-    assert "lark-oapi" not in core_block
-    assert "segno" not in core_block
+    # Channel dependencies are bundled in core [project].dependencies while optional aliases remain compatible.
+    deps_match = re.search(r"(?ms)^dependencies = (\[.*?\])", pyproject)
+    assert deps_match is not None
+    core_deps = ast.literal_eval(deps_match.group(1))
+    for pkg in ("lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0", "websockets>=13"):
+        assert pkg in core_deps
 
     skill = assistant_home.DEFAULT_STARTER_SKILLS["self-config"]
     assert "ray gateway feishu-init" in skill

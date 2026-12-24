@@ -1,12 +1,15 @@
 """Reconnect supervisor with exponential backoff for long-lived channel adapters."""
 from __future__ import annotations
 
+import logging
 import random
 import threading
 import time
 from typing import Any, Callable
 
 from freehand.assistant import providers as asst_providers
+
+logger = logging.getLogger(__name__)
 
 
 class ReconnectLoop:
@@ -77,6 +80,7 @@ class ReconnectLoop:
 
     def _run(self) -> None:
         delay = self.base_delay_s
+        attempt = 0
         while not self.stop_event.is_set():
             attempt_start = time.monotonic()
             try:
@@ -92,8 +96,15 @@ class ReconnectLoop:
                     break
                 if time.monotonic() - attempt_start >= self.healthy_reset_s:
                     delay = self.base_delay_s
+                attempt += 1
                 err_msg = asst_providers.redact_error_text(f"{type(exc).__name__}: {exc}")
                 self.set_state("reconnecting", err_msg)
+                logger.error(
+                    "ERROR: %s adapter connection failed (attempt %d): %s",
+                    self.platform,
+                    attempt,
+                    err_msg,
+                )
             with self._lock:
                 self._reconnects += 1
             jitter = random.uniform(0.8, 1.2)

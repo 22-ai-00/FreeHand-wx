@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
 import urllib.parse
@@ -18,6 +19,7 @@ from freehand.gateway.types import InboundMessage, OutboundMessage, PlatformAdap
 MAX_MESSAGE_CHARS = 3500
 DEFAULT_API_BASE = "https://api.dingtalk.com"
 BOT_CALLBACK_TOPIC = "/v1.0/im/bot/messages/get"
+logger = logging.getLogger(__name__)
 
 
 def _load_websockets() -> Any:
@@ -261,6 +263,7 @@ class DingTalkAdapter(PlatformAdapter):
         if not self.client_id or not self.client_secret:
             self._static_state = "error"
             self._static_error = "DingTalk adapter requires client_id and client_secret."
+            logger.error("ERROR: %s", self._static_error)
             return
         if self._ws_factory is None:
             try:
@@ -271,6 +274,7 @@ class DingTalkAdapter(PlatformAdapter):
                     "DingTalk adapter requires optional `websockets` package "
                     "(install with `freehand-ai[channels]`)."
                 )
+                logger.error("ERROR: %s", self._static_error)
                 return
         self._loop = ReconnectLoop(self.platform, self._run_ws)
         self._loop.start()

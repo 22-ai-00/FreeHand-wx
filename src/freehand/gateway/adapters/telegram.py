@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import re
 import threading
@@ -18,6 +19,7 @@ from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, 
 
 MAX_MESSAGE_CHARS = 4000
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 def encode_multipart_formdata(
@@ -268,6 +270,7 @@ class TelegramAdapter(PlatformAdapter):
         if not self.token:
             self._static_state = "error"
             self._static_error = "Telegram adapter requires bot_token."
+            logger.error("ERROR: %s", self._static_error)
             return
         self._loop = ReconnectLoop(self.platform, self._run_poll)
         self._loop.start()

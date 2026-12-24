@@ -32,6 +32,10 @@ dependencies = [
     "anthropic>=1.13,<2",
     "socksio>=1.0.0",
     "pillow>=13.0.0; python_version >= '3.11'",
+    "lark-channel-sdk>=1.4.0",
+    "lark-oapi>=1.10.0",
+    "segno>=1.6.0",
+    "websockets>=13",
 ]
 
 [project.urls]

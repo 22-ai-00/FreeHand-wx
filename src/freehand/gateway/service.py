@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import getpass
 import inspect
+import json
 import math
 import ntpath
 import os
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -28,6 +30,27 @@ _DEFAULT_UPDATE_SYSTEMD_UNITS: tuple[str, ...] = (
     "freehand-gateway.service",
     "freehand-daemon.service",
 )
+_KNOWN_GATEWAY_EXTERNAL_PLATFORMS: frozenset[str] = frozenset({
+    "feishu",
+    "telegram",
+    "discord",
+    "slack",
+    "dingtalk",
+    "email",
+})
+_EXTERNAL_REQUIRED_SECRET_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
+    "feishu": (("app_id", "app_id_env"), ("app_secret", "app_secret_env")),
+    "telegram": (("bot_token", "bot_token_env"),),
+    "discord": (("bot_token", "bot_token_env"),),
+    "slack": (("app_token", "app_token_env"), ("bot_token", "bot_token_env")),
+    "dingtalk": (("client_id", "client_id_env"), ("client_secret", "client_secret_env")),
+    "email": (
+        ("imap_host", "imap_host_env"),
+        ("smtp_host", "smtp_host_env"),
+        ("address", "address_env"),
+        ("password", "password_env"),
+    ),
+}
 _ACTIVE_SYSTEMD_STATES: frozenset[str] = frozenset({"active", "activating", "reloading"})
 _TRANSIENT_FREEHAND_UNIT_PREFIXES: tuple[str, ...] = (
     "freehand-update-",
@@ -176,6 +199,131 @@ _SYSTEMD_IDLE_RESTART_SCRIPT = (
     "        break\n"
     "    time.sleep(0.5)\n"
     "raise SystemExit(subprocess.call(ctl))\n"
+)
+_SYSTEMD_CHANNEL_HEALTH_SCRIPT = (
+    "import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request\n"
+    "home = sys.argv[1]\n"
+    "timeout_s = max(1.0, float(sys.argv[2]))\n"
+    "expected = [a.strip().lower() for a in sys.argv[3:] if a.strip()]\n"
+    "expected_set = set(expected)\n"
+    "known_ext = {'feishu', 'telegram', 'discord', 'slack', 'dingtalk', 'email'}\n"
+    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+    "def _scrub(text):\n"
+    "    s = ' '.join(str(text or '').split())\n"
+    "    s = re.sub(r'(?i)(bearer\\s+)\\S+', r'\\1[REDACTED]', s)\n"
+    "    s = re.sub(r'sk-[A-Za-z0-9_-]{8,}', '[REDACTED]', s)\n"
+    "    s = re.sub(r'(?i)(token|secret|password|api_key|access_key|ticket)\\s*[:=]\\s*\\S+', r'\\1=[REDACTED]', s)\n"
+    "    s = re.sub(r'https?://\\S+', '[URL]', s)\n"
+    "    return s[:240]\n"
+    "deadline = time.monotonic() + timeout_s\n"
+    "last_detail = 'waiting for web.json'\n"
+    "while True:\n"
+    "    try:\n"
+    "        with open(os.path.join(home, 'web.json'), encoding='utf-8') as f:\n"
+    "            st = json.load(f)\n"
+    "    except Exception as exc:\n"
+    "        last_detail = 'web.json unavailable (' + type(exc).__name__ + ')'\n"
+    "        st = None\n"
+    "    if isinstance(st, dict):\n"
+    "        base = str(st.get('url') or '').split('/?', 1)[0].rstrip('/')\n"
+    "        tok = str(st.get('token') or '')\n"
+    "        if base:\n"
+    "            parsed = urllib.parse.urlparse(base)\n"
+    "            if parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):\n"
+    "                sys.stderr.write('Channel health check refused non-loopback gateway URL.\\n')\n"
+    "                raise SystemExit(1)\n"
+    "            if tok:\n"
+    "                try:\n"
+    "                    req = urllib.request.Request(\n"
+    "                        base + '/api/gateway/status',\n"
+    "                        headers={'Authorization': 'Bearer ' + tok},\n"
+    "                    )\n"
+    "                    with opener.open(req, timeout=2.0) as r:\n"
+    "                        gw = json.loads(r.read() or b'{}')\n"
+    "                except urllib.error.HTTPError as exc:\n"
+    "                    last_detail = 'gateway status HTTP ' + str(exc.code)\n"
+    "                    gw = None\n"
+    "                except Exception as exc:\n"
+    "                    last_detail = 'gateway status error (' + type(exc).__name__ + ')'\n"
+    "                    gw = None\n"
+    "                if isinstance(gw, dict):\n"
+    "                    if gw.get('enabled') is False and st.get('gateway') is False:\n"
+    "                        raise SystemExit(0)\n"
+    "                    if gw.get('enabled') is not True:\n"
+    "                        last_detail = 'gateway not enabled yet'\n"
+    "                    else:\n"
+    "                        adapters = gw.get('adapters') if isinstance(gw.get('adapters'), list) else []\n"
+    "                        by_plat = {}\n"
+    "                        for item in adapters:\n"
+    "                            if not isinstance(item, dict):\n"
+    "                                continue\n"
+    "                            plat = str(item.get('platform') or '').strip().lower()\n"
+    "                            if plat:\n"
+    "                                by_plat[plat] = item\n"
+    "                        errors = []\n"
+    "                        for plat, item in sorted(by_plat.items()):\n"
+    "                            if (plat != 'local' or plat in expected_set) and item.get('state') == 'error':\n"
+    "                                msg = _scrub(item.get('error') or 'startup error')\n"
+    "                                errors.append(plat + '=error (' + msg + ')')\n"
+    "                        if errors:\n"
+    "                            sys.stderr.write('Channel health check failed: ' + '; '.join(errors) + '\\n')\n"
+    "                            raise SystemExit(1)\n"
+    "                        tracked = [p for p in expected if p in by_plat or p in known_ext]\n"
+    "                        if not tracked:\n"
+    "                            raise SystemExit(0)\n"
+    "                        states = {p: str((by_plat.get(p) or {}).get('state') or 'missing') for p in tracked}\n"
+    "                        if all(states[p] == 'connected' for p in tracked):\n"
+    "                            sys.stdout.write('Verified channels connected: ' + ', '.join(tracked) + '\\n')\n"
+    "                            raise SystemExit(0)\n"
+    "                        last_detail = ', '.join(p + '=' + states[p] for p in tracked)\n"
+    "            else:\n"
+    "                last_detail = 'gateway auth token missing in web.json'\n"
+    "        else:\n"
+    "            last_detail = 'gateway URL missing in web.json'\n"
+    "    if time.monotonic() >= deadline:\n"
+    "        sys.stderr.write(\n"
+    "            'Channel health check timed out after ' + str(int(timeout_s)) + 's: ' + last_detail + '\\n'\n"
+    "        )\n"
+    "        raise SystemExit(1)\n"
+    "    time.sleep(0.5)\n"
+)
+_RAY_STATUS_HEALTH_SH = (
+    'ray_bin="$1"; timeout_s="$2"; shift 2\n'
+    'elapsed=0\n'
+    'last_detail="no status yet"\n'
+    'while [ "$elapsed" -lt "$timeout_s" ]; do\n'
+    '  out=$("$ray_bin" gateway status 2>/dev/null || true)\n'
+    '  if [ -n "$out" ]; then\n'
+    '    err_line=$(printf "%s\\n" "$out" | grep -E "^  - [^:]+: error" | head -n 5 || true)\n'
+    '    if [ -n "$err_line" ]; then\n'
+    '      printf "Channel health check failed:\\n%s\\n" "$err_line" >&2\n'
+    '      exit 1\n'
+    '    fi\n'
+    '    all_ok=1\n'
+    '    summary=""\n'
+    '    for plat in "$@"; do\n'
+    '      line=$(printf "%s\\n" "$out" | grep -E "^  - ${plat}: " | head -n 1 || true)\n'
+    '      case "$line" in\n'
+    '        "  - ${plat}: connected"*)\n'
+    '          summary="${summary:+$summary, }${plat}=connected"\n'
+    '          ;;\n'
+    '        *)\n'
+    '          all_ok=0\n'
+    '          summary="${summary:+$summary, }${plat}=not_connected"\n'
+    '          ;;\n'
+    '      esac\n'
+    '    done\n'
+    '    last_detail="$summary"\n'
+    '    if [ "$all_ok" -eq 1 ]; then\n'
+    '      printf "Verified channels connected: %s\\n" "$*"\n'
+    '      exit 0\n'
+    '    fi\n'
+    '  fi\n'
+    '  elapsed=$((elapsed + 1))\n'
+    '  [ "$elapsed" -lt "$timeout_s" ] && sleep 1\n'
+    'done\n'
+    'printf "Channel health check timed out after %ss: %s\\n" "$timeout_s" "$last_detail" >&2\n'
+    'exit 1\n'
 )
 
 _BLOCKED_ENV_NAMES = frozenset({
@@ -2114,6 +2262,175 @@ def _resolve_privdrop_prefix(
     )
 
 
+def _resolve_secret_from_env(
+    cfg: dict[str, Any],
+    key: str,
+    env_key: str,
+    env_map: Mapping[str, str],
+) -> str:
+    env_name = cfg.get(env_key)
+    if isinstance(env_name, str) and env_name.strip():
+        value = str(env_map.get(env_name.strip(), "")).strip()
+        if value:
+            return value
+    raw = cfg.get(key)
+    if not isinstance(raw, str):
+        return ""
+    raw = raw.strip()
+    match = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", raw)
+    if match:
+        return str(env_map.get(match.group(1), "")).strip()
+    return raw
+
+
+def enabled_external_channels(
+    channels_path: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Read-only lookup of enabled external channel names in channels.json (never creates dirs)."""
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    if channels_path is not None:
+        path = Path(channels_path)
+    else:
+        raw_home = str(env_map.get("FREEHAND_ASSISTANT_HOME") or "").strip()
+        root = Path(raw_home).expanduser() if raw_home else assistant_home._resolve_home_path()
+        path = root / "channels.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    adapters = data.get("adapters")
+    if not isinstance(adapters, dict):
+        return []
+    enabled: set[str] = set()
+    for raw_plat, cfg in adapters.items():
+        plat = str(raw_plat or "").strip().lower()
+        if not plat or plat == "local" or not isinstance(cfg, dict):
+            continue
+        flag = cfg.get("enabled")
+        if flag is False:
+            continue
+        if flag is True:
+            enabled.add(plat)
+            continue
+        secret_specs = _EXTERNAL_REQUIRED_SECRET_SPECS.get(plat)
+        if secret_specs is not None:
+            if all(_resolve_secret_from_env(cfg, k, ek, env_map) for k, ek in secret_specs):
+                enabled.add(plat)
+        elif any(v not in (None, "", False, [], {}) for k, v in cfg.items() if k != "enabled"):
+            enabled.add(plat)
+    return sorted(enabled)
+
+
+def _units_involve_gateway(units: Sequence[str]) -> bool:
+    normalized = [_normalize_systemd_unit_name(str(u))[1] for u in units if str(u or "").strip()]
+    if not normalized:
+        return False
+    return any(unit != "freehand-daemon.service" for unit in normalized)
+
+
+def _is_venv_prefix(prefix: Path) -> bool:
+    try:
+        resolved = prefix.resolve()
+        base_resolved = Path(sys.base_prefix).resolve()
+    except OSError:
+        return False
+    return (
+        (prefix / "pyvenv.cfg").exists()
+        or (prefix / "uv-receipt.toml").exists()
+        or resolved != base_resolved
+    )
+
+
+def _is_inside_prefix(candidate: Path, prefix_resolved: Path) -> bool:
+    try:
+        parent_resolved = candidate.parent.resolve()
+        if parent_resolved == prefix_resolved or prefix_resolved in parent_resolved.parents:
+            return True
+    except OSError:
+        pass
+    try:
+        target_resolved = candidate.resolve()
+        if target_resolved == prefix_resolved or prefix_resolved in target_resolved.parents:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _resolve_system_python(env: dict[str, str], *, runner: CommandRunner | None) -> str | None:
+    """Resolve a system python3/python outside the active venv/tool prefix."""
+    prefix = Path(sys.prefix)
+    prefix_resolved = prefix.resolve()
+    is_venv = _is_venv_prefix(prefix)
+    search_dirs: list[str] = [p for p in str(env.get("PATH") or "").split(os.pathsep) if p]
+    for std_dir in ("/usr/bin", "/usr/local/bin", "/bin"):
+        if std_dir not in search_dirs:
+            search_dirs.append(std_dir)
+    for exe_name in ("python3", "python"):
+        for directory in search_dirs:
+            cand = Path(directory) / exe_name
+            if not cand.is_absolute():
+                continue
+            if is_venv and _is_inside_prefix(cand, prefix_resolved):
+                continue
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    if runner is not None:
+        return "/usr/bin/python3"
+    return None
+
+
+def _resolve_non_venv_binary(name: str, env: dict[str, str]) -> str | None:
+    prefix = Path(sys.prefix)
+    prefix_resolved = prefix.resolve()
+    is_venv = _is_venv_prefix(prefix)
+    search_dirs: list[str] = [p for p in str(env.get("PATH") or "").split(os.pathsep) if p]
+    home = Path.home()
+    for extra in (str(home / ".local" / "bin"), "/usr/local/bin", "/usr/bin", "/bin"):
+        if extra not in search_dirs:
+            search_dirs.append(extra)
+    for directory in search_dirs:
+        cand = Path(directory) / name
+        if not cand.is_absolute():
+            continue
+        if is_venv and _is_inside_prefix(cand, prefix_resolved):
+            continue
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def _build_channel_health_cmd(
+    python_bin: str | None,
+    freehand_home: Path | str,
+    expected_channels: Sequence[str],
+    *,
+    timeout_s: int = 20,
+    sh_bin: str = "/bin/sh",
+    ray_bin: str | None = None,
+) -> list[str] | None:
+    channels = [str(ch).strip().lower() for ch in expected_channels if str(ch).strip()]
+    if not channels:
+        return None
+    wait_s = max(1, int(timeout_s))
+    if python_bin:
+        return [
+            str(python_bin),
+            "-c",
+            _SYSTEMD_CHANNEL_HEALTH_SCRIPT,
+            str(freehand_home),
+            str(wait_s),
+            *channels,
+        ]
+    if ray_bin:
+        return [sh_bin, "-c", _RAY_STATUS_HEALTH_SH, "_", str(ray_bin), str(wait_s), *channels]
+    return None
+
+
 def _build_systemd_update_script(
     *,
     ctl: str,
@@ -2123,6 +2440,7 @@ def _build_systemd_update_script(
     delay_s: float,
     health_timeout_s: int = 20,
     upgrade_privdrop_prefix: Sequence[str] | None = None,
+    channel_check_cmd: Sequence[str] | None = None,
 ) -> str:
     ctl_prefix = shlex.quote(ctl) if scope == "system" else f"{shlex.quote(ctl)} --user"
     units_q = " ".join(shlex.quote(u) for u in units)
@@ -2171,14 +2489,32 @@ def _build_systemd_update_script(
         "    active_rc=1",
         "  fi",
         "done",
+    ])
+    if channel_check_cmd:
+        check_q = " ".join(shlex.quote(str(part)) for part in channel_check_cmd)
+        lines.extend([
+            "channel_rc=0",
+            'if [ "$upgrade_rc" -eq 0 ] && [ "$start_rc" -eq 0 ] && [ "$active_rc" -eq 0 ]; then',
+            f"  {check_q} || channel_rc=$?",
+            "fi",
+        ])
+    lines.extend([
         'if [ "$upgrade_rc" -ne 0 ]; then',
         '  exit "$upgrade_rc"',
         "fi",
         'if [ "$start_rc" -ne 0 ]; then',
         '  exit "$start_rc"',
         "fi",
-        'exit "$active_rc"',
     ])
+    if channel_check_cmd:
+        lines.extend([
+            'if [ "$active_rc" -ne 0 ]; then',
+            '  exit "$active_rc"',
+            "fi",
+            'exit "$channel_rc"',
+        ])
+    else:
+        lines.append('exit "$active_rc"')
     return "\n".join(lines)
 
 
@@ -2189,6 +2525,9 @@ def run_systemd_safe_update(
     delay_s: float | None = None,
     wait: bool | None = None,
     health_timeout_s: int = 20,
+    channel_health_timeout_s: int = 20,
+    channels_path: Path | None = None,
+    verify_channels: bool = True,
     wait_timeout_s: float = 600.0,
     runner: CommandRunner | None = None,
     env: dict[str, str] | None = None,
@@ -2309,6 +2648,23 @@ def run_systemd_safe_update(
     )
     if system_owner is not None and system_owner[3]:
         safe_setenv["HOME"] = system_owner[3]
+    expected_channels = (
+        enabled_external_channels(channels_path=channels_path, env=safe_setenv)
+        if (verify_channels and _units_involve_gateway(units))
+        else []
+    )
+    channel_check_cmd: list[str] | None = None
+    if expected_channels:
+        sys_py = _resolve_system_python(safe_setenv, runner=runner)
+        ray_bin = None if sys_py else _resolve_non_venv_binary("ray", safe_setenv)
+        channel_check_cmd = _build_channel_health_cmd(
+            sys_py,
+            safe_setenv.get("FREEHAND_HOME") or auth.home(),
+            expected_channels,
+            timeout_s=channel_health_timeout_s,
+            sh_bin=sh_bin,
+            ray_bin=ray_bin,
+        )
     script = _build_systemd_update_script(
         ctl=ctl,
         scope=resolved_scope,
@@ -2317,6 +2673,7 @@ def run_systemd_safe_update(
         delay_s=effective_delay,
         health_timeout_s=health_timeout_s,
         upgrade_privdrop_prefix=privdrop_prefix,
+        channel_check_cmd=channel_check_cmd,
     )
 
     run_cmd = [srun]
@@ -2378,6 +2735,7 @@ def run_systemd_safe_update(
         "stdout": out,
         "stderr": err,
         "journal_cmd": journal_cmd,
+        "verified_channels": list(expected_channels) if channel_check_cmd else [],
         "commands": [run_cmd],
     }
 

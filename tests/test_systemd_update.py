@@ -895,3 +895,280 @@ def test_cli_update_systemd_flags_and_dispatch(tmp_path, monkeypatch, capsys):
     win_out = capsys.readouterr().out
     assert "'freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git'" in win_out
     assert auth.home() is not None
+
+
+def test_update_command_self_heals_extras_from_channels_json(tmp_path, monkeypatch):
+    import json
+
+    pkg = tmp_path / "tool" / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
+    pkg.parent.mkdir(parents=True)
+    receipt = tmp_path / "tool" / "uv-receipt.toml"
+    asst_home = tmp_path / "missing-ray-fh"
+    monkeypatch.setenv("FREEHAND_ASSISTANT_HOME", str(asst_home))
+
+    # Missing channels.json must leave extras empty and MUST NOT create assistant home dir on disk.
+    receipt.write_text(
+        '[tool]\nrequirements = [{ name = "freehand-ai", directory = "/home/u/ray" }]\n',
+        encoding="utf-8",
+    )
+    assert cli.update_command(tmp_path / "tool", pkg) == [
+        "uv", "tool", "install", "--force", "--reinstall", "/home/u/ray",
+    ]
+    assert not asst_home.exists()
+
+    ch_path = asst_home / "channels.json"
+    asst_home.mkdir()
+
+    # Disabled feishu / local-only / corrupt JSON must leave extras empty.
+    for raw_body in (
+        json.dumps({"adapters": {"feishu": {"enabled": False, "app_id": "a", "app_secret": "b"}}}),
+        json.dumps({"adapters": {"local": {"enabled": True}}}),
+        "{corrupt json",
+    ):
+        ch_path.write_text(raw_body, encoding="utf-8")
+        assert cli.update_command(tmp_path / "tool", pkg) == [
+            "uv", "tool", "install", "--force", "--reinstall", "/home/u/ray",
+        ]
+
+    # Enabled feishu heals missing extras back to [all] for directory, editable, and git URL receipts.
+    ch_path.write_text(
+        json.dumps({"adapters": {"feishu": {"enabled": True, "app_id": "cli_a", "app_secret": "sec_a"}}}),
+        encoding="utf-8",
+    )
+    assert cli.update_command(tmp_path / "tool", pkg) == [
+        "uv", "tool", "install", "--force", "--reinstall", "/home/u/ray[all]",
+    ]
+
+    receipt.write_text(
+        '[tool]\nrequirements = [{ name = "freehand-ai", editable = "/home/u/ray" }]\n',
+        encoding="utf-8",
+    )
+    assert cli.update_command(tmp_path / "tool", pkg) == [
+        "uv", "tool", "install", "--force", "--reinstall", "--editable", "/home/u/ray[all]",
+    ]
+
+    receipt.write_text(
+        '[tool]\nrequirements = [{ name = "freehand-ai", git = "https://github.com/22-ai-00/ray.git" }]\n',
+        encoding="utf-8",
+    )
+    assert cli.update_command(tmp_path / "tool", pkg) == [
+        "uv", "tool", "install", "--force", "--reinstall",
+        "freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git",
+    ]
+
+    # Non-channel extra with enabled feishu appends "all"; other external adapters (discord, wecom) also heal.
+    receipt.write_text(
+        '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["vertex"], directory = "/home/u/ray" }]\n',
+        encoding="utf-8",
+    )
+    assert cli.update_command(tmp_path / "tool", pkg) == [
+        "uv", "tool", "install", "--force", "--reinstall", "/home/u/ray[vertex,all]",
+    ]
+
+    receipt.write_text(
+        '[tool]\nrequirements = [{ name = "freehand-ai", directory = "/home/u/ray" }]\n',
+        encoding="utf-8",
+    )
+    ch_path.write_text(
+        json.dumps({"adapters": {"discord": {"enabled": True}, "wecom": {"enabled": True}}}),
+        encoding="utf-8",
+    )
+    assert cli.update_command(tmp_path / "tool", pkg) == [
+        "uv", "tool", "install", "--force", "--reinstall", "/home/u/ray[all]",
+    ]
+
+    # Enabled feishu without explicit "enabled" key but with resolved credentials also heals.
+    ch_path.write_text(
+        json.dumps({"adapters": {"feishu": {"app_id": "cli_x", "app_secret": "sec_x"}}}),
+        encoding="utf-8",
+    )
+    assert gw_service.enabled_external_channels(ch_path) == ["feishu"]
+    assert cli.update_command(tmp_path / "tool", pkg, channels_path=ch_path) == [
+        "uv", "tool", "install", "--force", "--reinstall", "/home/u/ray[all]",
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX /bin/sh channel health check test")
+def test_systemd_update_post_restart_channel_health_verification(tmp_path):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    fake_tok = "fake_loopback_tok_never_print_9f3c"
+    fh_home = tmp_path / "fh-home"
+    fh_home.mkdir()
+    asst_home = tmp_path / "ray-fh"
+    asst_home.mkdir()
+    ch_path = asst_home / "channels.json"
+    ch_path.write_text(json.dumps({"adapters": {"feishu": {"enabled": True}}}), encoding="utf-8")
+
+    # Helper to run a local loopback status server with scripted adapter states.
+    def _run_status_server(responses: list[dict], check_auth: bool = True):
+        state = {"idx": 0, "seen_auth": []}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                state["seen_auth"].append(self.headers.get("Authorization", ""))
+                if self.path != "/api/gateway/status":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if check_auth and self.headers.get("Authorization") != f"Bearer {fake_tok}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                idx = min(state["idx"], len(responses) - 1)
+                state["idx"] += 1
+                body = json.dumps(responses[idx]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}", state
+
+    # Fake systemctl/uv so we exercise the exact /bin/sh update script end-to-end.
+    fake_ctl = tmp_path / "systemctl"
+    fake_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_ctl.chmod(0o755)
+    fake_uv = tmp_path / "uv"
+    fake_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+
+    sys_py = gw_service._resolve_system_python({"PATH": "/usr/bin:/bin"}, runner=None) or sys.executable
+
+    # 1. feishu transitioning connecting -> connected passes and never leaks token.
+    srv_ok, url_ok, st_ok = _run_status_server([
+        {"enabled": True, "adapters": [{"platform": "local", "state": "connected"},
+                                       {"platform": "feishu", "state": "connecting"}]},
+        {"enabled": True, "adapters": [{"platform": "local", "state": "connected"},
+                                       {"platform": "feishu", "state": "connected"}]},
+    ])
+    try:
+        (fh_home / "web.json").write_text(
+            json.dumps({"url": f"{url_ok}/?token={fake_tok}", "token": fake_tok}),
+            encoding="utf-8",
+        )
+        check_cmd = gw_service._build_channel_health_cmd(sys_py, fh_home, ["feishu"], timeout_s=5)
+        script_ok = gw_service._build_systemd_update_script(
+            ctl=str(fake_ctl),
+            scope="user",
+            units=["freehand-gateway.service"],
+            upgrade_cmd=[str(fake_uv), "tool", "install", "/repo[all]"],
+            delay_s=0.0,
+            health_timeout_s=2,
+            channel_check_cmd=check_cmd,
+        )
+        proc = subprocess.run(["/bin/sh", "-c", script_ok], capture_output=True, text=True, timeout=15, check=False)
+        assert proc.returncode == 0, proc.stderr
+        assert "Verified channels connected: feishu" in proc.stdout
+        assert fake_tok not in proc.stdout and fake_tok not in proc.stderr
+        assert f"Bearer {fake_tok}" in st_ok["seen_auth"]
+    finally:
+        srv_ok.shutdown()
+        srv_ok.server_close()
+
+    # 2. feishu entering error state fails non-zero, reports redacted error, and never leaks token.
+    srv_err, url_err, _st_err = _run_status_server([
+        {"enabled": True, "adapters": [
+            {"platform": "local", "state": "connected"},
+            {"platform": "feishu", "state": "error",
+             "error": f"Feishu adapter requires lark-channel-sdk token={fake_tok}"},
+        ]},
+    ])
+    try:
+        (fh_home / "web.json").write_text(
+            json.dumps({"url": url_err, "token": fake_tok}),
+            encoding="utf-8",
+        )
+        check_cmd_err = gw_service._build_channel_health_cmd(sys_py, fh_home, ["feishu"], timeout_s=5)
+        script_err = gw_service._build_systemd_update_script(
+            ctl=str(fake_ctl),
+            scope="user",
+            units=["freehand-gateway.service"],
+            upgrade_cmd=[str(fake_uv), "tool", "install", "/repo[all]"],
+            delay_s=0.0,
+            health_timeout_s=2,
+            channel_check_cmd=check_cmd_err,
+        )
+        proc_err = subprocess.run(
+            ["/bin/sh", "-c", script_err],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc_err.returncode == 1
+        assert "feishu=error" in proc_err.stderr and "lark-channel-sdk" in proc_err.stderr
+        assert fake_tok not in proc_err.stdout and fake_tok not in proc_err.stderr
+    finally:
+        srv_err.shutdown()
+        srv_err.server_close()
+
+    # 3. Non-loopback URL in web.json is rejected without sending the bearer token.
+    (fh_home / "web.json").write_text(
+        json.dumps({"url": "https://evil.example.invalid", "token": fake_tok}),
+        encoding="utf-8",
+    )
+    check_cmd_nl = gw_service._build_channel_health_cmd(sys_py, fh_home, ["feishu"], timeout_s=2)
+    proc_nl = subprocess.run(check_cmd_nl, capture_output=True, text=True, timeout=10, check=False)
+    assert proc_nl.returncode == 1
+    assert "non-loopback" in proc_nl.stderr
+    assert fake_tok not in proc_nl.stderr and fake_tok not in proc_nl.stdout
+
+    # 4. run_systemd_safe_update emits system python3 (not venv python) for gateway + enabled feishu,
+    #    and skips channel check for daemon-only or when no external channels are enabled.
+    cmds: list[list[str]] = []
+
+    def fake_runner(cmd, env=None):
+        cmds.append(cmd)
+        return 0, "ok", ""
+
+    base_env = {
+        "HOME": str(tmp_path),
+        "PATH": f"{Path(sys.prefix) / 'bin'}:/usr/bin:/bin",
+        "FREEHAND_HOME": str(fh_home),
+        "FREEHAND_ASSISTANT_HOME": str(asst_home),
+    }
+    res_gw = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=ch_path,
+        runner=fake_runner,
+        env=base_env,
+    )
+    assert res_gw["verified_channels"] == ["feishu"]
+    gw_script = cmds[-1][cmds[-1].index("--") + 3]
+    assert "channel_rc=0" in gw_script
+    assert "/api/gateway/status" in gw_script
+    if gw_service._is_venv_prefix(Path(sys.prefix)):
+        assert str(Path(sys.prefix) / "bin") not in gw_script
+
+    res_daemon = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-daemon.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=ch_path,
+        runner=fake_runner,
+        env=base_env,
+    )
+    assert res_daemon["verified_channels"] == []
+    assert "channel_rc=0" not in cmds[-1][cmds[-1].index("--") + 3]
+
+    empty_ch = tmp_path / "empty-channels.json"
+    empty_ch.write_text(json.dumps({"adapters": {"local": {"enabled": True}}}), encoding="utf-8")
+    res_none = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=empty_ch,
+        runner=fake_runner,
+        env=base_env,
+    )
+    assert res_none["verified_channels"] == []
+    assert "channel_rc=0" not in cmds[-1][cmds[-1].index("--") + 3]

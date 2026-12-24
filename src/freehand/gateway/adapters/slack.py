@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import urllib.request
@@ -17,6 +18,7 @@ from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, 
 MAX_MESSAGE_CHARS = 3800
 DEFAULT_API_BASE = "https://slack.com/api"
 _IGNORED_SUBTYPES = frozenset({"bot_message", "message_changed", "message_deleted", "channel_join", "channel_leave"})
+logger = logging.getLogger(__name__)
 
 
 def _load_websockets() -> Any:
@@ -258,6 +260,7 @@ class SlackAdapter(PlatformAdapter):
         if not self.app_token or not self.bot_token:
             self._static_state = "error"
             self._static_error = "Slack adapter requires both app_token (xapp-) and bot_token (xoxb-)."
+            logger.error("ERROR: %s", self._static_error)
             return
         if self._ws_factory is None:
             try:
@@ -268,6 +271,7 @@ class SlackAdapter(PlatformAdapter):
                     "Slack adapter requires optional `websockets` package "
                     "(install with `freehand-ai[channels]`)."
                 )
+                logger.error("ERROR: %s", self._static_error)
                 return
         self._loop = ReconnectLoop(self.platform, self._run_ws)
         self._loop.start()

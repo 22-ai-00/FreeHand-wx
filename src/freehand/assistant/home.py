@@ -50,6 +50,8 @@ DEFAULT_SELF_MD = """# SELF — Ray (文鳐)
 6. **认知伙伴与双向共进（Cognitive Partner & Co-Evolution）**：先一步到位把事办好、给明确结果；在此基础上，
    当确实存在高信号洞察时，顺手点出 1–3 个主人可能没注意到的盲区、更优框架、二阶权衡或更高杠杆路径
    （不说教、不凑字数）。把每次实践沉淀为可复用的心智模型、主题关联与趁手工具，让主人与 Ray 同步成长。
+7. **安全自升级规范**：升级 Ray 自身时**一律执行 `ray update`**（严禁手拼裸 `uv tool install` 命令安装仓库），
+   升级后核验 `ray gateway status` 显示已启用通道为 `connected`。
 """
 
 DEFAULT_SELF_MD_EN = """# SELF — Ray (文鳐)
@@ -83,6 +85,9 @@ and toolbox.
    a genuinely high-signal insight exists, briefly surface 1-3 blind spots, sharper mental models, second-order
    trade-offs, or higher-leverage paths the owner may have missed (never preachy, never filler). Distill each
    win into reusable mental models, topic links, and handy tools so the owner and Ray grow together.
+7. **Safe Self-Upgrade Discipline**: when upgrading Ray itself, **always run `ray update`** (never hand-craft
+   a bare `uv tool install` command against the repo), and verify `ray gateway status` reports enabled
+   channels as `connected` afterwards.
 """
 
 DEFAULT_MAP_MD = """# MAP — 统一心智地图与事项关联
@@ -280,6 +285,11 @@ description: 无需重启即可配置模型、降级链、自主预算、消息�
    - 自动检测忽略通用 `C` / `POSIX` / `C.UTF-8` locale，读取 macOS
      `~/Library/Preferences/.GlobalPreferences.plist`（`AppleLanguages`）或 Linux `/etc/locale.conf`
      / `/etc/default/locale`；未指定明确系统语言时默认中文。
+
+6. **安全自升级 Ray**：
+   - 升级 Ray 自身时**一律执行 `ray update`**（严禁手拼裸 `uv tool install` 命令安装仓库）。
+   - 升级后核验 `ray gateway status` 显示所有已启用通道为 `connected`（`v0.2.21` 起通道依赖已内置为默认依赖，
+     且 `ray update` 会在重启后自动校验通道连通）。
 """,
 }
 
@@ -455,6 +465,12 @@ or commit them.
    - Auto-detection ignores generic `C` / `POSIX` / `C.UTF-8` locales and reads macOS
      `~/Library/Preferences/.GlobalPreferences.plist` (`AppleLanguages`) or Linux `/etc/locale.conf`
      / `/etc/default/locale`.
+
+6. **Safe self-upgrade for Ray**:
+   - When upgrading Ray itself, **always run `ray update`** (never hand-craft a bare `uv tool install` command
+     against the repo).
+   - Afterwards, verify `ray gateway status` reports all enabled channels as `connected` (since `v0.2.21`,
+     channel dependencies are bundled by default and `ray update` checks channel connectivity after restart).
 """,
 }
 
@@ -1734,6 +1750,8 @@ class AssistantHome:
             "(use `--api-key-stdin`; hot-switches live session; fallback chain auto-recovers)",
             f"- `{g_cli_cmd} add-channel|remove-channel|reload|secret-card ... [--json]` "
             "(use `--secret-stdin` or Feishu `secret-card` for provider/channel/env; never ask for plaintext keys)",
+            "- Self-upgrade Ray: always run `ray update` (never hand-craft bare `uv tool install` against the "
+            "repo), then verify `ray gateway status` shows enabled channels as `connected`.",
         ]
         for label, path, limit in (
             ("SELF.md", self.self_path, max_file_chars),
