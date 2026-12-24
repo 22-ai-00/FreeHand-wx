@@ -1379,8 +1379,8 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
     assert "sec_unit_file_never_expose" not in " ".join(cmds[-1])
     assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
 
-    # 7. Default health timeouts exceed each adapter's own readiness/connect timeout (email 40s, feishu 30s, etc.).
-    for plat, exp_timeout in (("email", 40), ("feishu", 30), ("dingtalk", 45), ("slack", 45), ("discord", 30)):
+    # 7. Default health timeouts exceed each adapter's own readiness/connect sequence.
+    for plat, exp_timeout in (("email", 65), ("feishu", 30), ("dingtalk", 45), ("slack", 65), ("discord", 30)):
         plat_ch = tmp_path / f"{plat}-channels.json"
         plat_ch.write_text(json.dumps({"adapters": {plat: {"enabled": True}}}), encoding="utf-8")
         res_plat = gw_service.run_systemd_safe_update(

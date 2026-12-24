@@ -64,9 +64,9 @@ _CHANNEL_HEALTH_DEFAULT_TIMEOUTS: dict[str, int] = {
     "feishu": 30,
     "telegram": 20,
     "discord": 30,
-    "slack": 45,
+    "slack": 65,
     "dingtalk": 45,
-    "email": 40,
+    "email": 65,
 }
 _ACTIVE_SYSTEMD_STATES: frozenset[str] = frozenset({"active", "activating", "reloading"})
 _TRANSIENT_FREEHAND_UNIT_PREFIXES: tuple[str, ...] = (
