@@ -272,3 +272,93 @@ def test_self_evolution_live_skill_bin_and_veto_and_gitignore(tmp_path):
         httpd.shutdown()
         httpd.server_close()
         srv.close()
+
+
+def test_reflection_tier_default_max_turns_and_budget_clamp():
+    assert reflection.default_max_turns_for_tier("light") == 12
+    assert reflection.default_max_turns_for_tier("daily") == 24
+    assert reflection.default_max_turns_for_tier("weekly") == 32
+    assert reflection.default_max_turns_for_tier("unknown") == reflection.DEFAULT_REFLECTION_MAX_TURNS
+
+    home = AssistantHome()
+    home.bootstrap()
+    ep_store = episodes.EpisodeStore(home.episodes_db_path)
+    now = _dt.datetime(2026, 12, 23, 22, 0, tzinfo=_dt.timezone.utc).timestamp()
+    ep_store.record_episode(
+        session_id="s-tier",
+        epoch_id=1,
+        turn_index=1,
+        user_text="Busy day with many topics.",
+        assistant_text="Logged everything.",
+        timestamp=now - 60,
+    )
+    home.journal_dir.mkdir(parents=True, exist_ok=True)
+    (home.journal_dir / "2026-12-23.md").write_text("# 2026-12-23\n- Summary\n", encoding="utf-8")
+
+    # Unlimited autonomous budget -> each tier gets its own default max_turns.
+    budget_mod.update_budget_config(home_root=home.root, unlimited=True)
+    srv = FakeChat([
+        {"content": "Light done."},
+        {"content": "Daily done."},
+        {"content": "Weekly done."},
+        {"content": "Override done."},
+    ])
+    try:
+        _configure_chat(srv.url)
+        for tier, expected in (("light", 12), ("daily", 24), ("weekly", 32)):
+            res = reflection.run_reflection(tier, force=True, now_ts=now)
+            assert res["ok"] is True and res["error"] == ""
+            cfg = json.loads((session.sessions_dir() / res["session_id"] / "config.json").read_text(encoding="utf-8"))
+            assert cfg["max_turns"] == expected
+
+        # Explicit max_turns override takes precedence over tier default.
+        res_override = reflection.run_reflection("daily", max_turns=40, force=True, now_ts=now)
+        assert res_override["ok"] is True
+        cfg_override = json.loads((session.sessions_dir() / res_override["session_id"] / "config.json").read_text(encoding="utf-8"))
+        assert cfg_override["max_turns"] == 40
+    finally:
+        srv.close()
+
+    # Tight daily turn budget still clamps tier default.
+    budget_mod.update_budget_config(home_root=home.root, unlimited=False, daily_max_turns=15, daily_max_runs=10)
+    srv2 = FakeChat([{"content": "Clamped daily done."}])
+    try:
+        _configure_chat(srv2.url)
+        res_clamped = reflection.run_reflection("daily", force=True, now_ts=now + 3600)
+        assert res_clamped["ok"] is True
+        cfg_clamped = json.loads((session.sessions_dir() / res_clamped["session_id"] / "config.json").read_text(encoding="utf-8"))
+        assert 1 <= cfg_clamped["max_turns"] <= 15
+    finally:
+        srv2.close()
+
+
+def test_reflection_max_turns_failure_surfaces_error_and_preserves_cursor():
+    home = AssistantHome()
+    home.bootstrap()
+    budget_mod.update_budget_config(home_root=home.root, unlimited=True)
+    ep_store = episodes.EpisodeStore(home.episodes_db_path)
+    now = _dt.datetime(2026, 12, 23, 22, 0, tzinfo=_dt.timezone.utc).timestamp()
+    ep_store.record_episode(
+        session_id="s-maxturns",
+        epoch_id=1,
+        turn_index=1,
+        user_text="Long day.",
+        assistant_text="Many files.",
+        timestamp=now - 30,
+    )
+    before = reflection.load_reflection_state(home.root)
+
+    # Every turn returns a tool call so the 2-turn reflection hits stopped_max_turns.
+    srv = FakeChat([
+        {"tool_calls": [("bash", {"command": "echo step1"})]},
+        {"tool_calls": [("bash", {"command": "echo step2"})]},
+    ])
+    try:
+        _configure_chat(srv.url)
+        res = reflection.run_reflection("daily", max_turns=2, force=True, now_ts=now)
+        assert res["ok"] is False
+        assert res["status"] == "failed"
+        assert "max_turns=2" in res["error"]
+        assert reflection.load_reflection_state(home.root)["daily"] == before["daily"]
+    finally:
+        srv.close()
