@@ -528,9 +528,9 @@ def test_bilingual_prompts_cli_help_and_version_024(tmp_path, monkeypatch, capsy
         help_txt = capsys.readouterr().out
         assert "--protocol" in help_txt and "--api-base" in help_txt and "--api-key-env" in help_txt
 
-    assert RAY_VERSION == "0.2.17"
+    assert RAY_VERSION == "0.2.18"
     assert __version__ == "0.1.6"
-    assert 'version = "0.2.17"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.2.18"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     doc = (REPO_ROOT / "docs" / "ray-assistant.md").read_text(encoding="utf-8")
     assert "v0.2.4" in readme and "custom" in readme

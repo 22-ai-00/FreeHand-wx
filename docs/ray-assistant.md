@@ -139,6 +139,22 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Systemd-Safe Self-Update (`v0.2.18`)
+
+- **Isolated transient-unit atomic updates**: on Linux, `ray update` detects all active/activating/reloading
+  managed systemd services across `user` and `system` scopes (including `freehand-gateway.service`,
+  `freehand-daemon.service`, running daemon cgroup units, and units matching `FREEHAND_HOME` /
+  `FREEHAND_ASSISTANT_HOME`, checking `EnvironmentFiles` and refusing direct fallback when unreadable), and runs
+  `[sleep] -> stop -> upgrade -> unconditional start recovery -> bounded is-active health check` inside a
+  `systemd-run [--user] --collect --unit=freehand-update-...` unit using pure POSIX `/bin/sh`.
+- **Extras preservation & safe environment**: parses `uv-receipt.toml` via `tomllib` (with a Python 3.10
+  fallback) to preserve installed `extras` across local directory/editable, Git URL (deduplicating `git+`
+  prefixes), and PyPI installs. Uses resolved absolute binaries, strips the tool venv `bin/` directory from
+  `PATH`, preserves non-secret `UV_*`/`PIPX_*`/`PIP_CACHE_DIR`/`XDG_*` directory overrides (excluding
+  `UV_FIND_LINKS`, index URLs, credentials, and proxies), drops system-scope upgrade privileges to the actual
+  installed package owner when non-root, and adds `--delay` (default `3.0`s inside the service cgroup, `0.0`s
+  outside) and `--no-wait`.
+
 ### Opt-In Custom Feishu Card Action Sink (`v0.2.17`)
 
 - **Owner-only JSONL action sink (`FREEHAND_FEISHU_CARD_ACTION_LOG`)**: when configured, owner-verified custom
