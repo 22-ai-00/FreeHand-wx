@@ -25,6 +25,7 @@ from freehand.gateway.feishu_card import (
     STATUS_ELEMENT_ID,
     STREAM_ELEMENT_ID,
     build_collapsible_process_panel,
+    build_cot_timeline_markdown,
     build_final_turn_card,
     build_live_progress_markdown,
     build_streaming_card_spec,
@@ -1193,3 +1194,191 @@ def test_feishu_card_builders_pure_contracts():
     assert cards[0]["body"]["elements"][0]["tag"] == "collapsible_panel"
     assert cards[0]["body"]["elements"][0]["expanded"] is False
     assert asyncio.iscoroutinefunction(FeishuAdapter.create_turn_card)
+
+
+@pytest.mark.parametrize("use_patch", [False, True])
+def test_cot_update_turn_card_growing_past_max_bytes_never_freezes(tmp_path, use_patch):
+    perm_err = RuntimeError("code=99991672 missing cardkit:card:write") if use_patch else None
+    ch = _RecordingChannel(create_card_error=perm_err)
+    adapter = FeishuAdapter({"app_id": "cli_d", "app_secret": "sec_d"}, channel=ch, home_root=tmp_path)
+    try:
+        timeline: list[dict[str, Any]] = []
+        for idx in range(5):
+            timeline.append({"kind": "note", "text": f"步骤说明 {idx}：" + ("甲" * 40)})
+            timeline.append({
+                "kind": "tool_group",
+                "steps": [{"name": "bash", "summary": f"init_cmd_{idx}", "status": "done", "exit_status": 0}],
+            })
+        initial_md = build_cot_timeline_markdown(timeline, lang="zh", max_bytes=512)
+        assert len(initial_md.encode("utf-8")) <= 512
+
+        handle = adapter.run_async(
+            adapter.create_turn_card("oc_1", process_md=initial_md, reply_to="om_u1", lang="zh", card_style="cot")
+        )
+        assert handle is not None
+        assert handle["mode"] == ("patch" if use_patch else "cardkit")
+
+        # Keep growing timeline past max_bytes; every new step/block must issue a fresh update.
+        for step_idx in range(1, 5):
+            timeline[-1]["steps"].append({
+                "name": "bash",
+                "summary": f"late_step_{step_idx}",
+                "status": "done",
+                "exit_status": 0,
+            })
+            next_md = build_cot_timeline_markdown(timeline, lang="zh", max_bytes=512)
+            assert len(next_md.encode("utf-8")) <= 512
+            adapter.run_async(adapter.update_turn_card(handle, process_md=next_md, card_style="cot"))
+
+        if use_patch:
+            assert len(ch.updated_cards) == 4
+            latest_card = ch.updated_cards[-1][1]
+            latest_md = latest_card["body"]["elements"][0]["columns"][0]["elements"][0]["elements"][0]["content"]
+            assert "late_step_4" in latest_md and latest_md.startswith("… 已省略较早的 ")
+        else:
+            assert len(ch.element_updates) == 4
+            assert ch.element_updates[-1][1] == PROCESS_ELEMENT_ID
+            assert "late_step_4" in ch.element_updates[-1][2]
+            assert ch.element_updates[-1][2].startswith("… 已省略较早的 ")
+    finally:
+        adapter.stop()
+
+
+def test_patch_update_card_failure_does_not_poison_elems_cache(tmp_path, caplog):
+    update_calls: list[tuple[str, dict[str, Any]]] = []
+    results_queue: list[Any] = []
+
+    class _FlakyPatchChannel:
+        async def update_card(self, message_id: str, card: dict[str, Any]):
+            update_calls.append((message_id, card))
+            if results_queue:
+                return results_queue.pop(0)
+            return SimpleNamespace(success=True, message_id=message_id, error=None, raw={"code": 0, "msg": "ok"})
+
+    fail_res = SimpleNamespace(
+        success=False,
+        message_id=None,
+        error=SimpleNamespace(raw_code=230099, hint="patch throttled"),
+        raw={"code": 230099, "msg": "patch throttled"},
+    )
+    ok_res = SimpleNamespace(success=True, message_id="om_1", error=None, raw={"code": 0, "msg": "ok"})
+
+    adapter = FeishuAdapter(
+        {"app_id": "cli_d", "app_secret": "sec_d"}, channel=_FlakyPatchChannel(), home_root=tmp_path
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger="freehand.gateway.adapters.feishu"):
+            # 1. CoT PATCH: failed SendResult(success=False) must NOT poison elems_cache; retry sends again.
+            cot_handle: dict[str, Any] = {
+                "mode": "patch",
+                "card_style": "cot",
+                "structured": True,
+                "card_id": None,
+                "message_id": "om_cot_patch",
+                "sequence": 0,
+                "chat_id": "oc_1",
+                "lang": "zh",
+                "_elements": {PROCESS_ELEMENT_ID: "step 1"},
+            }
+            results_queue[:] = [fail_res, ok_res]
+            adapter.run_async(adapter.update_turn_card(cot_handle, process_md="step 2", card_style="cot"))
+            assert len(update_calls) == 1
+            assert cot_handle["_elements"][PROCESS_ELEMENT_ID] == "step 1"
+            assert any("230099" in r.message and "patch throttled" in r.message for r in caplog.records)
+
+            # Retry with identical payload must send again and then commit elems_cache.
+            adapter.run_async(adapter.update_turn_card(cot_handle, process_md="step 2", card_style="cot"))
+            assert len(update_calls) == 2
+            assert cot_handle["_elements"][PROCESS_ELEMENT_ID] == "step 2"
+
+            # Subsequent identical call after success is deduplicated.
+            adapter.run_async(adapter.update_turn_card(cot_handle, process_md="step 2", card_style="cot"))
+            assert len(update_calls) == 2
+
+            # 2. Structured Live PATCH: failed update_card must NOT poison elems_cache; retry sends again.
+            caplog.clear()
+            update_calls.clear()
+            live_handle: dict[str, Any] = {
+                "mode": "patch",
+                "card_style": "live",
+                "structured": True,
+                "card_id": None,
+                "message_id": "om_live_patch",
+                "sequence": 0,
+                "chat_id": "oc_1",
+                "lang": "zh",
+                "_elements": {
+                    STATUS_ELEMENT_ID: "old status",
+                    PROCESS_ELEMENT_ID: "old proc",
+                    STREAM_ELEMENT_ID: "old ans",
+                },
+            }
+            results_queue[:] = [fail_res, ok_res]
+            adapter.run_async(
+                adapter.update_turn_card(
+                    live_handle,
+                    status_md="new status",
+                    process_md="new proc",
+                    answer_md="new ans",
+                    card_style="live",
+                )
+            )
+            assert len(update_calls) == 1
+            assert live_handle["_elements"] == {
+                STATUS_ELEMENT_ID: "old status",
+                PROCESS_ELEMENT_ID: "old proc",
+                STREAM_ELEMENT_ID: "old ans",
+            }
+            assert any("230099" in r.message and "patch throttled" in r.message for r in caplog.records)
+
+            adapter.run_async(
+                adapter.update_turn_card(
+                    live_handle,
+                    status_md="new status",
+                    process_md="new proc",
+                    answer_md="new ans",
+                    card_style="live",
+                )
+            )
+            assert len(update_calls) == 2
+            assert live_handle["_elements"] == {
+                STATUS_ELEMENT_ID: "new status",
+                PROCESS_ELEMENT_ID: "new proc",
+                STREAM_ELEMENT_ID: "new ans",
+            }
+
+            # Subsequent identical call after success is deduplicated.
+            adapter.run_async(
+                adapter.update_turn_card(
+                    live_handle,
+                    status_md="new status",
+                    process_md="new proc",
+                    answer_md="new ans",
+                    card_style="live",
+                )
+            )
+            assert len(update_calls) == 2
+
+            # 3. Unstructured Live PATCH: failed update_card does NOT poison STREAM_ELEMENT_ID.
+            update_calls.clear()
+            plain_handle: dict[str, Any] = {
+                "mode": "patch",
+                "card_style": "live",
+                "structured": False,
+                "card_id": None,
+                "message_id": "om_plain_patch",
+                "sequence": 0,
+                "chat_id": "oc_1",
+                "lang": "zh",
+                "_elements": {STREAM_ELEMENT_ID: "v1"},
+            }
+            results_queue[:] = [fail_res, ok_res]
+            adapter.run_async(adapter.update_turn_card(plain_handle, "v2", card_style="live"))
+            assert len(update_calls) == 1
+            assert plain_handle["_elements"][STREAM_ELEMENT_ID] == "v1"
+
+            adapter.run_async(adapter.update_turn_card(plain_handle, "v2", card_style="live"))
+            assert len(update_calls) == 2
+            assert plain_handle["_elements"][STREAM_ELEMENT_ID] == "v2"
+    finally:
+        adapter.stop()

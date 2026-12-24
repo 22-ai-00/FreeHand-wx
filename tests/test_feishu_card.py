@@ -857,7 +857,8 @@ def test_cot_card_spec_title_timeline_and_adapter_lifecycle():
     assert "… +5 earlier steps" in md_en
     assert "exit 0" in md_en
     capped = build_cot_timeline_markdown([{"kind": "reasoning", "text": "中" * 3000}], lang="zh", max_bytes=600)
-    assert len(capped.encode("utf-8")) <= 600 and "(已截断)" in capped
+    assert len(capped.encode("utf-8")) <= 600 and capped.startswith("…(已省略较早内容)\n")
+    assert "(已截断)" not in capped
 
     # Live-verified Card JSON 2.0 structure (running vs finalized).
     stop_val = {"ray_action": "stop_turn", "chat_id": "oc_1", "turn_token": "tok_1"}
@@ -921,9 +922,18 @@ def test_cot_card_spec_title_timeline_and_adapter_lifecycle():
     assert len(done_card["body"]["elements"][0]["columns"]) == 1
     assert done_card["body"]["elements"][0]["columns"][0]["elements"][0]["expanded"] is False
 
-    # Oversized direct process_md input is safely capped below Feishu 30KB limit.
-    big_card = build_cot_card_spec(title="思考中", process_md="甲" * 15000, streaming=False, lang="zh")
+    # Oversized direct process_md input keeps the tail and stays safely below Feishu 30KB limit.
+    big_card = build_cot_card_spec(
+        title="思考中",
+        process_md=("甲" * 15000) + "\nLATEST_TAIL_MARKER",
+        streaming=False,
+        lang="zh",
+    )
     assert len(json.dumps(big_card, ensure_ascii=False).encode("utf-8")) < 28000
+    big_content = big_card["body"]["elements"][0]["columns"][0]["elements"][0]["elements"][0]["content"]
+    assert big_content.startswith("…(已省略较早内容)\n")
+    assert big_content.endswith("LATEST_TAIL_MARKER")
+    assert "(已截断)" not in big_content
 
     # FeishuAdapter CoT lifecycle (CardKit & PATCH) protects URLs, deduplicates updates, zero recalls.
     events: list[tuple[str, object]] = []
@@ -1283,3 +1293,253 @@ def test_custom_card_action_posix_0600_permissions_and_symlink_rejection(tmp_pat
         assert all(str(link) not in r.message for r in caplog.records)
     finally:
         os.umask(old_umask)
+
+
+def test_truncate_utf8_tail_and_head_preservation():
+    # _truncate_utf8 remains intact for its existing head-truncation callers.
+    head = feishu_card_mod._truncate_utf8("中" * 200, 100)
+    assert len(head.encode("utf-8")) <= 100 and head.endswith("\n…(已截断)")
+
+    # _truncate_utf8_tail preserves trailing bytes cleanly across 1-, 3-, and 4-byte UTF-8 boundaries.
+    for lang, marker in (("zh", "…(已省略较早内容)\n"), ("en", "…(earlier content omitted)\n")):
+        short = "hello 世界 🚀"
+        assert feishu_card_mod._truncate_utf8_tail(short, 100, lang=lang) == short
+        assert feishu_card_mod._truncate_utf8_tail(short, 0, lang=lang) == ""
+        tiny = feishu_card_mod._truncate_utf8_tail("中" * 50, 10, lang=lang)
+        assert len(tiny.encode("utf-8")) <= 10
+
+        sample_cjk = ("旧" * 120) + "最新结尾"
+        sample_emoji = ("🚀" * 80) + "END"
+        for limit in (60, 61, 62, 63, 64, 65):
+            out_cjk = feishu_card_mod._truncate_utf8_tail(sample_cjk, limit, lang=lang)
+            assert len(out_cjk.encode("utf-8")) <= limit
+            assert out_cjk.startswith(marker)
+            assert out_cjk.endswith("最新结尾")
+
+            out_emoji = feishu_card_mod._truncate_utf8_tail(sample_emoji, limit, lang=lang)
+            assert len(out_emoji.encode("utf-8")) <= limit
+            assert out_emoji.startswith(marker)
+            assert out_emoji.endswith("END")
+
+
+def test_cot_timeline_overflow_interleaved_blocks_tail_window_no_freeze():
+    timeline: list[dict[str, object]] = []
+    for idx in range(6):
+        timeline.append({"kind": "note", "text": f"阶段说明 {idx}：" + ("甲" * 40)})
+        timeline.append({
+            "kind": "tool_group",
+            "steps": [
+                {
+                    "name": "bash",
+                    "summary": f"cmd_{idx}_a " + ("x" * 40),
+                    "status": "done",
+                    "exit_status": 0,
+                },
+                {
+                    "name": "bash",
+                    "summary": f"cmd_{idx}_b " + ("y" * 40),
+                    "status": "done",
+                    "exit_status": 0,
+                },
+            ],
+        })
+
+    out_zh_1 = build_cot_timeline_markdown(timeline, lang="zh", max_bytes=700)
+    assert len(out_zh_1.encode("utf-8")) <= 700
+    assert out_zh_1.startswith("… 已省略较早的 ")
+    assert "段记录" in out_zh_1.splitlines()[0]
+    assert "cmd_5_b" in out_zh_1
+    assert "阶段说明 0" not in out_zh_1
+    assert "(已截断)" not in out_zh_1
+
+    # Appending another step to the latest tool_group must update the rendered tail (no freeze).
+    timeline[-1]["steps"].append({
+        "name": "bash",
+        "summary": "cmd_5_c_latest_step",
+        "status": "running",
+    })
+    out_zh_2 = build_cot_timeline_markdown(timeline, lang="zh", max_bytes=700)
+    assert len(out_zh_2.encode("utf-8")) <= 700
+    assert out_zh_2 != out_zh_1
+    assert "cmd_5_c_latest_step" in out_zh_2
+
+    # Appending a new note + tool_group also updates the rendered tail in English mode.
+    timeline.append({"kind": "note", "text": "Phase 6 final check"})
+    timeline.append({
+        "kind": "tool_group",
+        "steps": [{"name": "bash", "summary": "final_verify_cmd", "status": "done", "exit_status": 0}],
+    })
+    out_en = build_cot_timeline_markdown(timeline, lang="en", max_bytes=700)
+    assert len(out_en.encode("utf-8")) <= 700
+    assert out_en.startswith("… ") and "earlier blocks omitted" in out_en.splitlines()[0]
+    assert "Phase 6 final check" in out_en and "final_verify_cmd" in out_en
+    assert "cmd_0_a" not in out_en
+
+    # Retry notes alongside an oversized active tool_group never freeze updates.
+    big_steps = [
+        {"name": "bash", "summary": f"retry_step_{i} " + ("z" * 40), "status": "done", "exit_status": 0}
+        for i in range(12)
+    ]
+    retry_tl = [
+        {"kind": "note", "text": "earlier note"},
+        {"kind": "tool_group", "steps": big_steps},
+    ]
+    r1 = build_cot_timeline_markdown(retry_tl, retry_notes=["Retry 1: transient timeout"], lang="en", max_bytes=600)
+    assert len(r1.encode("utf-8")) <= 600
+    assert "retry_step_11" in r1 and "**Retries**" in r1
+    big_steps.append({"name": "bash", "summary": "retry_step_12_new", "status": "running"})
+    r2 = build_cot_timeline_markdown(retry_tl, retry_notes=["Retry 1: transient timeout"], lang="en", max_bytes=600)
+    assert len(r2.encode("utf-8")) <= 600
+    assert r2 != r1 and "retry_step_12_new" in r2 and "**Retries**" in r2
+
+
+def test_cot_timeline_single_oversized_tool_group_and_reasoning_blocks():
+    # Single oversized tool_group (both <=20 and >20 steps) preserves header + omission count + latest steps.
+    steps_zh = [
+        {
+            "name": "bash",
+            "summary": f"步骤_{i}_执行_" + ("汉" * 18),
+            "status": "done",
+            "exit_status": 0,
+        }
+        for i in range(24)
+    ]
+    tg_zh_1 = build_cot_timeline_markdown([{"kind": "tool_group", "steps": steps_zh}], lang="zh", max_bytes=450)
+    assert len(tg_zh_1.encode("utf-8")) <= 450
+    tg_lines = tg_zh_1.splitlines()
+    assert tg_lines[0] == "🛠 已调用 24 次工具"
+    assert tg_lines[1].startswith("… 前略 ") and tg_lines[1].endswith(" 步")
+    omitted_zh = int(tg_lines[1].split()[2])
+    shown_zh = len(tg_lines) - 2
+    assert omitted_zh + shown_zh == 24
+    assert "步骤_23_执行_" in tg_zh_1
+    assert "步骤_0_执行_" not in tg_zh_1
+
+    steps_zh.append({"name": "bash", "summary": "步骤_24_最新", "status": "running"})
+    tg_zh_2 = build_cot_timeline_markdown([{"kind": "tool_group", "steps": steps_zh}], lang="zh", max_bytes=450)
+    assert len(tg_zh_2.encode("utf-8")) <= 450
+    assert tg_zh_2 != tg_zh_1
+    assert tg_zh_2.splitlines()[0] == "🛠 已调用 25 次工具"
+    assert "步骤_24_最新" in tg_zh_2
+
+    # Single oversized tool_group in English mode.
+    steps_en = [
+        {"name": "bash", "summary": f"step_{i}_" + ("a" * 50), "status": "done", "exit_status": 0}
+        for i in range(10)
+    ]
+    tg_en = build_cot_timeline_markdown([{"kind": "tool_group", "steps": steps_en}], lang="en", max_bytes=350)
+    assert len(tg_en.encode("utf-8")) <= 350
+    en_lines = tg_en.splitlines()
+    assert en_lines[0] == "🛠 10 tools called"
+    assert en_lines[1].startswith("… +") and en_lines[1].endswith(" earlier steps")
+    assert "step_9_" in tg_en
+
+    # Single tool_group with one oversized step line still stays within minimum 256-byte budget.
+    huge_step = {
+        "name": "bash",
+        "summary": "超长命令_" + ("测" * 110),
+        "status": "done",
+        "exit_status": 0,
+        "output_summary": "超长输出_" + ("结" * 150),
+    }
+    tg_single = build_cot_timeline_markdown([{"kind": "tool_group", "steps": [huge_step]}], lang="zh", max_bytes=256)
+    assert len(tg_single.encode("utf-8")) <= 256
+    assert tg_single.splitlines()[0] == "🛠 已调用 1 次工具"
+    assert tg_single.splitlines()[1].startswith("- ✓ `bash` ")
+
+    # Single oversized reasoning block keeps trailing UTF-8 cleanly and updates as text grows.
+    r_zh_1 = build_cot_timeline_markdown(
+        [{"kind": "reasoning", "text": ("前文思考" * 300) + "尾部进展_ONE"}],
+        lang="zh",
+        max_bytes=400,
+    )
+    assert len(r_zh_1.encode("utf-8")) <= 400
+    assert r_zh_1.startswith("…(已省略较早内容)\n")
+    assert r_zh_1.endswith("尾部进展_ONE")
+
+    r_zh_2 = build_cot_timeline_markdown(
+        [{"kind": "reasoning", "text": ("前文思考" * 300) + "尾部进展_ONE 尾部进展_TWO"}],
+        lang="zh",
+        max_bytes=400,
+    )
+    assert len(r_zh_2.encode("utf-8")) <= 400
+    assert r_zh_2 != r_zh_1 and r_zh_2.endswith("尾部进展_TWO")
+
+    r_en = build_cot_timeline_markdown(
+        [{"kind": "reasoning", "text": ("earlier thought " * 200) + "LATEST_REASONING_TAIL"}],
+        lang="en",
+        max_bytes=400,
+    )
+    assert len(r_en.encode("utf-8")) <= 400
+    assert r_en.startswith("…(earlier content omitted)\n")
+    assert r_en.endswith("LATEST_REASONING_TAIL")
+
+
+def test_cot_clipping_with_bare_underscore_urls_is_idempotent_and_within_budget():
+    # 1. Tail-clipped reasoning & retry blocks with bare underscore URLs stay <= max_bytes and idempotent.
+    urls = " ".join(f"https://example.com/foo_bar_baz/path_{i}" for i in range(1, 25))
+    for max_b in (256, 270, 300, 350):
+        clipped_reason = build_cot_timeline_markdown(
+            [{"kind": "reasoning", "text": "Checking " + urls}],
+            lang="zh",
+            max_bytes=max_b,
+        )
+        assert len(clipped_reason.encode("utf-8")) <= max_b
+        assert protect_markdown_urls(clipped_reason) == clipped_reason
+        assert "]([" not in clipped_reason and "[[" not in clipped_reason
+
+        clipped_retry = build_cot_timeline_markdown(
+            [],
+            retry_notes=[f"Retry {i}: https://example.com/retry_url_{i}_detail" for i in range(1, 15)],
+            lang="en",
+            max_bytes=max_b,
+        )
+        assert len(clipped_retry.encode("utf-8")) <= max_b
+        assert protect_markdown_urls(clipped_retry) == clipped_retry
+        assert "]([" not in clipped_retry and "[[" not in clipped_retry
+
+    # 1b. Raw text <= max_bytes that overflows max_bytes only after bare-URL protection.
+    short_raw_urls = " ".join(f"https://example.com/foo_bar_{i}" for i in range(1, 8))
+    assert len(short_raw_urls.encode("utf-8")) <= 256
+    assert len(protect_markdown_urls(short_raw_urls).encode("utf-8")) > 256
+    clipped_short = build_cot_timeline_markdown(
+        [{"kind": "reasoning", "text": short_raw_urls}],
+        lang="zh",
+        max_bytes=256,
+    )
+    assert len(clipped_short.encode("utf-8")) <= 256
+    assert protect_markdown_urls(clipped_short) == clipped_short
+    assert "]([" not in clipped_short and "[[" not in clipped_short
+    assert "foo_bar_7" in clipped_short
+
+    # 2. Clipped single oversized tool_group step line with bare underscore URL stays <= max_bytes and idempotent.
+    url_step = {
+        "name": "bash",
+        "summary": "see https://docs.example.com/api_v1_very_long_endpoint_name_with_underscores_123456",
+        "status": "done",
+        "exit_status": 0,
+        "output_summary": "ref https://docs.example.com/output_result_with_underscores_9876543210_extra_long",
+    }
+    for max_b in (256, 280, 320):
+        clipped_tg = build_cot_timeline_markdown(
+            [{"kind": "tool_group", "steps": [url_step]}],
+            lang="en",
+            max_bytes=max_b,
+        )
+        assert len(clipped_tg.encode("utf-8")) <= max_b
+        assert protect_markdown_urls(clipped_tg) == clipped_tg
+        assert clipped_tg.splitlines()[0] == "🛠 1 tool called"
+        assert "[[" not in clipped_tg and "]([" not in clipped_tg
+
+    # 3. build_cot_card_spec >24KB raw process_md with bare underscore URLs stays <= 24000 bytes and idempotent.
+    huge_url_md = "\n".join(
+        f"step {i}: https://example.com/some_long_path_with_underscores_{i:06d}" for i in range(500)
+    )
+    assert len(huge_url_md.encode("utf-8")) > 24000
+    card = build_cot_card_spec(title="思考中", process_md=huge_url_md, streaming=False, lang="zh")
+    proc_content = card["body"]["elements"][0]["columns"][0]["elements"][0]["elements"][0]["content"]
+    assert len(proc_content.encode("utf-8")) <= 24000
+    assert proc_content.startswith("…(已省略较早内容)\n")
+    assert protect_markdown_urls(proc_content) == proc_content
+    assert "]([" not in proc_content and "[[" not in proc_content
+    assert "some_long_path_with_underscores_000499" in proc_content

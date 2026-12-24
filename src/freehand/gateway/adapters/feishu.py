@@ -2691,8 +2691,12 @@ class FeishuAdapter(PlatformAdapter):
                         )
                     else:
                         card = build_live_patch_card(protected)
-                    await channel.update_card(message_id, card)
-                    elems_cache[target_eid] = protected
+                    res = await channel.update_card(message_id, card)
+                    if res is None or getattr(res, "success", True):
+                        elems_cache[target_eid] = protected
+                    else:
+                        code, msg = _extract_result_code_msg(res)
+                        logger.warning("Feishu CoT PATCH update_card failed: code=%s msg=%s", code, msg)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Feishu CoT PATCH card update failed: %s", type(exc).__name__)
             return
@@ -2739,15 +2743,19 @@ class FeishuAdapter(PlatformAdapter):
                 handle["mode"] = "patch"
 
         if message_id and hasattr(channel, "update_card"):
+            changed = [(eid, val) for eid, val in updates if elems_cache.get(eid) != val]
+            if not changed:
+                return
             try:
+                candidate = dict(elems_cache)
+                for eid, val in changed:
+                    candidate[eid] = val
                 if is_structured:
-                    for eid, val in updates:
-                        elems_cache[eid] = val
-                    cur_status = elems_cache.get(STATUS_ELEMENT_ID) or format_live_status_markdown(
+                    cur_status = candidate.get(STATUS_ELEMENT_ID) or format_live_status_markdown(
                         tool_count=0, lang=eff_lang
                     )
-                    cur_process = elems_cache.get(PROCESS_ELEMENT_ID) or build_live_process_markdown(lang=eff_lang)
-                    cur_answer = elems_cache.get(STREAM_ELEMENT_ID, "")
+                    cur_process = candidate.get(PROCESS_ELEMENT_ID) or build_live_process_markdown(lang=eff_lang)
+                    cur_answer = candidate.get(STREAM_ELEMENT_ID, "")
                     if cur_answer == "\u200b":
                         cur_answer = ""
                     card = build_live_turn_card_spec(
@@ -2759,9 +2767,14 @@ class FeishuAdapter(PlatformAdapter):
                         lang=eff_lang,
                     )
                 else:
-                    elems_cache[STREAM_ELEMENT_ID] = protect_markdown_urls(live_markdown)
                     card = build_live_patch_card(live_markdown)
-                await channel.update_card(message_id, card)
+                res = await channel.update_card(message_id, card)
+                if res is None or getattr(res, "success", True):
+                    for eid, val in changed:
+                        elems_cache[eid] = val
+                else:
+                    code, msg = _extract_result_code_msg(res)
+                    logger.warning("Feishu live PATCH update_card failed: code=%s msg=%s", code, msg)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Feishu live PATCH card update failed: %s", type(exc).__name__)
 

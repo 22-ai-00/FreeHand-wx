@@ -1554,6 +1554,107 @@ def _format_cot_tool_step(step: dict[str, Any], *, lang: str = "zh") -> str:
     return line
 
 
+def _cot_omitted_banner(omitted: int, *, lang: str = "zh") -> str:
+    return i18n.tr(
+        f"… 已省略较早的 {omitted} 段记录",
+        f"… {omitted} earlier blocks omitted",
+        lang=lang,
+    )
+
+
+def _clip_utf8_line_protected(raw_text: str, max_bytes: int) -> str:
+    """Clip a raw line before protecting bare underscore URLs so output stays within max_bytes and idempotent."""
+    limit = max(0, int(max_bytes))
+    if limit == 0:
+        return ""
+    protected_full = protect_markdown_urls(raw_text)
+    if len(protected_full.encode("utf-8")) <= limit:
+        return protected_full
+    ellipsis = "…"
+    ellipsis_bytes = len(ellipsis.encode("utf-8"))
+    encoded = raw_text.encode("utf-8")
+    if limit <= ellipsis_bytes:
+        return encoded[:limit].decode("utf-8", errors="ignore")
+    max_head = min(limit - ellipsis_bytes, max(0, len(encoded) - 1))
+
+    def _render(head_bytes: int) -> str:
+        clipped = encoded[:head_bytes].decode("utf-8", errors="ignore").rstrip()
+        return protect_markdown_urls(clipped + ellipsis)
+
+    cand = _render(max_head)
+    if len(cand.encode("utf-8")) <= limit:
+        return cand
+    lo, hi = 0, max_head - 1
+    best = ellipsis
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        trial = _render(mid)
+        if len(trial.encode("utf-8")) <= limit:
+            best = trial
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _clip_cot_tool_group(
+    header: str,
+    total_steps: int,
+    raw_step_lines: Sequence[str],
+    protected_step_lines: Sequence[str],
+    max_bytes: int,
+    *,
+    raw_fallback_text: str,
+    lang: str = "zh",
+) -> str:
+    """Keep tool group header, omission count, and as many trailing step lines as fit."""
+    limit = max(0, int(max_bytes))
+    if not protected_step_lines or limit == 0:
+        return _truncate_utf8_tail_protected(raw_fallback_text, limit, lang=lang)
+    header_bytes = len(header.encode("utf-8"))
+    kept_rev: list[str] = []
+    used_steps_bytes = 0
+    for idx in range(len(protected_step_lines) - 1, -1, -1):
+        line = protected_step_lines[idx]
+        line_bytes = len(line.encode("utf-8"))
+        omitted_steps = total_steps - (len(kept_rev) + 1)
+        omit_line = (
+            i18n.tr(f"… 前略 {omitted_steps} 步", f"… +{omitted_steps} earlier steps", lang=lang)
+            if omitted_steps > 0
+            else ""
+        )
+        prefix_bytes = header_bytes + (1 + len(omit_line.encode("utf-8")) if omit_line else 0)
+        cand_steps_bytes = used_steps_bytes + line_bytes + (1 if kept_rev else 0)
+        if prefix_bytes + 1 + cand_steps_bytes <= limit:
+            kept_rev.append(line)
+            used_steps_bytes = cand_steps_bytes
+        else:
+            break
+
+    if kept_rev:
+        kept_steps = list(reversed(kept_rev))
+        omitted_steps = total_steps - len(kept_steps)
+        out_lines = [header]
+        if omitted_steps > 0:
+            out_lines.append(
+                i18n.tr(f"… 前略 {omitted_steps} 步", f"… +{omitted_steps} earlier steps", lang=lang)
+            )
+        out_lines.extend(kept_steps)
+        return "\n".join(out_lines)
+
+    omitted_steps = total_steps - 1
+    prefix_lines = [header]
+    if omitted_steps > 0:
+        prefix_lines.append(
+            i18n.tr(f"… 前略 {omitted_steps} 步", f"… +{omitted_steps} earlier steps", lang=lang)
+        )
+    prefix_text = "\n".join(prefix_lines) + "\n"
+    line_budget = limit - len(prefix_text.encode("utf-8"))
+    if line_budget >= 16:
+        return prefix_text + _clip_utf8_line_protected(raw_step_lines[-1], line_budget)
+    return _truncate_utf8_tail_protected(raw_fallback_text, limit, lang=lang)
+
+
 def build_cot_timeline_markdown(
     timeline_blocks: Sequence[dict[str, Any]],
     *,
@@ -1563,7 +1664,7 @@ def build_cot_timeline_markdown(
 ) -> str:
     """Render interleaved chronological reasoning, intermediate notes, tool groups, and retries."""
     eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
-    sections: list[str] = []
+    timeline_entries: list[tuple[str, str, tuple[str, int, list[str], list[str]] | None]] = []
     for block in timeline_blocks:
         if not isinstance(block, dict):
             continue
@@ -1571,7 +1672,7 @@ def build_cot_timeline_markdown(
         if bkind == "reasoning":
             cleaned = _sanitize_cot_block_text(block.get("text"), limit=4000)
             if cleaned:
-                sections.append(cleaned)
+                timeline_entries.append((cleaned, protect_markdown_urls(cleaned), None))
         elif bkind == "tool_group":
             steps = [s for s in (block.get("steps") or ()) if isinstance(s, dict)]
             if not steps:
@@ -1582,30 +1683,109 @@ def build_cot_timeline_markdown(
             else:
                 noun = "tool" if count == 1 else "tools"
                 header = f"🛠 {count} {noun} called"
-            lines = [header]
+            shown_steps = steps[-20:] if count > 20 else steps
+            raw_step_lines = [_format_cot_tool_step(st, lang=eff_lang) for st in shown_steps]
+            protected_step_lines = [protect_markdown_urls(line) for line in raw_step_lines]
+            raw_lines = [header]
+            protected_lines = [header]
             if count > 20:
                 offset = count - 20
-                lines.append(
-                    i18n.tr(f"… 前略 {offset} 步", f"… +{offset} earlier steps", lang=eff_lang)
-                )
-                steps = steps[-20:]
-            for st in steps:
-                lines.append(_format_cot_tool_step(st, lang=eff_lang))
-            sections.append("\n".join(lines))
+                omit_note = i18n.tr(f"… 前略 {offset} 步", f"… +{offset} earlier steps", lang=eff_lang)
+                raw_lines.append(omit_note)
+                protected_lines.append(omit_note)
+            raw_lines.extend(raw_step_lines)
+            protected_lines.extend(protected_step_lines)
+            timeline_entries.append((
+                "\n".join(raw_lines),
+                "\n".join(protected_lines),
+                (header, count, raw_step_lines, protected_step_lines),
+            ))
         elif bkind == "note":
             cleaned = _sanitize_cot_block_text(block.get("text"), limit=1200)
             if cleaned:
-                sections.append(cleaned)
+                timeline_entries.append((cleaned, protect_markdown_urls(cleaned), None))
 
     norm_retries = [sanitize_process_text(r, limit=140) for r in retry_notes if str(r or "").strip()]
+    raw_retry_section: str | None = None
+    retry_section: str | None = None
     if norm_retries:
         retry_label = i18n.tr("**重试记录**", "**Retries**", lang=eff_lang)
-        sections.append(retry_label + "\n" + "\n".join(f"- {r}" for r in norm_retries))
+        raw_retry_section = retry_label + "\n" + "\n".join(f"- {r}" for r in norm_retries)
+        retry_section = protect_markdown_urls(raw_retry_section)
 
-    body = "\n\n".join(sections).strip()
-    if not body:
-        body = i18n.tr("💭 正在分析与准备执行…", "💭 Analyzing and preparing…", lang=eff_lang)
-    return _truncate_utf8(protect_markdown_urls(body), max(256, int(max_bytes)))
+    all_raw_sections = [raw for raw, _, _ in timeline_entries]
+    all_sections = [prot for _, prot, _ in timeline_entries]
+    if raw_retry_section and retry_section:
+        all_raw_sections.append(raw_retry_section)
+        all_sections.append(retry_section)
+    raw_full_body = "\n\n".join(all_raw_sections).strip()
+    full_body = "\n\n".join(all_sections).strip()
+    if not full_body:
+        return i18n.tr("💭 正在分析与准备执行…", "💭 Analyzing and preparing…", lang=eff_lang)
+
+    budget = max(256, int(max_bytes))
+    if len(full_body.encode("utf-8")) <= budget:
+        return full_body
+    if not timeline_entries:
+        return _truncate_utf8_tail_protected(raw_full_body, budget, lang=eff_lang)
+
+    timeline_full = "\n\n".join(prot for _, prot, _ in timeline_entries)
+    suffix_str = ""
+    if raw_retry_section:
+        max_retry_bytes = max(64, budget // 3)
+        timeline_full_bytes = len(timeline_full.encode("utf-8"))
+        if timeline_full_bytes + 2 < budget - max_retry_bytes:
+            max_retry_bytes = budget - timeline_full_bytes - 2
+        eff_retry = _truncate_utf8_tail_protected(raw_retry_section, max_retry_bytes, lang=eff_lang)
+        suffix_str = "\n\n" + eff_retry
+
+    timeline_budget = budget - len(suffix_str.encode("utf-8"))
+    if len(timeline_full.encode("utf-8")) <= timeline_budget:
+        return timeline_full + suffix_str
+
+    # Tail-window overflow: keep the latest blocks so live updates never freeze on an immutable prefix.
+    kept_rev: list[str] = []
+    used_bytes = 0
+    sep_bytes = 2
+    for idx in range(len(timeline_entries) - 1, 0, -1):
+        sec_text = timeline_entries[idx][1]
+        sec_bytes = len(sec_text.encode("utf-8"))
+        banner_bytes = len(_cot_omitted_banner(idx, lang=eff_lang).encode("utf-8"))
+        extra = sec_bytes + (sep_bytes if kept_rev else 0)
+        if banner_bytes + sep_bytes + used_bytes + extra <= timeline_budget:
+            kept_rev.append(sec_text)
+            used_bytes += extra
+        else:
+            break
+
+    if kept_rev:
+        omitted = len(timeline_entries) - len(kept_rev)
+        banner = _cot_omitted_banner(omitted, lang=eff_lang)
+        return banner + "\n\n" + "\n\n".join(reversed(kept_rev)) + suffix_str
+
+    latest_raw, _latest_prot, latest_tool_meta = timeline_entries[-1]
+    omitted = len(timeline_entries) - 1
+    banner_prefix = (_cot_omitted_banner(omitted, lang=eff_lang) + "\n\n") if omitted > 0 else ""
+    remaining = timeline_budget - len(banner_prefix.encode("utf-8"))
+    if remaining < 48 and banner_prefix:
+        return _truncate_utf8_tail_protected(raw_full_body, budget, lang=eff_lang)
+    if latest_tool_meta is not None:
+        header, total_steps, raw_step_lines, protected_step_lines = latest_tool_meta
+        clipped_latest = _clip_cot_tool_group(
+            header,
+            total_steps,
+            raw_step_lines,
+            protected_step_lines,
+            remaining,
+            raw_fallback_text=latest_raw,
+            lang=eff_lang,
+        )
+    else:
+        clipped_latest = _truncate_utf8_tail_protected(latest_raw, remaining, lang=eff_lang)
+    out = banner_prefix + clipped_latest + suffix_str
+    if len(out.encode("utf-8")) > budget:
+        return _truncate_utf8_tail_protected(raw_full_body, budget, lang=eff_lang)
+    return out
 
 
 def build_cot_card_spec(
@@ -1621,7 +1801,7 @@ def build_cot_card_spec(
     eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
     eff_title = str(title or "").strip() or format_cot_card_title(status="running", lang=eff_lang)
     default_process = i18n.tr("💭 正在分析与准备执行…", "💭 Analyzing and preparing…", lang=eff_lang)
-    protected_process_md = _truncate_utf8(protect_markdown_urls(process_md or default_process), 24000)
+    protected_process_md = _truncate_utf8_tail_protected(process_md or default_process, 24000, lang=eff_lang)
 
     columns: list[dict[str, Any]] = [
         {
@@ -1783,6 +1963,62 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     budget = max(0, max_bytes - len(suffix.encode("utf-8")))
     clipped = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
     return clipped + suffix
+
+
+def _tail_utf8_bytes(encoded: bytes, max_tail_bytes: int) -> str:
+    if max_tail_bytes <= 0 or not encoded:
+        return ""
+    start = max(0, len(encoded) - max_tail_bytes)
+    while start < len(encoded) and (encoded[start] & 0xC0) == 0x80:
+        start += 1
+    return encoded[start:].decode("utf-8").lstrip("\r\n")
+
+
+def _truncate_utf8_tail(text: str, max_bytes: int, *, lang: str = "zh") -> str:
+    """Keep trailing UTF-8 bytes cleanly without splitting multi-byte codepoints."""
+    limit = max(0, int(max_bytes))
+    if limit == 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    prefix = i18n.tr("…(已省略较早内容)\n", "…(earlier content omitted)\n", lang=eff_lang)
+    prefix_encoded = prefix.encode("utf-8")
+    if limit <= len(prefix_encoded):
+        return prefix_encoded[:limit].decode("utf-8", errors="ignore")
+    return prefix + _tail_utf8_bytes(encoded, limit - len(prefix_encoded))
+
+
+def _truncate_utf8_tail_protected(raw_text: str, max_bytes: int, *, lang: str = "zh") -> str:
+    """Clip raw text from the head before URL protection so output stays within max_bytes and idempotent."""
+    limit = max(0, int(max_bytes))
+    if limit == 0:
+        return ""
+    protected_full = protect_markdown_urls(raw_text)
+    if len(protected_full.encode("utf-8")) <= limit:
+        return protected_full
+    eff_lang = lang if lang in i18n.SUPPORTED_LANGUAGES else "zh"
+    prefix = i18n.tr("…(已省略较早内容)\n", "…(earlier content omitted)\n", lang=eff_lang)
+    prefix_encoded = prefix.encode("utf-8")
+    if limit <= len(prefix_encoded):
+        return prefix_encoded[:limit].decode("utf-8", errors="ignore")
+    encoded = raw_text.encode("utf-8")
+    max_tail = min(limit - len(prefix_encoded), max(0, len(encoded) - 1))
+    cand = prefix + protect_markdown_urls(_tail_utf8_bytes(encoded, max_tail))
+    if len(cand.encode("utf-8")) <= limit:
+        return cand
+    lo, hi = 0, max_tail - 1
+    best = prefix
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        trial = prefix + protect_markdown_urls(_tail_utf8_bytes(encoded, mid))
+        if len(trial.encode("utf-8")) <= limit:
+            best = trial
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def build_live_progress_markdown(
