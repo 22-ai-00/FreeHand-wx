@@ -2329,7 +2329,7 @@ def enabled_external_channels(
     configured: set[str] = set()
     for raw_plat, cfg in adapters.items():
         plat = str(raw_plat or "").strip().lower()
-        if not plat or plat == "local" or not isinstance(cfg, dict):
+        if not plat or plat == "local" or not isinstance(cfg, dict) or not cfg:
             continue
         configured.add(plat)
         flag = cfg.get("enabled")

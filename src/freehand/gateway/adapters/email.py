@@ -203,9 +203,12 @@ class EmailAdapter(PlatformAdapter):
         return processed
 
     def _run_poll(self, stop_event: threading.Event, set_state: Callable[[str], None]) -> None:
-        set_state("connected")
+        connected = False
         while not stop_event.is_set():
             self.poll_once()
+            if not connected:
+                set_state("connected")
+                connected = True
             stop_event.wait(self.poll_interval_s)
 
     def start(self, on_message: Callable[[InboundMessage], Any]) -> None:

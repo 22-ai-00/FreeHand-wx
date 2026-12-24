@@ -1210,6 +1210,14 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
         env={"FEISHU_APP_ID": "cli_only_env", "FEISHU_APP_SECRET": "sec_only_env"},
     ) == []
 
+    # Empty dict entry (e.g. "telegram": {}) must NOT suppress env-only fallback.
+    empty_dict_ch = tmp_path / "empty-tg.json"
+    empty_dict_ch.write_text(json.dumps({"adapters": {"telegram": {}}}), encoding="utf-8")
+    assert gw_service.enabled_external_channels(
+        empty_dict_ch,
+        env={"TELEGRAM_BOT_TOKEN": "tg_empty_dict_tok"},
+    ) == ["telegram"]
+
     # 6. Unit-provided Environment= / EnvironmentFile= channel creds are detected by active-service
     #    discovery (without exposing secret values) and honored by run_systemd_safe_update().
     unit_env_file = tmp_path / "gateway.env"

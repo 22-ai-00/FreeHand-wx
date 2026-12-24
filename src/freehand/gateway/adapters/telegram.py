@@ -249,10 +249,10 @@ class TelegramAdapter(PlatformAdapter):
         return processed
 
     def _run_poll(self, stop_event: threading.Event, set_state: Callable[[str], None]) -> None:
-        set_state("connected")
+        connected = False
         while not stop_event.is_set():
             try:
-                self.poll_once()
+                self.poll_once(timeout=None if connected else 0)
             except urllib.error.HTTPError as exc:
                 if exc.code == 429:
                     retry_after = 3.0
@@ -264,6 +264,9 @@ class TelegramAdapter(PlatformAdapter):
                     stop_event.wait(max(1.0, min(60.0, retry_after)))
                     continue
                 raise
+            if not connected:
+                set_state("connected")
+                connected = True
 
     def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
         self._on_message = on_message

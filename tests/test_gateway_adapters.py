@@ -514,3 +514,83 @@ def test_telegram_adapter_poll_download_chunk_edit_and_upload():
     assert any(u.endswith("/sendDocument") for u, _ in seen_calls)
     assert adapter.edit("99", "101", "updated progress") is True
     assert any(u.endswith("/editMessageText") for u, _ in seen_calls)
+
+
+def test_telegram_and_email_wait_for_first_poll_before_connected():
+    import threading
+    from freehand.gateway.adapters.email import EmailAdapter
+
+    # Telegram: initial auth error must not set connected.
+    tg_states: list[str] = []
+    tg_stop = threading.Event()
+    tg_fail = TelegramAdapter({"bot_token": "tok"})
+
+    def fail_poll(*, timeout=None):
+        assert timeout == 0
+        raise RuntimeError("unauthorized")
+
+    tg_fail.poll_once = fail_poll
+    try:
+        tg_fail._run_poll(tg_stop, tg_states.append)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+        pass
+    assert tg_states == []
+
+    # Telegram: first poll uses timeout=0, sets connected only after returning, then uses timeout=None.
+    tg_calls: list[int | None] = []
+    tg_states.clear()
+    tg_stop.clear()
+    tg_ok = TelegramAdapter({"bot_token": "tok"})
+
+    def ok_tg_poll(*, timeout=None):
+        tg_calls.append(timeout)
+        assert ("connected" in tg_states) is (len(tg_calls) >= 2)
+        if len(tg_calls) >= 2:
+            tg_stop.set()
+        return 0
+
+    tg_ok.poll_once = ok_tg_poll
+    tg_ok._run_poll(tg_stop, tg_states.append)
+    assert tg_calls == [0, None]
+    assert tg_states == ["connected"]
+
+    # Email: initial poll failure must not set connected; success sets connected only after returning.
+    em_states: list[str] = []
+    em_stop = threading.Event()
+    em_fail = EmailAdapter({
+        "imap_host": "imap.example.test",
+        "smtp_host": "smtp.example.test",
+        "address": "a@example.test",
+        "password": "pw",
+    })
+
+    def fail_em_poll():
+        raise RuntimeError("imap auth failed")
+
+    em_fail.poll_once = fail_em_poll
+    try:
+        em_fail._run_poll(em_stop, em_states.append)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+        pass
+    assert em_states == []
+
+    em_states.clear()
+    em_stop.clear()
+    em_ok = EmailAdapter({
+        "imap_host": "imap.example.test",
+        "smtp_host": "smtp.example.test",
+        "address": "a@example.test",
+        "password": "pw",
+        "poll_interval_s": 0.0,
+    })
+
+    def ok_em_poll():
+        assert em_states == []
+        em_stop.set()
+        return 0
+
+    em_ok.poll_once = ok_em_poll
+    em_ok._run_poll(em_stop, em_states.append)
+    assert em_states == ["connected"]
