@@ -139,6 +139,22 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Upstream FreeHand Sync (`c735295`) (`v0.2.20`)
+
+- **Interactive `request_user_input` questions (upstream `#971`)**: synced asynchronous and blocking
+  user-question support across Web, Desktop, and terminal interfaces while preserving Ray's `Controller`
+  fallback/bridge parameters and side-note flushing in `_finish_work()`, and explicitly disabling
+  `request_user_input` for headless `assistant_worker` sessions in `Hub.controller()` so background workers
+  cannot block waiting for Web UI replies.
+- **Additional folders in file completion (upstream `#968`)**: synced project-specific extra reference folders
+  in terminal and Web file pickers (`file_search_location` alongside `_bridge_info` in `server.py`).
+- **Runtime, session, and UI reliability fixes (upstream `#237`, `#400`, `#938`, `#943`, `#946`, `#955`, `#967`, `#974`)**:
+  preserved reasoning prefixes when appending transcript images mid-turn, preserved OpenAI Responses message
+  `phase` across transcript replays, applied selected model context windows on session resume without
+  clobbering defaults, gracefully skipped unreadable optional instruction settings on first message, sped up
+  dense terminal search highlighting, fixed cross-column Markdown table text selection, updated `openai-chat`
+  provider `--model` examples, and stabilized the first snapshot server test.
+
 ### Agy-Sub Multi-Turn Keepalive, Feishu CoT Tail-Window & Reflection Tier Budgets (`v0.2.19`)
 
 - **Unbounded multi-turn `agy-sub` sessions with per-step activity keepalive**: removed the cumulative 180s

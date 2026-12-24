@@ -151,3 +151,27 @@ def test_headless_followup_does_not_advertise_or_run_the_tool(tmp_path, isolated
         assert not ctl.state()["questions"]
     finally:
         srv.close()
+
+
+def test_hub_controller_disables_user_input_for_assistant_workers(tmp_path, monkeypatch):
+    from freehand import server, session as fh_session
+
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "fh"))
+    monkeypatch.setenv("FREEHAND_ASSISTANT_HOME", str(tmp_path / "asst"))
+    hub = server.Hub(tmp_path)
+
+    interactive_dir = fh_session.create(tmp_path, interactive=True, web=True)
+    worker_dir = fh_session.create(tmp_path, interactive=True, web=True)
+    meta_path = worker_dir / "session.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["assistant_worker"] = True
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    c_interactive = hub.controller(interactive_dir.name)
+    c_worker = hub.controller(worker_dir.name)
+    try:
+        assert c_interactive.agent.user_input is c_interactive.questions
+        assert c_worker.agent.user_input is None
+    finally:
+        c_interactive.close()
+        c_worker.close()

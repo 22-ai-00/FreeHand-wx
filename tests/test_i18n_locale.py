@@ -694,9 +694,9 @@ def test_reflection_prompts_bilingual(tmp_path, monkeypatch):
 
 
 def test_version_022_and_self_config_language_skill():
-    assert RAY_VERSION == "0.2.19"
+    assert RAY_VERSION == "0.2.20"
     assert __version__ == "0.1.6"
-    assert 'version = "0.2.19"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.2.20"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     skill = assistant_home.DEFAULT_STARTER_SKILLS["self-config"]
     assert 'assistant.json["language"]' in skill
     assert "/lang auto" in skill and "/lang zh" in skill and "/lang en" in skill
