@@ -427,3 +427,372 @@ def test_render_bridge_prompt_agy_sub_replay_byte_budget_and_isolation() -> None
     assert len(other.encode("utf-8")) <= 20_000
     assert other.startswith("## FreeHand Tool Bridge Protocol")
     assert "LATEST_BOSS_REQUEST_MUST_WIN" in other
+
+
+def test_parked_mcp_multistep_exceeds_single_step_timeout_without_cumulative_kill(tmp_path) -> None:
+    fake_agy = _make_exec_script(
+        tmp_path / "fake_agy_multistep.py",
+        r"""
+import json, sys, time, urllib.request
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def mcp_post(url, body):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=15) as resp:
+        raw = resp.read().decode("utf-8")
+        return resp.status, (json.loads(raw) if raw else None)
+
+mcp_url = ""
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}},
+        })
+    elif m == "session/new":
+        srvs = msg.get("params", {}).get("mcpServers") or []
+        if srvs:
+            mcp_url = srvs[0]["url"]
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s-multi", "configOptions": []}})
+    elif m == "session/prompt":
+        results = []
+        for idx in range(1, 4):
+            time.sleep(0.16)
+            _st, res = mcp_post(mcp_url, {
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {"name": "bash", "arguments": {"command": f"echo step-{idx}"}},
+            })
+            results.append(res["result"]["content"][0]["text"])
+        time.sleep(0.16)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "MULTI_OK:" + ",".join(results)},
+            }},
+        })
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+""",
+    )
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run shell command",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+        },
+    }]
+    mgr = sub_bridge.AgyACPSessionManager(idle_ttl_s=10.0)
+    try:
+        step_timeout = 0.45
+        msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": "You are Ray."},
+            {"role": "user", "content": "Run 3 sequential bash steps"},
+        ]
+        t0 = time.monotonic()
+        res = mgr.run_turn(
+            "multi-step",
+            "agy-sub/default",
+            msgs,
+            tools,
+            model_id="default",
+            effort="",
+            timeout_s=step_timeout,
+            binary=fake_agy,
+        )
+        sess = mgr.get_session("multi-step")
+        assert sess is not None
+        initial_pid = sess.pid
+
+        for idx in range(1, 4):
+            assert len(res["tool_calls"]) == 1
+            tc = res["tool_calls"][0]
+            assert tc["function"]["name"] == "bash"
+            assert json.loads(tc["function"]["arguments"]) == {"command": f"echo step-{idx}"}
+            msgs = msgs + [
+                {"role": "assistant", "content": res["text"], "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": f"out-{idx}"},
+            ]
+            res = mgr.run_turn(
+                "multi-step",
+                "agy-sub/default",
+                msgs,
+                tools,
+                model_id="default",
+                effort="",
+                timeout_s=step_timeout,
+                binary=fake_agy,
+            )
+            cur = mgr.get_session("multi-step")
+            assert cur is sess and cur.pid == initial_pid
+
+        elapsed = time.monotonic() - t0
+        assert elapsed > step_timeout
+        assert res["tool_calls"] == []
+        assert res["text"] == "MULTI_OK:out-1,out-2,out-3"
+
+        # Active non-parked sessions are never reaped, while idle/abandoned ones past TTL are reaped.
+        sess._prompt_active = True
+        sess._parked = None
+        assert mgr.reap_idle(now=time.monotonic() + 10_000.0) == 0
+        assert mgr.get_session("multi-step") is sess
+
+        sess._parked = sub_bridge.ParkedCall(call_id="call_abandoned", name="bash", arguments={})
+        assert mgr.reap_idle(now=time.monotonic() + 10_000.0) == 1
+        assert mgr.get_session("multi-step") is None
+        assert sess.closed is True
+    finally:
+        mgr.shutdown()
+
+
+def test_parked_mcp_streaming_heartbeats_keep_alive_and_silent_stall_times_out_cleanly(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    fake_agy = _make_exec_script(
+        tmp_path / "fake_agy_heartbeat.py",
+        r"""
+import json, os, sys, time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+mode = os.environ.get("FAKE_HB_MODE", "thought_then_stream")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}},
+        })
+    elif m == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s-hb", "configOptions": []}})
+    elif m == "session/prompt":
+        if mode == "thought_then_stream":
+            for i in range(4):
+                time.sleep(0.12)
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": f"thinking {i}"},
+                    }},
+                })
+            for idx, piece in enumerate(("CHUNK_1 ", "CHUNK_2 ", "CHUNK_3")):
+                time.sleep(0.12)
+                if idx == 2:
+                    emit({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "mid-stream thought"},
+                        }},
+                    })
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": piece},
+                    }},
+                })
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "thought_then_error":
+            for i in range(2):
+                time.sleep(0.12)
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": f"auth check {i}"},
+                    }},
+                })
+            emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required"}})
+        elif mode == "silent_stall":
+            time.sleep(10.0)
+        elif mode == "infinite_heartbeat":
+            while True:
+                time.sleep(0.04)
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "looping"},
+                    }},
+                })
+""",
+    )
+
+    created_sessions: list[sub_bridge.AgyACPSession] = []
+    real_cls = sub_bridge.AgyACPSession
+
+    def _capture_session(*args: Any, **kwargs: Any) -> sub_bridge.AgyACPSession:
+        sess = real_cls(*args, **kwargs)
+        created_sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr(sub_bridge, "AgyACPSession", _capture_session)
+    mgr = sub_bridge.AgyACPSessionManager()
+    try:
+        # 1. Leading agent_thought_chunk + active streamed text chunks past timeout_s succeed without SSE noise.
+        monkeypatch.setenv("FAKE_HB_MODE", "thought_then_stream")
+        t0 = time.monotonic()
+        gen = mgr.stream_turn(
+            "hb-stream",
+            "agy-sub/default",
+            [{"role": "user", "content": "think then stream"}],
+            [],
+            model_id="default",
+            effort="",
+            timeout_s=0.35,
+            binary=fake_agy,
+        )
+        raw_events = [chunk.decode("utf-8") for chunk in gen]
+        elapsed = time.monotonic() - t0
+        assert elapsed > 0.35
+        assert raw_events[-1] == "data: [DONE]\n\n"
+        content_pieces: list[str] = []
+        for raw in raw_events[:-1]:
+            assert raw.startswith("data: ")
+            payload = json.loads(raw[len("data: ") :])
+            delta = payload["choices"][0]["delta"]
+            if "content" in delta:
+                assert delta["content"]
+                content_pieces.append(delta["content"])
+        assert "".join(content_pieces) == "CHUNK_1 CHUNK_2 CHUNK_3"
+
+        # 2. Leading heartbeats before an error still raise before returning SSE headers/generator.
+        monkeypatch.setenv("FAKE_HB_MODE", "thought_then_error")
+        with pytest.raises(sub_bridge.BridgeError) as auth_exc:
+            mgr.stream_turn(
+                "hb-err",
+                "agy-sub/default",
+                [{"role": "user", "content": "fail after thought"}],
+                [],
+                model_id="default",
+                effort="",
+                timeout_s=0.35,
+                binary=fake_agy,
+            )
+        assert auth_exc.value.code == "SUBSCRIPTION_AUTH_REQUIRED"
+        assert auth_exc.value.status == 401
+        assert mgr.get_session("hb-err") is None
+
+        # 3. Silent stall still hits CLI_TIMEOUT and cleanly drops/closes session with no leaked prompt thread.
+        monkeypatch.setenv("FAKE_HB_MODE", "silent_stall")
+        before_count = len(created_sessions)
+        with pytest.raises(sub_bridge.BridgeError) as stall_exc:
+            mgr.run_turn(
+                "hb-stall",
+                "agy-sub/default",
+                [{"role": "user", "content": "stall silently"}],
+                [],
+                model_id="default",
+                effort="",
+                timeout_s=0.25,
+                binary=fake_agy,
+            )
+        assert stall_exc.value.code == "CLI_TIMEOUT"
+        assert stall_exc.value.status == 504
+        assert mgr.get_session("hb-stall") is None
+        stall_sess = created_sessions[before_count]
+        assert stall_sess.closed is True
+        assert stall_sess._prompt_thread is not None and not stall_sess._prompt_thread.is_alive()
+
+        # 4. Infinite heartbeat-only loop without text/tool_call hits heartbeat hard deadline and cleans up.
+        monkeypatch.setenv("FAKE_HB_MODE", "infinite_heartbeat")
+        before_inf = len(created_sessions)
+        with pytest.raises(sub_bridge.BridgeError) as inf_exc:
+            mgr.run_turn(
+                "hb-inf",
+                "agy-sub/default",
+                [{"role": "user", "content": "think forever"}],
+                [],
+                model_id="default",
+                effort="",
+                timeout_s=0.2,
+                binary=fake_agy,
+            )
+        assert inf_exc.value.code == "CLI_TIMEOUT"
+        assert inf_exc.value.status == 504
+        assert mgr.get_session("hb-inf") is None
+        inf_sess = created_sessions[before_inf]
+        assert inf_sess.closed is True
+        assert inf_sess._prompt_thread is not None and not inf_sess._prompt_thread.is_alive()
+    finally:
+        mgr.shutdown()
+
+
+def test_parked_mcp_handler_broken_pipe_handled_cleanly() -> None:
+    class _BrokenWriter:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def write(self, _data: bytes) -> int:
+            raise self._exc
+
+    class _FakeServer:
+        def lookup(self, token: str) -> object | None:
+            return object() if token == "tok" else None
+
+    for err in (
+        BrokenPipeError(32, "Broken pipe"),
+        ConnectionResetError(104, "Connection reset by peer"),
+        OSError("closed socket"),
+    ):
+        handler = object.__new__(sub_bridge._ParkedMCPHandler)
+        handler.close_connection = False
+        handler.wfile = _BrokenWriter(err)  # type: ignore[assignment]
+        handler.send_response = lambda _code: None  # type: ignore[method-assign]
+        handler.send_header = lambda _k, _v: None  # type: ignore[method-assign]
+        handler.end_headers = lambda: None  # type: ignore[method-assign]
+        handler._send_json(200, {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+        assert handler.close_connection is True
+
+    # Broken pipe while flushing response headers in _send_json and do_DELETE is also swallowed cleanly.
+    def _raise_broken_pipe() -> None:
+        raise BrokenPipeError(32, "Broken pipe")
+
+    hdr_handler = object.__new__(sub_bridge._ParkedMCPHandler)
+    hdr_handler.close_connection = False
+    hdr_handler.path = "/mcp/tok"
+    hdr_handler.mcp_server = _FakeServer()  # type: ignore[assignment]
+    hdr_handler.send_response = lambda _code: None  # type: ignore[method-assign]
+    hdr_handler.send_header = lambda _k, _v: None  # type: ignore[method-assign]
+    hdr_handler.end_headers = _raise_broken_pipe  # type: ignore[method-assign]
+    hdr_handler._send_json(200, {"ok": True})
+    assert hdr_handler.close_connection is True
+
+    hdr_handler.close_connection = False
+    hdr_handler.do_DELETE()
+    assert hdr_handler.close_connection is True

@@ -2130,14 +2130,27 @@ class _ParkedMCPHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
         self.close_connection = True
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _send_empty(self, status: int) -> None:
+        self.close_connection = True
+        try:
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _extract_token(self) -> str:
         path = urllib.parse.urlsplit(self.path).path
@@ -2148,20 +2161,14 @@ class _ParkedMCPHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         token = self._extract_token()
         if not token or self.mcp_server.lookup(token) is None:
-            self.close_connection = True
             self._send_json(403, {"error": "Forbidden"})
             return
-        self.send_response(204)
-        self.send_header("Content-Length", "0")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
+        self._send_empty(204)
 
     def do_POST(self) -> None:
         token = self._extract_token()
         session = self.mcp_server.lookup(token) if token else None
         if session is None:
-            self.close_connection = True
             self._send_json(403, {"error": "Forbidden"})
             return
         try:
@@ -2171,6 +2178,9 @@ class _ParkedMCPHandler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(req, dict):
                 raise ValueError("JSON-RPC body must be an object")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+            return
         except ValueError as exc:
             self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
             return
@@ -2179,11 +2189,7 @@ class _ParkedMCPHandler(BaseHTTPRequestHandler):
         method = str(req.get("method") or "")
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
         if rid is None or method.startswith("notifications/"):
-            self.send_response(202)
-            self.send_header("Content-Length", "0")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
+            self._send_empty(202)
             return
 
         if method == "server/discover":
@@ -2334,12 +2340,15 @@ class AgyACPSession:
         self._state_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._pending_rpcs: dict[int, queue.Queue[dict[str, Any] | None]] = {}
+        self._stdout_eof = False
         self._next_id = 1
         self._turn_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._all_parked: set[ParkedCall] = set()
         self._parked: ParkedCall | None = None
         self._prompt_active = False
         self._prompt_thread: threading.Thread | None = None
+        self._last_heartbeat_at = float("-inf")
+        self._heartbeat_interval_s = 0.5
         self._stderr_lines: list[str] = []
         self._closed = False
         self.acp_session_id = ""
@@ -2498,14 +2507,21 @@ class AgyACPSession:
                     self._handle_server_request(msg)
                     continue
                 if "method" in msg and "id" not in msg:
-                    if msg.get("method") == "session/update":
+                    if msg.get("method") == "session/update" and self._prompt_active:
+                        now = time.monotonic()
+                        self.last_used = now
                         params_obj = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                         update = params_obj.get("update") if isinstance(params_obj.get("update"), dict) else {}
                         if update.get("sessionUpdate") == "agent_message_chunk":
                             content = update.get("content") if isinstance(update.get("content"), dict) else {}
                             if content.get("type") == "text" and isinstance(content.get("text"), str):
-                                if self._prompt_active:
+                                if content["text"]:
                                     self._turn_queue.put(("text", content["text"]))
+                                    continue
+                        last_hb = self._last_heartbeat_at
+                        if (now - last_hb) >= self._heartbeat_interval_s:
+                            self._last_heartbeat_at = now
+                            self._turn_queue.put(("heartbeat", None))
                     continue
                 if "id" in msg:
                     rid = msg.get("id")
@@ -2515,6 +2531,7 @@ class AgyACPSession:
                         waiter.put(msg)
         finally:
             with self._pending_lock:
+                self._stdout_eof = True
                 waiters = list(self._pending_rpcs.values())
                 self._pending_rpcs.clear()
             for waiter in waiters:
@@ -2526,24 +2543,42 @@ class AgyACPSession:
             if len(self._stderr_lines) < 40:
                 self._stderr_lines.append(line.rstrip("\r\n"))
 
-    def _rpc(self, method: str, params: dict[str, Any], *, timeout_s: float = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
+    def _rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_s: float | None = DEFAULT_TIMEOUT_S,
+    ) -> dict[str, Any]:
         with self._pending_lock:
-            req_id = self._next_id
-            self._next_id += 1
-            waiter: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=1)
-            self._pending_rpcs[req_id] = waiter
-        try:
-            self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-        except BaseException:
-            with self._pending_lock:
-                self._pending_rpcs.pop(req_id, None)
-            raise
-        try:
-            msg = waiter.get(timeout=max(1.0, float(timeout_s)))
-        except queue.Empty:
-            with self._pending_lock:
-                self._pending_rpcs.pop(req_id, None)
-            raise BridgeError(f"agy-sub timed out during {method}.", code="CLI_TIMEOUT", status=504) from None
+            if self._closed:
+                raise BridgeError("agy-sub ACP session closed.", code="CLI_PROTOCOL_ERROR", status=502)
+            if self._stdout_eof:
+                waiter: queue.Queue[dict[str, Any] | None] | None = None
+                req_id = -1
+            else:
+                req_id = self._next_id
+                self._next_id += 1
+                waiter = queue.Queue(maxsize=1)
+                self._pending_rpcs[req_id] = waiter
+        if waiter is None:
+            msg: dict[str, Any] | None = None
+        else:
+            try:
+                self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            except BaseException:
+                with self._pending_lock:
+                    self._pending_rpcs.pop(req_id, None)
+                raise
+            try:
+                if timeout_s is None:
+                    msg = waiter.get()
+                else:
+                    msg = waiter.get(timeout=max(0.05, float(timeout_s)))
+            except queue.Empty:
+                with self._pending_lock:
+                    self._pending_rpcs.pop(req_id, None)
+                raise BridgeError(f"agy-sub timed out during {method}.", code="CLI_TIMEOUT", status=504) from None
         if msg is None:
             err_tail = " ".join(self._stderr_lines[-5:]).strip()
             if _AUTH_HINT_RE.search(err_tail):
@@ -2624,8 +2659,10 @@ class AgyACPSession:
             if self._closed:
                 return "FreeHand session closed.", True
             self._all_parked.add(call)
+        self.last_used = time.monotonic()
         self._turn_queue.put(("tool_call", call))
         finished = call.event.wait(timeout=max(1.0, float(timeout_s)))
+        self.last_used = time.monotonic()
         with self._state_lock:
             self._all_parked.discard(call)
         if not finished:
@@ -2634,24 +2671,31 @@ class AgyACPSession:
             return call.error or "Tool call cancelled by FreeHand.", True
         return call.result_text, call.is_error
 
-    def _start_prompt_thread(self, prompt_text: str, timeout_s: float) -> None:
+    def _start_prompt_thread(self, prompt_text: str, timeout_s: float | None = None) -> None:
         self.last_prompt_chars = len(prompt_text)
         self._prompt_active = True
+        self._last_heartbeat_at = float("-inf")
 
         def _worker() -> None:
+            event: tuple[str, Any] | None = None
             try:
+                # Outer Parked-MCP session/prompt spans all tool-call turns; per-step inactivity
+                # deadlines are enforced by run_turn/stream_turn rather than a cumulative RPC timer.
                 res = self._rpc(
                     "session/prompt",
                     {"sessionId": self.acp_session_id, "prompt": [{"type": "text", "text": prompt_text}]},
-                    timeout_s=timeout_s,
+                    timeout_s=None,
                 )
-                self._turn_queue.put(("done", res))
+                event = ("done", res)
             except BridgeError as exc:
-                self._turn_queue.put(("error", exc))
+                event = ("error", exc)
             except Exception as exc:  # noqa: BLE001
-                self._turn_queue.put(("error", BridgeError(f"{type(exc).__name__}: {exc}", status=502)))
+                event = ("error", BridgeError(f"{type(exc).__name__}: {exc}", status=502))
             finally:
+                # Clear before releasing consumer so a stale worker can never clobber the next turn.
                 self._prompt_active = False
+            if event is not None:
+                self._turn_queue.put(event)
 
         self._prompt_thread = threading.Thread(target=_worker, name="fh-agy-mcp-prompt", daemon=True)
         self._prompt_thread.start()
@@ -2695,6 +2739,7 @@ class AgyACPSession:
         if tools and not self._mcp_attached:
             return False
         self.last_used = time.monotonic()
+        self._heartbeat_interval_s = min(0.5, max(0.02, float(timeout_s) / 4.0))
         if tools:
             self._update_tools(tools)
 
@@ -2704,14 +2749,23 @@ class AgyACPSession:
                 return False
             self.synced_hashes = [_canonical_msg_hash(m) for m in messages]
             self._parked = None
+            self._last_heartbeat_at = float("-inf")
             parked.result_text = result_text
             parked.is_error = False
             parked.event.set()
             return True
 
-        if self._prompt_active or not self._turn_queue.empty():
+        if self._prompt_active:
             return False
+        while True:
+            try:
+                stale_kind, _stale_data = self._turn_queue.get_nowait()
+            except queue.Empty:
+                break
+            if stale_kind != "heartbeat":
+                return False
 
+        cfg_timeout = min(max(float(timeout_s), 5.0), 15.0)
         if self.synced_hashes:
             prefix_len = len(self.synced_hashes)
             if len(messages) <= prefix_len:
@@ -2719,13 +2773,13 @@ class AgyACPSession:
             if [_canonical_msg_hash(m) for m in messages[:prefix_len]] != self.synced_hashes:
                 return False
             delta = messages[prefix_len:]
-            self.apply_model_and_effort(model_id, effort, timeout_s=min(timeout_s, 15.0))
+            self.apply_model_and_effort(model_id, effort, timeout_s=cfg_timeout)
             prompt_text = _render_parked_messages(delta)
             self.synced_hashes = [_canonical_msg_hash(m) for m in messages]
             self._start_prompt_thread(prompt_text, timeout_s)
             return True
 
-        self.apply_model_and_effort(model_id, effort, timeout_s=min(timeout_s, 15.0))
+        self.apply_model_and_effort(model_id, effort, timeout_s=cfg_timeout)
         prompt_text = _render_parked_messages(messages, directive=_render_parked_directive(tools))
         self.synced_hashes = [_canonical_msg_hash(m) for m in messages]
         self._start_prompt_thread(prompt_text, timeout_s)
@@ -2733,7 +2787,7 @@ class AgyACPSession:
 
     def next_event(self, timeout_s: float) -> tuple[str, Any]:
         try:
-            return self._turn_queue.get(timeout=max(1.0, float(timeout_s)))
+            return self._turn_queue.get(timeout=max(0.05, float(timeout_s)))
         except queue.Empty:
             raise BridgeError(f"agy-sub parked-mcp timed out after {timeout_s:g}s.", code="CLI_TIMEOUT", status=504)
 
@@ -2850,7 +2904,12 @@ class AgyACPSessionManager:
         stale: list[AgyACPSession] = []
         with self._lock:
             for key, sess in list(self._sessions.items()):
-                if sess.closed or (ts - sess.last_used) >= self._idle_ttl_s:
+                if sess.closed:
+                    stale.append(self._sessions.pop(key))
+                    continue
+                if sess._prompt_active and sess._parked is None:
+                    continue
+                if (ts - sess.last_used) >= self._idle_ttl_s:
                     stale.append(self._sessions.pop(key))
         for sess in stale:
             sess.close()
@@ -2897,7 +2956,7 @@ class AgyACPSessionManager:
                 self._mcp_server,
                 tools=tools,
                 binary=binary,
-                startup_timeout_s=min(timeout_s, 30.0),
+                startup_timeout_s=min(max(float(timeout_s), 5.0), 30.0),
             )
             with self._lock:
                 prev = self._sessions.get(key)
@@ -2931,7 +2990,11 @@ class AgyACPSessionManager:
             timeout_s=timeout_s,
             binary=binary,
         )
-        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        step_timeout = max(0.05, float(timeout_s))
+        heartbeat_hard_cap = max(step_timeout * 5.0, 900.0) if step_timeout >= 1.0 else step_timeout * 5.0
+        now = time.monotonic()
+        deadline = now + step_timeout
+        heartbeat_hard_deadline = now + heartbeat_hard_cap
         chunks: list[str] = []
         while True:
             remaining = deadline - time.monotonic()
@@ -2943,7 +3006,17 @@ class AgyACPSessionManager:
             except BridgeError:
                 self._drop_session(key, expected=sess)
                 raise
+            if kind == "heartbeat":
+                hb_now = time.monotonic()
+                if hb_now >= heartbeat_hard_deadline:
+                    self._drop_session(key, expected=sess)
+                    raise BridgeError(f"agy-sub timed out after {timeout_s:g}s.", code="CLI_TIMEOUT", status=504)
+                deadline = min(hb_now + step_timeout, heartbeat_hard_deadline)
+                continue
             if kind == "text":
+                txt_now = time.monotonic()
+                deadline = txt_now + step_timeout
+                heartbeat_hard_deadline = txt_now + heartbeat_hard_cap
                 chunks.append(str(data))
             elif kind == "tool_call":
                 tc = sess.complete_tool_call(data)
@@ -2998,23 +3071,42 @@ class AgyACPSessionManager:
             timeout_s=timeout_s,
             binary=binary,
         )
-        deadline = time.monotonic() + max(1.0, float(timeout_s))
-        # Await the first event before returning the generator so errors propagate before HTTP 200 headers.
-        first_rem = deadline - time.monotonic()
-        if first_rem <= 0:
-            self._drop_session(key, expected=sess)
-            raise BridgeError(f"agy-sub timed out after {timeout_s:g}s.", code="CLI_TIMEOUT", status=504)
-        try:
-            first_event = sess.next_event(first_rem)
-        except BridgeError:
-            self._drop_session(key, expected=sess)
-            raise
-        if first_event[0] == "error":
-            self._drop_session(key, expected=sess)
-            raise first_event[1]
+        step_timeout = max(0.05, float(timeout_s))
+        heartbeat_hard_cap = max(step_timeout * 5.0, 900.0) if step_timeout >= 1.0 else step_timeout * 5.0
+        now = time.monotonic()
+        deadline = now + step_timeout
+        heartbeat_hard_deadline = now + heartbeat_hard_cap
+        # Await the first non-heartbeat event before returning so errors propagate before HTTP 200 headers.
+        while True:
+            first_rem = deadline - time.monotonic()
+            if first_rem <= 0:
+                self._drop_session(key, expected=sess)
+                raise BridgeError(f"agy-sub timed out after {timeout_s:g}s.", code="CLI_TIMEOUT", status=504)
+            try:
+                first_event = sess.next_event(first_rem)
+            except BridgeError:
+                self._drop_session(key, expected=sess)
+                raise
+            if first_event[0] == "heartbeat":
+                hb_now = time.monotonic()
+                if hb_now >= heartbeat_hard_deadline:
+                    self._drop_session(key, expected=sess)
+                    raise BridgeError(f"agy-sub timed out after {timeout_s:g}s.", code="CLI_TIMEOUT", status=504)
+                deadline = min(hb_now + step_timeout, heartbeat_hard_deadline)
+                continue
+            if first_event[0] == "error":
+                self._drop_session(key, expected=sess)
+                raise first_event[1]
+            if first_event[0] == "text":
+                txt_now = time.monotonic()
+                deadline = txt_now + step_timeout
+                heartbeat_hard_deadline = txt_now + heartbeat_hard_cap
+            break
 
         def _gen() -> Iterator[bytes]:
             completed = False
+            cur_deadline = deadline
+            cur_hb_deadline = heartbeat_hard_deadline
             try:
                 cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
                 created = int(time.time())
@@ -3032,7 +3124,7 @@ class AgyACPSessionManager:
                         kind, data = pending
                         pending = None
                     else:
-                        rem = deadline - time.monotonic()
+                        rem = cur_deadline - time.monotonic()
                         if rem <= 0:
                             self._drop_session(key, expected=sess)
                             yield _sse_event({"error": {"message": "agy-sub timed out", "code": "CLI_TIMEOUT"}})
@@ -3045,7 +3137,19 @@ class AgyACPSessionManager:
                             yield _sse_event({"error": {"message": str(exc), "code": exc.code}})
                             yield b"data: [DONE]\n\n"
                             return
+                    if kind == "heartbeat":
+                        hb_now = time.monotonic()
+                        if hb_now >= cur_hb_deadline:
+                            self._drop_session(key, expected=sess)
+                            yield _sse_event({"error": {"message": "agy-sub timed out", "code": "CLI_TIMEOUT"}})
+                            yield b"data: [DONE]\n\n"
+                            return
+                        cur_deadline = min(hb_now + step_timeout, cur_hb_deadline)
+                        continue
                     if kind == "text":
+                        txt_now = time.monotonic()
+                        cur_deadline = txt_now + step_timeout
+                        cur_hb_deadline = txt_now + heartbeat_hard_cap
                         piece = str(data)
                         if piece:
                             chunks.append(piece)
