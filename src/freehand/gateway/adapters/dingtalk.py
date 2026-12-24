@@ -143,7 +143,15 @@ class DingTalkAdapter(PlatformAdapter):
         endpoint = str(data.get("endpoint") or "").strip()
         ticket = str(data.get("ticket") or "").strip()
         if not endpoint or not ticket:
-            raise RuntimeError(f"DingTalk stream negotiation failed: {data}")
+            safe_data = {
+                k: (
+                    "<redacted>"
+                    if any(s in str(k).lower() for s in ("ticket", "token", "secret", "password", "key"))
+                    else v
+                )
+                for k, v in data.items()
+            }
+            raise RuntimeError(f"DingTalk stream negotiation failed: {safe_data}")
         sep = "&" if "?" in endpoint else "?"
         return f"{endpoint}{sep}ticket={urllib.parse.quote(ticket, safe='')}"
 

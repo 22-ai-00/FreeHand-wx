@@ -594,3 +594,38 @@ def test_telegram_and_email_wait_for_first_poll_before_connected():
     em_ok.poll_once = ok_em_poll
     em_ok._run_poll(em_stop, em_states.append)
     assert em_states == ["connected"]
+
+
+def test_dingtalk_and_reconnect_loop_redact_tickets(caplog):
+    import logging
+    from freehand.gateway.adapters.dingtalk import DingTalkAdapter
+    from freehand.gateway.base import ReconnectLoop
+
+    fake_ticket = "dt_secret_ticket_never_log_8821"
+    adapter = DingTalkAdapter({"client_id": "cid", "client_secret": "csec"})
+    adapter._post_json = lambda *_a, **_kw: {"endpoint": "", "ticket": fake_ticket, "code": "err"}
+    try:
+        adapter.open_stream_endpoint()
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert fake_ticket not in str(exc)
+        assert "<redacted>" in str(exc)
+
+    def boom_worker(_stop_event, _set_state):
+        raise RuntimeError(f"failed with {{'ticket': '{fake_ticket}'}} and ?ticket={fake_ticket}&a=1")
+
+    loop = ReconnectLoop("dingtalk", boom_worker, base_delay_s=0.05)
+    orig_set_state = loop.set_state
+
+    def stop_on_reconnect(state, error=None):
+        orig_set_state(state, error)
+        if state == "reconnecting":
+            loop.stop_event.set()
+
+    loop.set_state = stop_on_reconnect
+    with caplog.at_level(logging.ERROR, logger="freehand.gateway.base"):
+        loop._run()
+    err_logs = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert err_logs and all(fake_ticket not in m for m in err_logs)
+    assert all("<redacted>" in m for m in err_logs)
+    assert err_logs[0].count("<redacted>") == 2
