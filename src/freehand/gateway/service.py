@@ -1878,7 +1878,8 @@ def detect_active_systemd_services(
                     ctl, cand_scope, sub_env, runner=runner,
                 )
             unit_env, _indet = _collect_systemd_unit_env(props)
-            merged_env = {**sub_env, **manager_env_cache[cand_scope], **unit_env}
+            base_env = manager_env_cache[cand_scope] or sub_env
+            merged_env = {**base_env, **unit_env}
             # Store only non-secret channel names on the service record.
             unit_channels = enabled_external_channels(env=merged_env)
 
@@ -2831,19 +2832,17 @@ def run_systemd_safe_update(
     expected_set: set[str] = set()
     gateway_services = [svc for svc in services if _service_has_gateway(svc)]
     if verify_channels and gateway_services:
+        needs_lookup_env = any(
+            bool(svc.get("environment") or svc.get("environment_files"))
+            or not ("enabled_channels" in svc and isinstance(svc.get("enabled_channels"), (list, tuple, set)))
+            for svc in gateway_services
+        )
         lookup_env = sub_env
-        if runner is None:
+        if needs_lookup_env and runner is None:
             manager_env = _read_systemd_manager_env(ctl, resolved_scope, sub_env, runner=None)
             if manager_env:
-                lookup_env = {**sub_env, **manager_env}
-        expected_set.update(enabled_external_channels(channels_path=channels_path, env=lookup_env))
+                lookup_env = manager_env
         for svc in gateway_services:
-            raw_ch = svc.get("enabled_channels")
-            if isinstance(raw_ch, (list, tuple, set)):
-                for item in raw_ch:
-                    name = str(item or "").strip().lower()
-                    if name and name != "local":
-                        expected_set.add(name)
             if svc.get("environment") or svc.get("environment_files"):
                 unit_props = {
                     "Environment": str(svc.get("environment") or ""),
@@ -2851,7 +2850,15 @@ def run_systemd_safe_update(
                 }
                 unit_env, _indet = _collect_systemd_unit_env(unit_props)
                 merged_env = {**lookup_env, **unit_env}
-                expected_set.update(enabled_external_channels(channels_path=channels_path, env=merged_env))
+                svc_ch_path = None if "FREEHAND_ASSISTANT_HOME" in unit_env else channels_path
+                expected_set.update(enabled_external_channels(channels_path=svc_ch_path, env=merged_env))
+            elif "enabled_channels" in svc and isinstance(svc.get("enabled_channels"), (list, tuple, set)):
+                for item in svc["enabled_channels"]:
+                    name = str(item or "").strip().lower()
+                    if name and name != "local":
+                        expected_set.add(name)
+            else:
+                expected_set.update(enabled_external_channels(channels_path=channels_path, env=lookup_env))
     expected_channels = sorted(p for p in expected_set if p in _KNOWN_GATEWAY_EXTERNAL_PLATFORMS)
     effective_channel_timeout_s = (
         int(channel_health_timeout_s)

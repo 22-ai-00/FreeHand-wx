@@ -1674,6 +1674,8 @@ def test_detect_active_systemd_services_reads_manager_show_environment(tmp_path)
         mp.delenv("TELEGRAM_BOT_TOKEN", raising=False)
         mp.delenv("FS_ID", raising=False)
         mp.delenv("FS_SEC", raising=False)
+        # Unimported shell-only token must not leak in when show-environment returned a manager env.
+        mp.setenv("DISCORD_BOT_TOKEN", "discord_shell_only_ignore")
         discovered = gw_service.detect_active_systemd_services(
             runner=fake_mgr_runner,
             proc_root=proc_root,
@@ -1710,3 +1712,60 @@ def test_detect_active_systemd_services_reads_manager_show_environment(tmp_path)
     joined_cmd = " ".join(cmds[-1])
     assert tg_secret not in joined_cmd and fs_secret not in joined_cmd
     assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
+
+    # Per-unit overrides must not retain stale channels from the updater/manager FREEHAND_ASSISTANT_HOME.
+    stale_asst = tmp_path / "stale-asst"
+    stale_asst.mkdir()
+    (stale_asst / "channels.json").write_text(
+        json.dumps({"adapters": {"discord": {"enabled": True}}}),
+        encoding="utf-8",
+    )
+    unit_only_asst = tmp_path / "unit-only-asst"
+    unit_only_asst.mkdir()
+    (unit_only_asst / "channels.json").write_text(
+        json.dumps({"adapters": {"feishu": {"enabled": True}}}),
+        encoding="utf-8",
+    )
+    stale_env = {
+        "HOME": str(tmp_path),
+        "PATH": f"{Path(sys.prefix) / 'bin'}:/usr/bin:/bin",
+        "FREEHAND_HOME": str(fh_home),
+        "FREEHAND_ASSISTANT_HOME": str(stale_asst),
+    }
+    res_override = gw_service.run_systemd_safe_update(
+        [{
+            "unit": "freehand-gateway.service",
+            "scope": "user",
+            "in_same_cgroup": False,
+            "environment": f"FREEHAND_ASSISTANT_HOME={unit_only_asst}",
+        }],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=stale_asst / "channels.json",
+        runner=lambda cmd, env=None: (cmds.append(cmd) or (0, "ok", "")),
+        env=stale_env,
+    )
+    assert res_override["verified_channels"] == ["feishu"]
+
+    res_precomp = gw_service.run_systemd_safe_update(
+        [{
+            "unit": "freehand-gateway.service",
+            "scope": "user",
+            "in_same_cgroup": False,
+            "enabled_channels": ["feishu"],
+        }],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=stale_asst / "channels.json",
+        runner=lambda cmd, env=None: (cmds.append(cmd) or (0, "ok", "")),
+        env=stale_env,
+    )
+    assert res_precomp["verified_channels"] == ["feishu"]
+
+    res_precomp_empty = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False, "enabled_channels": []}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=stale_asst / "channels.json",
+        runner=lambda cmd, env=None: (cmds.append(cmd) or (0, "ok", "")),
+        env=stale_env,
+    )
+    assert res_precomp_empty["verified_channels"] == []
+    assert "channel_rc=0" not in cmds[-1][cmds[-1].index("--") + 3]
