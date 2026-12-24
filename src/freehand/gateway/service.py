@@ -51,6 +51,14 @@ _EXTERNAL_REQUIRED_SECRET_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
         ("password", "password_env"),
     ),
 }
+_EXTERNAL_ENV_ONLY_VARS: dict[str, tuple[str, ...]] = {
+    "feishu": ("FEISHU_APP_ID", "FEISHU_APP_SECRET"),
+    "telegram": ("TELEGRAM_BOT_TOKEN",),
+    "discord": ("DISCORD_BOT_TOKEN",),
+    "slack": ("SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"),
+    "dingtalk": ("DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET"),
+    "email": ("EMAIL_IMAP_HOST", "EMAIL_SMTP_HOST", "EMAIL_ADDRESS", "EMAIL_PASSWORD"),
+}
 _ACTIVE_SYSTEMD_STATES: frozenset[str] = frozenset({"active", "activating", "reloading"})
 _TRANSIENT_FREEHAND_UNIT_PREFIXES: tuple[str, ...] = (
     "freehand-update-",
@@ -2288,7 +2296,7 @@ def enabled_external_channels(
     *,
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Read-only lookup of enabled external channel names in channels.json (never creates dirs)."""
+    """Read-only lookup of enabled external channels from channels.json or env vars (never creates dirs)."""
     env_map: Mapping[str, str] = os.environ if env is None else env
     if channels_path is not None:
         path = Path(channels_path)
@@ -2296,20 +2304,20 @@ def enabled_external_channels(
         raw_home = str(env_map.get("FREEHAND_ASSISTANT_HOME") or "").strip()
         root = Path(raw_home).expanduser() if raw_home else assistant_home._resolve_home_path()
         path = root / "channels.json"
+    adapters: dict[str, Any] = {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("adapters"), dict):
+            adapters = data["adapters"]
     except (OSError, ValueError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    adapters = data.get("adapters")
-    if not isinstance(adapters, dict):
-        return []
+        adapters = {}
     enabled: set[str] = set()
+    configured: set[str] = set()
     for raw_plat, cfg in adapters.items():
         plat = str(raw_plat or "").strip().lower()
         if not plat or plat == "local" or not isinstance(cfg, dict):
             continue
+        configured.add(plat)
         flag = cfg.get("enabled")
         if flag is False:
             continue
@@ -2321,6 +2329,9 @@ def enabled_external_channels(
             if all(_resolve_secret_from_env(cfg, k, ek, env_map) for k, ek in secret_specs):
                 enabled.add(plat)
         elif any(v not in (None, "", False, [], {}) for k, v in cfg.items() if k != "enabled"):
+            enabled.add(plat)
+    for plat, req_vars in _EXTERNAL_ENV_ONLY_VARS.items():
+        if plat not in configured and all(str(env_map.get(v) or "").strip() for v in req_vars):
             enabled.add(plat)
     return sorted(enabled)
 
@@ -2649,7 +2660,7 @@ def run_systemd_safe_update(
     if system_owner is not None and system_owner[3]:
         safe_setenv["HOME"] = system_owner[3]
     expected_channels = (
-        enabled_external_channels(channels_path=channels_path, env=safe_setenv)
+        enabled_external_channels(channels_path=channels_path, env=sub_env)
         if (verify_channels and _units_involve_gateway(units))
         else []
     )

@@ -1172,3 +1172,40 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
     )
     assert res_none["verified_channels"] == []
     assert "channel_rc=0" not in cmds[-1][cmds[-1].index("--") + 3]
+
+    # 5. Env-ref channel without explicit `enabled` flag and pure env-only channel setup must both be verified
+    #    without forwarding their secret env vars into systemd-run --setenv.
+    env_ref_ch = tmp_path / "env-ref-channels.json"
+    env_ref_ch.write_text(
+        json.dumps({"adapters": {"feishu": {"app_id_env": "MY_FS_ID", "app_secret_env": "MY_FS_SEC"}}}),
+        encoding="utf-8",
+    )
+    res_env_ref = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=env_ref_ch,
+        runner=fake_runner,
+        env={**base_env, "MY_FS_ID": "cli_fake_env", "MY_FS_SEC": "sec_fake_env_never_forward"},
+    )
+    assert res_env_ref["verified_channels"] == ["feishu"]
+    assert not any("sec_fake_env_never_forward" in arg for arg in cmds[-1])
+    assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
+
+    res_env_only = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=tmp_path / "nonexistent-channels.json",
+        runner=fake_runner,
+        env={**base_env, "FEISHU_APP_ID": "cli_only_env", "FEISHU_APP_SECRET": "sec_only_env_never_forward"},
+    )
+    assert res_env_only["verified_channels"] == ["feishu"]
+    assert not any("sec_only_env_never_forward" in arg for arg in cmds[-1])
+    assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
+
+    # Explicit enabled=false in channels.json overrides env-only fallback.
+    disabled_ch = tmp_path / "disabled-feishu.json"
+    disabled_ch.write_text(json.dumps({"adapters": {"feishu": {"enabled": False}}}), encoding="utf-8")
+    assert gw_service.enabled_external_channels(
+        disabled_ch,
+        env={"FEISHU_APP_ID": "cli_only_env", "FEISHU_APP_SECRET": "sec_only_env"},
+    ) == []
