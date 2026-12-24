@@ -223,7 +223,6 @@ _SYSTEMD_CHANNEL_HEALTH_SCRIPT = (
     "timeout_s = max(1.0, float(sys.argv[2]))\n"
     "expected = [a.strip().lower() for a in sys.argv[3:] if a.strip()]\n"
     "expected_set = set(expected)\n"
-    "known_ext = {'feishu', 'telegram', 'discord', 'slack', 'dingtalk', 'email'}\n"
     "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
     "def _scrub(text):\n"
     "    s = ' '.join(str(text or '').split())\n"
@@ -290,14 +289,13 @@ _SYSTEMD_CHANNEL_HEALTH_SCRIPT = (
     "                        if errors:\n"
     "                            sys.stderr.write('Channel health check failed: ' + '; '.join(errors) + '\\n')\n"
     "                            raise SystemExit(1)\n"
-    "                        tracked = [p for p in expected if p in by_plat or p in known_ext]\n"
-    "                        if not tracked:\n"
+    "                        if not expected:\n"
     "                            raise SystemExit(0)\n"
-    "                        states = {p: str((by_plat.get(p) or {}).get('state') or 'missing') for p in tracked}\n"
-    "                        if all(states[p] == 'connected' for p in tracked):\n"
-    "                            sys.stdout.write('Verified channels connected: ' + ', '.join(tracked) + '\\n')\n"
+    "                        states = {p: str((by_plat.get(p) or {}).get('state') or 'missing') for p in expected}\n"
+    "                        if all(states[p] == 'connected' for p in expected):\n"
+    "                            sys.stdout.write('Verified channels connected: ' + ', '.join(expected) + '\\n')\n"
     "                            raise SystemExit(0)\n"
-    "                        last_detail = ', '.join(p + '=' + states[p] for p in tracked)\n"
+    "                        last_detail = ', '.join(p + '=' + states[p] for p in expected)\n"
     "            else:\n"
     "                last_detail = 'gateway auth token missing in web.json'\n"
     "        else:\n"
@@ -322,18 +320,9 @@ _RAY_STATUS_HEALTH_SH = (
     '      exit 1\n'
     '    fi\n'
     '    all_ok=1\n'
-    '    tracked=0\n'
     '    summary=""\n'
     '    for plat in "$@"; do\n'
     '      line=$(printf "%s\\n" "$out" | grep -E "^  - ${plat}: " | head -n 1 || true)\n'
-    '      case "$plat" in\n'
-    '        feishu|telegram|discord|slack|dingtalk|email) is_tracked=1 ;;\n'
-    '        *) [ -n "$line" ] && is_tracked=1 || is_tracked=0 ;;\n'
-    '      esac\n'
-    '      if [ "$is_tracked" -eq 0 ]; then\n'
-    '        continue\n'
-    '      fi\n'
-    '      tracked=$((tracked + 1))\n'
     '      case "$line" in\n'
     '        "  - ${plat}: connected"*)\n'
     '          summary="${summary:+$summary, }${plat}=connected"\n'
@@ -344,9 +333,6 @@ _RAY_STATUS_HEALTH_SH = (
     '          ;;\n'
     '      esac\n'
     '    done\n'
-    '    if [ "$tracked" -eq 0 ]; then\n'
-    '      exit 0\n'
-    '    fi\n'
     '    last_detail="$summary"\n'
     '    if [ "$all_ok" -eq 1 ]; then\n'
     '      printf "Verified channels connected: %s\\n" "$summary"\n'
@@ -2723,7 +2709,7 @@ def run_systemd_safe_update(
                 unit_env, _indet = _collect_systemd_unit_env(unit_props)
                 merged_env = {**sub_env, **unit_env}
                 expected_set.update(enabled_external_channels(channels_path=channels_path, env=merged_env))
-    expected_channels = sorted(expected_set)
+    expected_channels = sorted(p for p in expected_set if p in _KNOWN_GATEWAY_EXTERNAL_PLATFORMS)
     effective_channel_timeout_s = (
         int(channel_health_timeout_s)
         if channel_health_timeout_s is not None

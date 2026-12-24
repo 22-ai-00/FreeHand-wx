@@ -1306,6 +1306,33 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
     assert "feishu=error" in proc_ray.stderr
     assert "secret_ray_err_77" not in proc_ray.stderr and "secret_ray_err_77" not in proc_ray.stdout
 
+    # Unsupported/typo platform names are omitted from run_systemd_safe_update verified_channels
+    # (never falsely reported connected), while the inline health script fails closed if asked to track one.
+    typo_ch = tmp_path / "typo-channels.json"
+    typo_ch.write_text(json.dumps({"adapters": {"wecom": {"enabled": True}}}), encoding="utf-8")
+    res_typo = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=typo_ch,
+        runner=fake_runner,
+        env=base_env,
+    )
+    assert res_typo["verified_channels"] == []
+    assert "channel_rc=0" not in cmds[-1][cmds[-1].index("--") + 3]
+
+    srv_u, url_u, _st_u = _run_status_server([
+        {"enabled": True, "adapters": [{"platform": "local", "state": "connected"}]},
+    ])
+    try:
+        (fh_home / "web.json").write_text(json.dumps({"url": url_u, "token": fake_tok}), encoding="utf-8")
+        check_cmd_u = gw_service._build_channel_health_cmd(sys_py, fh_home, ["wecom"], timeout_s=1)
+        proc_u = subprocess.run(check_cmd_u, capture_output=True, text=True, check=False)
+        assert proc_u.returncode == 1
+        assert "wecom=missing" in proc_u.stderr
+    finally:
+        srv_u.shutdown()
+        srv_u.server_close()
+
     # 6. Unit-provided Environment= / EnvironmentFile= channel creds are detected by active-service
     #    discovery (without exposing secret values) and honored by run_systemd_safe_update().
     unit_env_file = tmp_path / "gateway.env"
