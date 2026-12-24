@@ -139,6 +139,17 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Opt-In Custom Feishu Card Action Sink (`v0.2.17`)
+
+- **Owner-only JSONL action sink (`FREEHAND_FEISHU_CARD_ACTION_LOG`)**: when configured, owner-verified custom
+  Feishu Card 2.0 `card.action.trigger` callbacks (excluding built-in `stop_turn`, `secret_submit`, and
+  `secret_cancel` actions) append structured pending records to the configured JSONL path with advisory
+  file locking.
+- **Automatic credential redaction & POSIX `0600` protection**: recursively redacts sensitive keys and scrubs
+  credential-shaped substrings across `value`, `form_value`, and returned toast text before persistence, logs
+  only exception class names on failure, creates missing parent directories as `0700`, and opens both lock and
+  inbox files on POSIX with `O_NOFOLLOW`, regular-file validation, and `0600` permissions.
+
 ### Systemd-Aware Daemon Restart & Same-Cgroup Protection (`v0.2.10`)
 
 - **`ray daemon restart` / `ray gateway restart`**: detects Linux `systemd`-managed daemons (both `user` and
