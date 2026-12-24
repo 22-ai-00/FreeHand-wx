@@ -595,6 +595,101 @@ def test_telegram_and_email_wait_for_first_poll_before_connected():
     em_ok._run_poll(em_stop, em_states.append)
     assert em_states == ["connected"]
 
+    # Telegram: marks connected right after getUpdates succeeds (before _on_message),
+    # and stays non-connected while retrying an initial HTTP 429.
+    import io
+
+    tg_retry_states: list[str] = []
+    tg_retry_events: list[str] = []
+    tg_retry_stop = threading.Event()
+    tg_retry_calls = [0]
+
+    def tg_retry_opener(_req, timeout=0):
+        tg_retry_calls[0] += 1
+        if tg_retry_calls[0] == 1:
+            tg_retry_events.append("429")
+            err = urllib.error.HTTPError(
+                "https://api.telegram.org/botx/getUpdates",
+                429,
+                "Too Many Requests",
+                {},
+                io.BytesIO(json.dumps({"parameters": {"retry_after": 0.01}}).encode()),
+            )
+            raise err
+        tg_retry_events.append("getUpdates_ok")
+        assert tg_retry_states == []
+        return _FakeResp(json.dumps({
+            "ok": True,
+            "result": [{"update_id": 1, "message": {
+                "message_id": 10,
+                "chat": {"id": 99, "type": "private"},
+                "from": {"id": 99},
+                "text": "hi",
+            }}],
+        }).encode())
+
+    orig_wait = tg_retry_stop.wait
+    tg_retry_stop.wait = lambda _t: False if tg_retry_calls[0] == 1 else orig_wait(0)
+    tg_retry = TelegramAdapter({"bot_token": "tok"}, opener=tg_retry_opener)
+    tg_retry._on_message = lambda _m: (
+        tg_retry_events.append(f"on_message:{tg_retry_states[-1] if tg_retry_states else 'none'}"),
+        tg_retry_stop.set(),
+    )
+    tg_retry._run_poll(tg_retry_stop, lambda st: (tg_retry_states.append(st), tg_retry_events.append(f"state:{st}")))
+    assert tg_retry_states == ["connected"]
+    assert tg_retry_events == ["429", "getUpdates_ok", "state:connected", "on_message:connected"]
+
+    # Email: marks connected right after connect/login/select/search (before fetch, _on_message, logout).
+    em_seq_events: list[str] = []
+    em_seq_states: list[str] = []
+    em_seq_stop = threading.Event()
+    raw_mail = b"From: u@example.test\r\nTo: a@example.test\r\nSubject: Hi\r\nMessage-ID: <1@example.test>\r\n\r\nhello"
+
+    class _FakeImap:
+        def login(self, _u, _p):
+            em_seq_events.append("login")
+
+        def select(self, _f):
+            em_seq_events.append("select")
+
+        def search(self, *_a):
+            em_seq_events.append("search")
+            assert em_seq_states == []
+            return "OK", [b"1"]
+
+        def fetch(self, _uid, _spec):
+            em_seq_events.append(f"fetch:{em_seq_states[-1] if em_seq_states else 'none'}")
+            return "OK", [(b"1 (RFC822)", raw_mail)]
+
+        def logout(self):
+            em_seq_events.append(f"logout:{em_seq_states[-1] if em_seq_states else 'none'}")
+
+    em_seq = EmailAdapter(
+        {
+            "imap_host": "imap.example.test",
+            "smtp_host": "smtp.example.test",
+            "address": "a@example.test",
+            "password": "pw",
+            "poll_interval_s": 0.0,
+        },
+        imap_factory=lambda _h, _p: _FakeImap(),
+    )
+    em_seq._on_message = lambda _m: (
+        em_seq_events.append(f"on_message:{em_seq_states[-1] if em_seq_states else 'none'}"),
+        em_seq_stop.set(),
+    )
+    em_seq._run_poll(em_seq_stop, lambda st: (em_seq_states.append(st), em_seq_events.append(f"state:{st}")))
+    assert em_seq_states == ["connected"]
+    assert em_seq_events == [
+        "login",
+        "select",
+        "search",
+        "state:connected",
+        "fetch:connected",
+        "on_message:connected",
+        "logout:connected",
+    ]
+
 
 def test_dingtalk_and_reconnect_loop_redact_tickets(caplog):
     import logging

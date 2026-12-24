@@ -154,6 +154,7 @@ class TelegramAdapter(PlatformAdapter):
         self._opener = opener
         self._offset = 0
         self._on_message: Callable[[InboundMessage], Any] | None = None
+        self._on_poll_ready: Callable[[], None] | None = None
         self._loop: ReconnectLoop | None = None
         self._static_state = "stopped"
         self._static_error: str | None = None
@@ -222,6 +223,8 @@ class TelegramAdapter(PlatformAdapter):
             {"offset": self._offset, "timeout": wait_s, "allowed_updates": ["message"]},
             timeout=max(5.0, float(wait_s) + 10.0),
         )
+        if self._on_poll_ready is not None:
+            self._on_poll_ready()
         if not isinstance(updates, list):
             return 0
         processed = 0
@@ -250,23 +253,32 @@ class TelegramAdapter(PlatformAdapter):
 
     def _run_poll(self, stop_event: threading.Event, set_state: Callable[[str], None]) -> None:
         connected = False
-        while not stop_event.is_set():
-            try:
-                self.poll_once(timeout=None if connected else 0)
-            except urllib.error.HTTPError as exc:
-                if exc.code == 429:
-                    retry_after = 3.0
-                    try:
-                        body = json.loads(exc.read().decode("utf-8") or "{}")
-                        retry_after = float((body.get("parameters") or {}).get("retry_after") or retry_after)
-                    except (ValueError, OSError, TypeError):
-                        pass
-                    stop_event.wait(max(1.0, min(60.0, retry_after)))
-                    continue
-                raise
+
+        def _mark_connected() -> None:
+            nonlocal connected
             if not connected:
                 set_state("connected")
                 connected = True
+
+        self._on_poll_ready = _mark_connected
+        try:
+            while not stop_event.is_set():
+                try:
+                    self.poll_once(timeout=None if connected else 0)
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 429:
+                        retry_after = 3.0
+                        try:
+                            body = json.loads(exc.read().decode("utf-8") or "{}")
+                            retry_after = float((body.get("parameters") or {}).get("retry_after") or retry_after)
+                        except (ValueError, OSError, TypeError):
+                            pass
+                        stop_event.wait(max(1.0, min(60.0, retry_after)))
+                        continue
+                    raise
+                _mark_connected()
+        finally:
+            self._on_poll_ready = None
 
     def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
         self._on_message = on_message

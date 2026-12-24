@@ -135,6 +135,7 @@ class EmailAdapter(PlatformAdapter):
         self._imap_factory = imap_factory
         self._smtp_factory = smtp_factory
         self._on_message: Callable[[InboundMessage], Any] | None = None
+        self._on_poll_ready: Callable[[], None] | None = None
         self._loop: ReconnectLoop | None = None
         self._threads: dict[str, dict[str, str]] = {}
         self._lock = threading.Lock()
@@ -169,6 +170,8 @@ class EmailAdapter(PlatformAdapter):
             client.login(self.address, self.password)
             client.select(self.folder)
             status, data = client.search(None, "UNSEEN")
+            if self._on_poll_ready is not None:
+                self._on_poll_ready()
             if status != "OK" or not data or not data[0]:
                 return 0
             for uid in data[0].split():
@@ -204,12 +207,21 @@ class EmailAdapter(PlatformAdapter):
 
     def _run_poll(self, stop_event: threading.Event, set_state: Callable[[str], None]) -> None:
         connected = False
-        while not stop_event.is_set():
-            self.poll_once()
+
+        def _mark_connected() -> None:
+            nonlocal connected
             if not connected:
                 set_state("connected")
                 connected = True
-            stop_event.wait(self.poll_interval_s)
+
+        self._on_poll_ready = _mark_connected
+        try:
+            while not stop_event.is_set():
+                self.poll_once()
+                _mark_connected()
+                stop_event.wait(self.poll_interval_s)
+        finally:
+            self._on_poll_ready = None
 
     def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
         self._on_message = on_message

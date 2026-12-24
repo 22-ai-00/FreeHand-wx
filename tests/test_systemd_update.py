@@ -1559,7 +1559,14 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
         srv_dis.server_close()
 
     # 7. Default health timeouts exceed each adapter's own readiness/connect sequence.
-    for plat, exp_timeout in (("email", 65), ("feishu", 30), ("dingtalk", 45), ("slack", 65), ("discord", 30)):
+    for plat, exp_timeout in (
+        ("email", 160),
+        ("feishu", 45),
+        ("dingtalk", 45),
+        ("slack", 65),
+        ("discord", 35),
+        ("telegram", 90),
+    ):
         plat_ch = tmp_path / f"{plat}-channels.json"
         plat_ch.write_text(json.dumps({"adapters": {plat: {"enabled": True}}}), encoding="utf-8")
         res_plat = gw_service.run_systemd_safe_update(

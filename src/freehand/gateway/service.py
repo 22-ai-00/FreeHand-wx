@@ -61,12 +61,12 @@ _EXTERNAL_ENV_ONLY_VARS: dict[str, tuple[str, ...]] = {
 }
 # Exceed each adapter's own connect/readiness timeout so healthy slow handshakes are not aborted early.
 _CHANNEL_HEALTH_DEFAULT_TIMEOUTS: dict[str, int] = {
-    "feishu": 30,
-    "telegram": 20,
-    "discord": 30,
+    "feishu": 45,
+    "telegram": 90,
+    "discord": 35,
     "slack": 65,
     "dingtalk": 45,
-    "email": 65,
+    "email": 160,
 }
 _ACTIVE_SYSTEMD_STATES: frozenset[str] = frozenset({"active", "activating", "reloading"})
 _TRANSIENT_FREEHAND_UNIT_PREFIXES: tuple[str, ...] = (
