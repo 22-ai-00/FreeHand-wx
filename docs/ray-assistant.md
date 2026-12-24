@@ -124,6 +124,21 @@ proxy settings (including SOCKS proxies via `socksio`).
   fallback), and waits for `/api/ping`. Inside the job's own ancestor PPID chain, spawns a detached helper
   supporting `--delay` and `--wait-idle` (using `python3`/`python` on frozen CLI builds).
 
+### `agy-sub` 160KB UTF-8 Prompt Budget & 4-Section Isolation (`v0.2.16`)
+
+- **Strict 160KB UTF-8 byte budget (`FREEHAND_AGY_PROMPT_MAX_BYTES`)**: both Parked-MCP (`_render_parked_messages`)
+  and `agy-sub` Replay fallback (`render_bridge_prompt`, plus explicit `max_bytes` calls) enforce a strict
+  `<= 160_000` UTF-8 byte cap (overridable via `FREEHAND_AGY_PROMPT_MAX_BYTES`) with UTF-8 boundary-safe
+  head/tail/middle clipping so large transcripts never silently truncate the latest user turn.
+- **4-section semantic isolation & protected bootstrap**: prompts are isolated into the untouched bridge/MCP
+  directive, `<SYSTEM_INSTRUCTIONS>` (protecting leading `<context><assistant-context>` bootstrap blocks),
+  `<HISTORICAL_CONTEXT>`, `<ACTIVE_REQUEST>` (pinned to the latest real non-note user turn), and
+  `<ACTIVE_REQUEST_PROGRESS>`, with lossless-first multi-stage compression that compresses old tool outputs
+  first and avoids orphan tool results when dropping oldest historical turns.
+- **Session lifecycle hardening**: `AgyACPSession` resets on stale active prompts/queues, applies model and
+  effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
+  disconnect or empty `done` replies.
+
 ### Systemd-Aware Daemon Restart & Same-Cgroup Protection (`v0.2.10`)
 
 - **`ray daemon restart` / `ray gateway restart`**: detects Linux `systemd`-managed daemons (both `user` and
