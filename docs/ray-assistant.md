@@ -139,6 +139,24 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Agy-Sub Multi-Turn Keepalive, Feishu CoT Tail-Window & Reflection Tier Budgets (`v0.2.19`)
+
+- **Unbounded multi-turn `agy-sub` sessions with per-step activity keepalive**: removed the cumulative 180s
+  wall-clock timeout on Parked-MCP outer `session/prompt` RPCs so long multi-turn tool loops no longer reset
+  every 180s; added rate-limited stdout `heartbeat` keepalives with a bounded hard deadline, silent-stall
+  `CLI_TIMEOUT` cleanup, thread-safe `_rpc` / `_prompt_active` / `_last_heartbeat_at` handling, active-prompt
+  `reap_idle` protection, and graceful `BrokenPipeError`/`ConnectionResetError`/`OSError` handling in
+  `_ParkedMCPHandler`.
+- **Feishu CoT tail-window rendering & PATCH cache guard**: switched `build_cot_timeline_markdown` from
+  head-keep truncation to tail-window rendering (keeping the latest reasoning/tool blocks with a leading
+  omission notice, reserving space for `retry_notes`, and clipping raw UTF-8 text before
+  `protect_markdown_urls` for byte-budget and idempotency guarantees), and guarded `FeishuAdapter` CoT/Live
+  PATCH `elems_cache` updates on `SendResult.success` so failed updates never freeze future card refreshes.
+- **Reflection tier default `max_turns` & surfaced run errors (PR #11)**: added tier-specific defaults
+  (`light`: `12`, `daily`: `24`, `weekly`: `32`) via `DEFAULT_TIER_MAX_TURNS` / `default_max_turns_for_tier`
+  while preserving explicit overrides and daily budget clamping, and included `"error"` in `run_reflection()`
+  results so `scheduler.py` records `last_error` on non-success runs such as `stopped_max_turns`.
+
 ### Systemd-Safe Self-Update (`v0.2.18`)
 
 - **Isolated transient-unit atomic updates**: on Linux, `ray update` detects all active/activating/reloading
