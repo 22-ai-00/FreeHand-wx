@@ -220,7 +220,12 @@ _SYSTEMD_CHANNEL_HEALTH_SCRIPT = (
     "    s = ' '.join(str(text or '').split())\n"
     "    s = re.sub(r'(?i)(bearer\\s+)\\S+', r'\\1[REDACTED]', s)\n"
     "    s = re.sub(r'sk-[A-Za-z0-9_-]{8,}', '[REDACTED]', s)\n"
-    "    s = re.sub(r'(?i)(token|secret|password|api_key|access_key|ticket)\\s*[:=]\\s*\\S+', r'\\1=[REDACTED]', s)\n"
+    "    s = re.sub(\n"
+    "        r'(?i)([\\x27\"]?(?:token|secret|password|api_key|access_key|access_token|ticket)'\n"
+    "        r'[\\x27\"]?\\s*[:=]\\s*)(?:\"[^\"]+\"|\\x27[^\\x27]+\\x27|[^\\s&,;}\\]]+)',\n"
+    "        r'\\1[REDACTED]',\n"
+    "        s,\n"
+    "    )\n"
     "    s = re.sub(r'https?://\\S+', '[URL]', s)\n"
     "    return s[:240]\n"
     "deadline = time.monotonic() + timeout_s\n"
@@ -302,15 +307,24 @@ _RAY_STATUS_HEALTH_SH = (
     'while [ "$elapsed" -lt "$timeout_s" ]; do\n'
     '  out=$("$ray_bin" gateway status 2>/dev/null || true)\n'
     '  if [ -n "$out" ]; then\n'
-    '    err_line=$(printf "%s\\n" "$out" | grep -E "^  - [^:]+: error" | head -n 5 || true)\n'
-    '    if [ -n "$err_line" ]; then\n'
-    '      printf "Channel health check failed:\\n%s\\n" "$err_line" >&2\n'
+    '    err_plats=$(printf "%s\\n" "$out" | sed -n "s/^  - \\([^:]*\\): error.*/\\1=error/p" | head -n 5 || true)\n'
+    '    if [ -n "$err_plats" ]; then\n'
+    '      printf "Channel health check failed: %s\\n" "$err_plats" >&2\n'
     '      exit 1\n'
     '    fi\n'
     '    all_ok=1\n'
+    '    tracked=0\n'
     '    summary=""\n'
     '    for plat in "$@"; do\n'
     '      line=$(printf "%s\\n" "$out" | grep -E "^  - ${plat}: " | head -n 1 || true)\n'
+    '      case "$plat" in\n'
+    '        feishu|telegram|discord|slack|dingtalk|email) is_tracked=1 ;;\n'
+    '        *) [ -n "$line" ] && is_tracked=1 || is_tracked=0 ;;\n'
+    '      esac\n'
+    '      if [ "$is_tracked" -eq 0 ]; then\n'
+    '        continue\n'
+    '      fi\n'
+    '      tracked=$((tracked + 1))\n'
     '      case "$line" in\n'
     '        "  - ${plat}: connected"*)\n'
     '          summary="${summary:+$summary, }${plat}=connected"\n'
@@ -321,9 +335,12 @@ _RAY_STATUS_HEALTH_SH = (
     '          ;;\n'
     '      esac\n'
     '    done\n'
+    '    if [ "$tracked" -eq 0 ]; then\n'
+    '      exit 0\n'
+    '    fi\n'
     '    last_detail="$summary"\n'
     '    if [ "$all_ok" -eq 1 ]; then\n'
-    '      printf "Verified channels connected: %s\\n" "$*"\n'
+    '      printf "Verified channels connected: %s\\n" "$summary"\n'
     '      exit 0\n'
     '    fi\n'
     '  fi\n'
@@ -2310,14 +2327,18 @@ def enabled_external_channels(
     *,
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Read-only lookup of enabled external channels from channels.json or env vars (never creates dirs)."""
+    """Read-only lookup of enabled external channels from channels.json, secrets.env, or env vars."""
     env_map: Mapping[str, str] = os.environ if env is None else env
     if channels_path is not None:
         path = Path(channels_path)
+        root = path.parent
     else:
         raw_home = str(env_map.get("FREEHAND_ASSISTANT_HOME") or "").strip()
         root = Path(raw_home).expanduser() if raw_home else assistant_home._resolve_home_path()
         path = root / "channels.json"
+    secrets_vars = assistant_home.parse_secrets_env(root / "secrets.env")
+    # Match load_secrets_env(override=False): explicit environment variables override secrets.env.
+    effective_env: dict[str, str] = {**secrets_vars, **env_map}
     adapters: dict[str, Any] = {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -2340,12 +2361,12 @@ def enabled_external_channels(
             continue
         secret_specs = _EXTERNAL_REQUIRED_SECRET_SPECS.get(plat)
         if secret_specs is not None:
-            if all(_resolve_secret_from_env(cfg, k, ek, env_map) for k, ek in secret_specs):
+            if all(_resolve_secret_from_env(cfg, k, ek, effective_env) for k, ek in secret_specs):
                 enabled.add(plat)
         elif any(v not in (None, "", False, [], {}) for k, v in cfg.items() if k != "enabled"):
             enabled.add(plat)
     for plat, req_vars in _EXTERNAL_ENV_ONLY_VARS.items():
-        if plat not in configured and all(str(env_map.get(v) or "").strip() for v in req_vars):
+        if plat not in configured and all(str(effective_env.get(v) or "").strip() for v in req_vars):
             enabled.add(plat)
     return sorted(enabled)
 

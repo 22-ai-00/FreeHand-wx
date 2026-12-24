@@ -1218,6 +1218,94 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
         env={"TELEGRAM_BOT_TOKEN": "tg_empty_dict_tok"},
     ) == ["telegram"]
 
+    # 9. secrets.env-backed channels (env-only and *_env ref without enabled) are detected by
+    #    enabled_external_channels(), update_command(), and run_systemd_safe_update() without
+    #    creating missing dirs or forwarding secrets.env values into systemd-run --setenv.
+    sec_home = tmp_path / "sec-home"
+    sec_home.mkdir()
+    (sec_home / "secrets.env").write_text(
+        'FEISHU_APP_ID="cli_sec_env"\n'
+        'FEISHU_APP_SECRET="sec_from_secrets_env_never_forward"\n',
+        encoding="utf-8",
+    )
+    assert gw_service.enabled_external_channels(sec_home / "channels.json", env={}) == ["feishu"]
+    tool_dir = tmp_path / "sec-tool"
+    pkg_file = tool_dir / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
+    pkg_file.parent.mkdir(parents=True)
+    (tool_dir / "uv-receipt.toml").write_text(
+        '[tool]\nrequirements = [{ name = "freehand-ai", directory = "/home/u/ray" }]\n',
+        encoding="utf-8",
+    )
+    assert cli.update_command(tool_dir, pkg_file, channels_path=sec_home / "channels.json") == [
+        "uv", "tool", "install", "--force", "--reinstall", "/home/u/ray[all]",
+    ]
+    res_sec_env = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=sec_home / "channels.json",
+        runner=fake_runner,
+        env={**base_env, "FREEHAND_ASSISTANT_HOME": str(sec_home)},
+    )
+    assert res_sec_env["verified_channels"] == ["feishu"]
+    assert "sec_from_secrets_env_never_forward" not in " ".join(cmds[-1])
+    assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
+
+    # *_env reference in channels.json without explicit enabled flag resolved via secrets.env.
+    sec_ref_home = tmp_path / "sec-ref-home"
+    sec_ref_home.mkdir()
+    (sec_ref_home / "secrets.env").write_text(
+        'MY_FS_ID="cli_ref_sec"\nMY_FS_SEC="sec_ref_never_forward"\n',
+        encoding="utf-8",
+    )
+    (sec_ref_home / "channels.json").write_text(
+        json.dumps({"adapters": {"feishu": {"app_id_env": "MY_FS_ID", "app_secret_env": "MY_FS_SEC"}}}),
+        encoding="utf-8",
+    )
+    assert gw_service.enabled_external_channels(sec_ref_home / "channels.json", env={}) == ["feishu"]
+
+    # Explicit enabled=false in channels.json overrides secrets.env.
+    (sec_home / "channels.json").write_text(
+        json.dumps({"adapters": {"feishu": {"enabled": False}}}),
+        encoding="utf-8",
+    )
+    assert gw_service.enabled_external_channels(sec_home / "channels.json", env={}) == []
+
+    # Quoted ticket/token scrubbing in inline health script and non-leaking ray-status fallback.
+    srv_q, url_q, _st_q = _run_status_server([
+        {"enabled": True, "adapters": [
+            {"platform": "local", "state": "connected"},
+            {"platform": "feishu", "state": "error",
+             "error": "failed {'ticket': 'secret_q_99', \"token\": \"tok_q_88\"}"},
+        ]},
+    ])
+    try:
+        (fh_home / "web.json").write_text(json.dumps({"url": url_q, "token": fake_tok}), encoding="utf-8")
+        check_cmd_q = gw_service._build_channel_health_cmd(sys_py, fh_home, ["feishu"], timeout_s=3)
+        proc_scrub = subprocess.run(check_cmd_q, capture_output=True, text=True, check=False)
+        assert proc_scrub.returncode == 1
+        assert "feishu=error" in proc_scrub.stderr
+        assert "secret_q_99" not in proc_scrub.stderr and "tok_q_88" not in proc_scrub.stderr
+        assert fake_tok not in proc_scrub.stderr and fake_tok not in proc_scrub.stdout
+    finally:
+        srv_q.shutdown()
+        srv_q.server_close()
+
+    fake_ray = tmp_path / "ray"
+    fake_ray.write_text(
+        "#!/bin/sh\n"
+        'printf "Daemon: running\\nGateway: active\\n  - local: connected\\n'
+        '  - feishu: error (token=secret_ray_err_77)\\n"\n',
+        encoding="utf-8",
+    )
+    fake_ray.chmod(0o755)
+    ray_cmd = gw_service._build_channel_health_cmd(
+        None, fh_home, ["feishu", "wecom"], timeout_s=2, ray_bin=str(fake_ray),
+    )
+    proc_ray = subprocess.run(ray_cmd, capture_output=True, text=True, check=False)
+    assert proc_ray.returncode == 1
+    assert "feishu=error" in proc_ray.stderr
+    assert "secret_ray_err_77" not in proc_ray.stderr and "secret_ray_err_77" not in proc_ray.stdout
+
     # 6. Unit-provided Environment= / EnvironmentFile= channel creds are detected by active-service
     #    discovery (without exposing secret values) and honored by run_systemd_safe_update().
     unit_env_file = tmp_path / "gateway.env"
