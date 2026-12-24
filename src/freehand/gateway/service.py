@@ -145,7 +145,6 @@ _SYSTEMD_UPDATE_INSTALLER_ENV_KEYS: tuple[str, ...] = (
     "UV_LINK_MODE",
     "UV_OFFLINE",
     "UV_SYSTEM_CERTS",
-    "UV_FIND_LINKS",
     "PIPX_HOME",
     "PIPX_BIN_DIR",
     "PIPX_MAN_DIR",
@@ -1988,7 +1987,7 @@ def _build_systemd_update_env(
 
     result: dict[str, str] = {}
     for key, val in safe_keys:
-        if val and not any(ch in val for ch in ("\r", "\n", "\x00")):
+        if val and not any(ch in val for ch in ("\r", "\n", "\x00")) and not re.search(r"://[^/\s]*@", val):
             result[key] = val
     return result
 

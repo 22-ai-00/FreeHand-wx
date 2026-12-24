@@ -390,6 +390,7 @@ def test_run_systemd_safe_update_same_cgroup_detached_and_env(tmp_path, monkeypa
         "PIPX_BIN_DIR": "/opt/custom-pipx/bin",
         "XDG_DATA_HOME": "/opt/custom-xdg/share",
         "UV_INDEX_URL": "https://user:pass@private.invalid/simple",
+        "UV_FIND_LINKS": "https://user:pass@wheels.invalid/simple",
         "OPENAI_API_KEY": "sk-secret-should-not-leak",
         "HTTPS_PROXY": "http://127.0.0.1:7890",
     }
@@ -423,6 +424,7 @@ def test_run_systemd_safe_update_same_cgroup_detached_and_env(tmp_path, monkeypa
     assert "PIPX_BIN_DIR=/opt/custom-pipx/bin" in joined_env
     assert "XDG_DATA_HOME=/opt/custom-xdg/share" in joined_env
     assert "UV_INDEX_URL" not in joined_env
+    assert "UV_FIND_LINKS" not in joined_env
     assert "XDG_RUNTIME_DIR=/run/user/1000" in joined_env
     assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" in joined_env
     assert "OPENAI_API_KEY" not in joined_env
