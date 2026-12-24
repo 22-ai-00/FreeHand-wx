@@ -1814,6 +1814,7 @@ def detect_active_systemd_services(
                 candidates.append((scanned_unit, cand_scope, "unit_file_scan"))
 
     active_services: list[dict[str, Any]] = []
+    manager_env_cache: dict[str, dict[str, str]] = {}
     for unit_name, cand_scope, source in candidates:
         sub_env = _build_systemd_env(cand_scope)
         ctl = _resolve_linux_binary("systemctl", sub_env, runner=runner)
@@ -1872,8 +1873,12 @@ def detect_active_systemd_services(
         has_gateway = not _exec_start_disables_gateway(props.get("ExecStart", ""))
         unit_channels: list[str] = []
         if has_gateway:
+            if cand_scope not in manager_env_cache:
+                manager_env_cache[cand_scope] = _read_systemd_manager_env(
+                    ctl, cand_scope, sub_env, runner=runner,
+                )
             unit_env, _indet = _collect_systemd_unit_env(props)
-            merged_env = {**sub_env, **unit_env}
+            merged_env = {**sub_env, **manager_env_cache[cand_scope], **unit_env}
             # Store only non-secret channel names on the service record.
             unit_channels = enabled_external_channels(env=merged_env)
 
@@ -2326,6 +2331,50 @@ def _resolve_secret_from_env(
     if match:
         return str(env_map.get(match.group(1), "")).strip()
     return raw
+
+
+def _parse_systemd_show_environment(text: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        val = value
+        if len(val) >= 3 and val.startswith("$'") and val.endswith("'"):
+            inner = val[2:-1]
+            try:
+                val = bytes(inner, "utf-8").decode("unicode_escape")
+            except (ValueError, UnicodeError):
+                val = inner
+        elif len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            try:
+                parts = shlex.split(val)
+                val = parts[0] if len(parts) == 1 else val[1:-1]
+            except ValueError:
+                val = val[1:-1]
+        parsed[key] = val
+    return parsed
+
+
+def _read_systemd_manager_env(
+    ctl: str,
+    scope: str,
+    sub_env: dict[str, str],
+    *,
+    runner: CommandRunner | None = None,
+) -> dict[str, str]:
+    prefix = [ctl] if scope == "system" else [ctl, "--user"]
+    try:
+        rc, out, _err = _invoke_runner(runner, [*prefix, "show-environment"], env=sub_env)
+    except Exception:  # noqa: BLE001
+        return {}
+    if rc != 0 or not out:
+        return {}
+    return _parse_systemd_show_environment(out)
 
 
 def enabled_external_channels(
@@ -2782,7 +2831,12 @@ def run_systemd_safe_update(
     expected_set: set[str] = set()
     gateway_services = [svc for svc in services if _service_has_gateway(svc)]
     if verify_channels and gateway_services:
-        expected_set.update(enabled_external_channels(channels_path=channels_path, env=sub_env))
+        lookup_env = sub_env
+        if runner is None:
+            manager_env = _read_systemd_manager_env(ctl, resolved_scope, sub_env, runner=None)
+            if manager_env:
+                lookup_env = {**sub_env, **manager_env}
+        expected_set.update(enabled_external_channels(channels_path=channels_path, env=lookup_env))
         for svc in gateway_services:
             raw_ch = svc.get("enabled_channels")
             if isinstance(raw_ch, (list, tuple, set)):
@@ -2796,7 +2850,7 @@ def run_systemd_safe_update(
                     "EnvironmentFiles": str(svc.get("environment_files") or ""),
                 }
                 unit_env, _indet = _collect_systemd_unit_env(unit_props)
-                merged_env = {**sub_env, **unit_env}
+                merged_env = {**lookup_env, **unit_env}
                 expected_set.update(enabled_external_channels(channels_path=channels_path, env=merged_env))
     expected_channels = sorted(p for p in expected_set if p in _KNOWN_GATEWAY_EXTERNAL_PLATFORMS)
     effective_channel_timeout_s = (

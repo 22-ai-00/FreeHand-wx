@@ -1594,3 +1594,119 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
             )
     finally:
         mp_no_checker.undo()
+
+
+def test_detect_active_systemd_services_reads_manager_show_environment(tmp_path):
+    import json
+
+    parsed = gw_service._parse_systemd_show_environment(
+        "PLAIN=hello\n"
+        "SINGLE='val one'\n"
+        'DOUBLE="val two"\n'
+        "ANSI=$'a\\'b\\\\c'\n"
+        "INVALID-KEY=skip\n"
+    )
+    assert parsed == {
+        "PLAIN": "hello",
+        "SINGLE": "val one",
+        "DOUBLE": "val two",
+        "ANSI": "a'b\\c",
+    }
+
+    fh_home = tmp_path / "fh-home"
+    fh_home.mkdir()
+    mgr_asst = tmp_path / "mgr-asst"
+    mgr_asst.mkdir()
+    (mgr_asst / "channels.json").write_text(
+        json.dumps({"adapters": {"feishu": {"enabled": False}}}),
+        encoding="utf-8",
+    )
+    unit_asst = tmp_path / "unit-asst"
+    unit_asst.mkdir()
+    (unit_asst / "channels.json").write_text(
+        json.dumps({"adapters": {"feishu": {"app_id_env": "FS_ID", "app_secret_env": "FS_SEC"}}}),
+        encoding="utf-8",
+    )
+    proc_root = tmp_path / "proc"
+    _write_cgroup(proc_root, "self", "0::/user.slice/user-1000.slice/session-1.scope\n")
+
+    show_env_calls: list[list[str]] = []
+    tg_secret = "tg_mgr_secret_never_expose"
+    fs_secret = "fs_mgr_secret_never_expose"
+
+    def fake_mgr_runner(cmd, env=None):
+        if "show-environment" in cmd:
+            show_env_calls.append(cmd)
+            return (
+                0,
+                f"TELEGRAM_BOT_TOKEN={tg_secret}\n"
+                f"FREEHAND_ASSISTANT_HOME={mgr_asst}\n"
+                "FS_ID=cli_from_mgr\n"
+                f"FS_SEC='{fs_secret}'\n",
+                "",
+            )
+        if "--user" in cmd and cmd[3] == "freehand-gateway.service":
+            return (
+                0,
+                _show_output(
+                    active_state="active",
+                    main_pid=701,
+                    env=f"FREEHAND_HOME={fh_home} FREEHAND_ASSISTANT_HOME={unit_asst}",
+                ),
+                "",
+            )
+        if "--user" in cmd and cmd[3] == "freehand-daemon.service":
+            return (
+                0,
+                _show_output(
+                    active_state="active",
+                    main_pid=702,
+                    env=f"FREEHAND_HOME={fh_home} FREEHAND_ASSISTANT_HOME={unit_asst}",
+                ),
+                "",
+            )
+        return 0, "LoadState=not-found\n", ""
+
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setenv("FREEHAND_HOME", str(fh_home))
+        mp.setenv("FREEHAND_ASSISTANT_HOME", str(unit_asst))
+        mp.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+        mp.delenv("FS_ID", raising=False)
+        mp.delenv("FS_SEC", raising=False)
+        discovered = gw_service.detect_active_systemd_services(
+            runner=fake_mgr_runner,
+            proc_root=proc_root,
+            platform="linux",
+            unit_dirs={"user": [], "system": []},
+        )
+    finally:
+        mp.undo()
+
+    # Queried exactly once for the user scope across both active gateway-capable units.
+    assert len(show_env_calls) == 1
+    by_unit = {svc["unit"]: svc for svc in discovered}
+    # Unit Environment= overrides show-environment's mgr_asst (which disables feishu),
+    # while FS_ID/FS_SEC/TELEGRAM_BOT_TOKEN still come from show-environment.
+    assert by_unit["freehand-gateway.service"]["enabled_channels"] == ["feishu", "telegram"]
+    assert by_unit["freehand-daemon.service"]["enabled_channels"] == ["feishu", "telegram"]
+    dumped = json.dumps(discovered)
+    assert tg_secret not in dumped and fs_secret not in dumped
+
+    cmds: list[list[str]] = []
+    res = gw_service.run_systemd_safe_update(
+        [by_unit["freehand-gateway.service"]],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=tmp_path / "missing-channels.json",
+        runner=lambda cmd, env=None: (cmds.append(cmd) or (0, "ok", "")),
+        env={
+            "HOME": str(tmp_path),
+            "PATH": f"{Path(sys.prefix) / 'bin'}:/usr/bin:/bin",
+            "FREEHAND_HOME": str(fh_home),
+            "FREEHAND_ASSISTANT_HOME": str(mgr_asst),
+        },
+    )
+    assert res["verified_channels"] == ["feishu", "telegram"]
+    joined_cmd = " ".join(cmds[-1])
+    assert tg_secret not in joined_cmd and fs_secret not in joined_cmd
+    assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
