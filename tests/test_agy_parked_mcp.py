@@ -581,3 +581,33 @@ for line in sys.stdin:
     monkeypatch.delenv("HERMES_COPILOT_ACP_COMMAND")
     monkeypatch.setenv("COPILOT_CLI_PATH", good)
     assert sub_bridge.resolve_copilot_acp_command()[0] == good
+
+
+def test_render_parked_messages_preserves_head_and_latest_tail_under_byte_budget() -> None:
+    """Regression test: large transcripts must never drop the latest user turn at the tail."""
+    msgs = [{"role": "system", "content": "You are Ray."}]
+    for i in range(60):
+        msgs.append({"role": "user", "content": f"old turn {i} " + ("x" * 4000)})
+    msgs.append({"role": "user", "content": "LATEST_USER_MESSAGE_MUST_SURVIVE"})
+
+    rendered = sub_bridge._render_parked_messages(
+        msgs,
+        directive="DIRECTIVE_HEADER",
+        max_bytes=36_000,
+    )
+    assert len(rendered.encode("utf-8")) <= 36_500
+    assert "DIRECTIVE_HEADER" in rendered
+    assert "You are Ray." in rendered
+    assert "LATEST_USER_MESSAGE_MUST_SURVIVE" in rendered
+    assert "earlier turns omitted" in rendered
+
+
+def test_render_parked_messages_small_payload_unchanged() -> None:
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+    ]
+    rendered = sub_bridge._render_parked_messages(msgs, directive="DIR", max_bytes=36_000)
+    assert "DIR" in rendered
+    assert "hello" in rendered
+    assert "earlier turns omitted" not in rendered

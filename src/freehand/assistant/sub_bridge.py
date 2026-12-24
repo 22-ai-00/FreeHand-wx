@@ -1644,14 +1644,83 @@ def _render_parked_directive(tools: list[dict[str, Any]]) -> str:
     return "Reply directly to the conversation below. Do not enter plan mode or invoke built-in host tools."
 
 
-def _render_parked_messages(messages: list[dict[str, Any]], *, directive: str = "") -> str:
+_PARKED_PROMPT_MAX_BYTES = 36_000
+
+
+def _utf8_len(s: str) -> int:
+    return len(s.encode("utf-8"))
+
+
+def _clip_utf8_tail(s: str, budget: int) -> str:
+    """Keep the tail of s within budget UTF-8 bytes (preserving the latest content)."""
+    if budget <= 0 or _utf8_len(s) <= budget:
+        return s
+    b = s.encode("utf-8")
+    clipped = b[-budget:].decode("utf-8", errors="ignore")
+    return "[... trimmed ...]\n" + clipped
+
+
+def _render_parked_messages(
+    messages: list[dict[str, Any]],
+    *,
+    directive: str = "",
+    max_bytes: int = _PARKED_PROMPT_MAX_BYTES,
+) -> str:
+    rendered = [_render_message(m) for m in messages if isinstance(m, dict)]
     parts: list[str] = []
     if directive:
         parts.append(directive)
-    body = "\n\n".join(_render_message(m)[1] for m in messages if isinstance(m, dict))
+    body = "\n\n".join(text for _, text in rendered)
     if body:
         parts.append(body)
-    return "\n\n---\n\n".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
+    full = "\n\n---\n\n".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
+    if max_bytes <= 0 or _utf8_len(full) <= max_bytes:
+        return full
+
+    # Preserve directive + leading system messages, drop oldest middle turns,
+    # and ALWAYS preserve the latest tail messages so agy never tail-truncates the newest user turn.
+    sys_texts: list[str] = []
+    conv_texts: list[str] = []
+    in_head = True
+    for role, text in rendered:
+        if in_head and role == "system":
+            sys_texts.append(text)
+        else:
+            in_head = False
+            conv_texts.append(text)
+
+    head_parts: list[str] = []
+    if directive:
+        head_parts.append(directive)
+    if sys_texts:
+        head_parts.append("\n\n".join(sys_texts))
+    head = "\n\n---\n\n".join(head_parts)
+    marker = "\n\n[... earlier turns omitted to fit ACP prompt byte limit ...]\n\n"
+    sep = "\n\n---\n\n" if head else ""
+
+    budget = max_bytes - _utf8_len(head) - _utf8_len(sep) - _utf8_len(marker)
+    if budget < 4000:
+        # Reserve at least 4KB for the latest tail even if system prompt is huge.
+        head = _clip_utf8_tail(head, max(0, max_bytes - 4000 - _utf8_len(sep) - _utf8_len(marker)))
+        budget = max_bytes - _utf8_len(head) - _utf8_len(sep) - _utf8_len(marker)
+
+    kept_tail: list[str] = []
+    used = 0
+    for idx in range(len(conv_texts) - 1, -1, -1):
+        t = conv_texts[idx]
+        t_bytes = _utf8_len(t) + (2 if kept_tail else 0)
+        if used + t_bytes <= budget:
+            kept_tail.append(t)
+            used += t_bytes
+        else:
+            if not kept_tail:
+                kept_tail.append(_clip_utf8_tail(t, max(512, budget)))
+            break
+
+    kept_tail.reverse()
+    omitted = len(conv_texts) - len(kept_tail)
+    tail_body = (marker if omitted > 0 else "") + "\n\n".join(kept_tail)
+    return f"{head}{sep}{tail_body}" if head else tail_body
 
 
 class AgyACPSession:
