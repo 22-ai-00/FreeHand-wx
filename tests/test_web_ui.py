@@ -64,6 +64,34 @@ def test_preview_is_readonly_capped_authenticated_and_root_restricted(client):
     assert client.request(prefix + "image.png")[1]["kind"] == "image"
 
 
+def test_table_selection_tolerates_drag_past_first_letter_but_allows_crossing_columns(page):
+    table = "| Sender | Summary |\n| --- | --- |\n| Microsoft Teams | Example " + "message " * 40 + "|"
+    page.eval(f"log.replaceChildren(sayNode({json.dumps(table)}))")
+    left, right, y, sender, lines = page.eval("""(async () => {
+      await document.fonts.ready;
+      const [from, summary] = log.querySelectorAll('td');
+      const range = document.createRange();
+      range.setStart(summary.firstChild, 0);
+      range.setEnd(summary.firstChild, 'Example'.length);
+      const word = range.getBoundingClientRect();
+      range.selectNodeContents(from);
+      const rects = range.getClientRects();
+      return [word.left, word.right, word.y + word.height / 2, rects[0].left, rects.length];
+    })()""")
+    assert lines == 2
+
+    def pointer(kind, x):
+        page.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left",
+                                               "buttons": int(kind != "mouseReleased"), "clickCount": 1})
+
+    pointer("mousePressed", right)
+    pointer("mouseMoved", left - 4)
+    assert page.eval("getSelection().toString()") == "Example"
+    pointer("mouseMoved", sender + 1)
+    pointer("mouseReleased", sender + 1)
+    assert page.eval("getSelection().toString()").split() == ["Microsoft", "Teams", "Example"]
+
+
 def test_code_toolbar_preserves_wrap_focus_scroll_selection_and_original_copy(page):
     source = "```python\n" + "print('hello') " * 100 + "\n```\n\n```text\nsecond\n```"
     page.eval(f"log.replaceChildren(sayNode({json.dumps(source)})); window.source = {json.dumps(source)}")

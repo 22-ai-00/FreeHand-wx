@@ -259,13 +259,10 @@ class ScreenLog:
             frags = self._parse(line)
             if query:
                 text = "".join(t for _, t in frags).lower()
-                at = text.find(query)
-                while at >= 0:
-                    start = get_cwidth(text[:at])
-                    current = found == (n, start)
-                    frags = highlight(frags, start, start + get_cwidth(query),
-                                      " class:search.current" if current else " class:search")
-                    at = text.find(query, at + len(query))
+                starts = match_cells(text, query)
+                if starts:
+                    current = found[1] if found and found[0] == n else None
+                    frags = highlight_matches(frags, starts, get_cwidth(query), current)
             if sel and sel[0][0] <= n <= sel[1][0]:
                 lo, hi = self._bounds(n)
                 frags = highlight(frags, max(sel[0][1] if n == sel[0][0] else 0, lo),
@@ -302,10 +299,7 @@ class ScreenLog:
             if q:
                 for n in range(self._count()):
                     text = self.plain(n).lower()
-                    at = text.find(q)
-                    while at >= 0:
-                        hits.append((n, get_cwidth(text[:at])))
-                        at = text.find(q, at + len(q))
+                    hits.extend((n, start) for start in match_cells(text, q))
             if not hits:
                 self.found = None
                 self.on_change()
@@ -449,6 +443,39 @@ def cells(text: str, start: int, end: int) -> str:
             out.append(ch)
         col += get_cwidth(ch)
     return "".join(out)
+
+
+def match_cells(text: str, query: str) -> list[int]:
+    """Cell offsets of non-overlapping matches in lowercased text. Measure each gap just once."""
+    starts = []
+    at = text.find(query)
+    if at < 0 or not query:
+        return starts
+    width = get_cwidth(query)
+    pos = col = 0
+    while at >= 0:
+        col += get_cwidth(text[pos:at])
+        starts.append(col)
+        col += width
+        pos = at + len(query)
+        at = text.find(query, pos)
+    return starts
+
+
+def highlight_matches(frags: Fragments, starts: list[int], width: int, current: int | None) -> Fragments:
+    """Walk the styled line once, advancing through matches in display order."""
+    out: Fragments = []
+    col = i = 0
+    for style, text in frags:
+        for ch in text:
+            while i < len(starts) and col >= starts[i] + width:
+                i += 1
+            mark = ""
+            if i < len(starts) and col >= starts[i]:
+                mark = " class:search.current" if starts[i] == current else " class:search"
+            out.append((style + mark, ch))
+            col += get_cwidth(ch)
+    return out
 
 
 def highlight(frags: Fragments, start: int, end: int, mark: str = " reverse") -> Fragments:
@@ -772,6 +799,9 @@ class InputArea:
         self.host, self.commands, self.files, self.needs_arg = host, commands, files, needs_arg
         self.skills: list[str] = []            # "/name" of each skill, offered in the middle of a message
         self.buffer = InputBuffer(history=history, multiline=True, on_text_changed=lambda _: self._text_changed())
+        self.answer = Buffer(multiline=False)
+        self.question: dict[str, Any] | None = None
+        self.answers: list[str] = []
         self.find = Buffer(multiline=False, on_text_changed=lambda _: self._find_changed())   # Ctrl-F's query
         self.finding: str | None = None        # Ctrl-F: "typing" the query, or "moving" between its matches
         self.found = (0, 0)                    # (which match, how many)
@@ -1013,6 +1043,33 @@ class InputArea:
         return None
 
     # ---- keys -------------------------------------------------------------------------------------------------- #
+    def _pending_questions(self) -> list[dict[str, Any]]:
+        box = getattr(self.host, "questions", None)
+        return box.snapshot() if box else []
+
+    def _close_question(self) -> None:
+        self.question = None
+        self.app.layout.focus(self.buffer)
+
+    def _question_text(self) -> Fragments:
+        pending = self._pending_questions()
+        if not pending:
+            return []
+        request = self.question or pending[0]
+        index = len(self.answers) if self.question else 0
+        questions = request["questions"]
+        q = questions[index]
+        number = f" {index + 1}/{len(questions)}" if len(questions) > 1 else ""
+        heading = "Waiting for your answer" if request["wait"] else "Question for you"
+        out = [("class:accent.bold", f" ◆ {heading}{number}  "), ("", q["title"])]
+        if not self.question:
+            return out + [("class:dim", "   F2 to answer")]
+        for text in q.get("options", []):
+            active = self.answer.text == text
+            out.append(("class:accent" if active else "class:dim", ("\n   ● " if active else "\n   ○ ") + text))
+        hint = "↑↓ select or type" if q.get("options") else "Type your answer"
+        return out + [("class:dim", f"\n   {hint} · Enter confirm · F3 skip request · Esc back")]
+
     def _bindings(self) -> KeyBindings:
         kb = KeyBindings()
         menu = Condition(self.menu_visible)
@@ -1020,7 +1077,49 @@ class InputArea:
         finding = Condition(lambda: self.finding is not None)
         moving = Condition(lambda: self.finding == "moving")
         helping = Condition(lambda: self.help)
-        typing = ~finding                                   # the message input has the keys
+        answering = Condition(lambda: self.question is not None)
+        typing = ~finding & ~answering
+
+        @kb.add("f2", filter=typing)
+        def _(event: Any) -> None:
+            requests = self._pending_questions()
+            if requests:
+                self.question = requests[0]
+                self.answers = []
+                self.answer.reset()
+                self.app.layout.focus(self.answer)
+
+        @kb.add("escape", filter=answering, eager=True)
+        @kb.add("f2", filter=answering)
+        def _(event: Any) -> None:
+            self._close_question()
+
+        @kb.add("up", filter=answering)
+        @kb.add("down", filter=answering)
+        def _(event: Any) -> None:
+            choices = self.question["questions"][len(self.answers)].get("options", [])
+            if choices:
+                step = 1 if event.key_sequence[0].key == Keys.Down else -1
+                pos = choices.index(self.answer.text) if self.answer.text in choices else (-1 if step == 1 else 0)
+                text = choices[(pos + step) % len(choices)]
+                self.answer.document = Document(text, len(text))
+
+        @kb.add("enter", filter=answering)
+        @kb.add("f3", filter=answering)
+        def _(event: Any) -> None:
+            skip = event.key_sequence[0].key == Keys.F3
+            if not skip:
+                if not self.answer.text.strip():
+                    return
+                self.answers.append(self.answer.text.strip())
+                self.answer.reset()
+                if len(self.answers) < len(self.question["questions"]):
+                    return
+            try:
+                self.host.questions.answer(self.question["id"], None if skip else self.answers)
+            except ValueError as exc:
+                self.flash(str(exc))
+            self._close_question()
         operator = create_operator_decorator(kb)
 
         def token_operator(action: str, registered: bool) -> None:
@@ -1180,7 +1279,9 @@ class InputArea:
 
         @kb.add("c-c")
         def _(event: Any) -> None:
-            if self.finding:
+            if self.question:
+                self._close_question()
+            elif self.finding:
                 self.end_find()
             elif self.host.busy:
                 self.host.interrupt()
@@ -1263,7 +1364,7 @@ class InputArea:
                 self.log.to_mark(1)
 
         # ---- Ctrl-F -------------------------------------------------------------------------------------------- #
-        @kb.add("c-f", filter=~finding)
+        @kb.add("c-f", filter=typing)
         def _(event: Any) -> None:
             self.start_find()
 
@@ -1289,6 +1390,9 @@ class InputArea:
 
         @kb.add(Keys.BracketedPaste)
         def _(event: Any) -> None:
+            if self.question:
+                self.answer.insert_text(event.data.replace("\n", " "))
+                return
             if self.finding:
                 self.find.insert_text(event.data.replace("\n", " "))
                 return
@@ -1319,15 +1423,21 @@ class InputArea:
                                   get_line_prefix=lambda line, wrap: [("class:accent.bold", "⌕ "),
                                                                       ("class:dim", "search: ")])
         finding = Condition(lambda: self.finding is not None)
+        answering = Condition(lambda: self.question is not None)
+        answer = Window(BufferControl(buffer=self.answer), height=1,
+                        get_line_prefix=lambda line, wrap: [("class:accent.bold", " › ")])
         rule = lambda: "class:rule.shell" if self.shell_mode() else "class:rule"     # noqa: E731
         return HSplit([
             Window(FormattedTextControl(lambda: [("class:rule", " ┆")] if self.host.busy else []), height=1),
             ConditionalContainer(HSplit([Window(FormattedTextControl(self.host.activity), dont_extend_height=True,
                                                 wrap_lines=False),
                                          Window(height=1)]), filter=busy & ~staging),
+            ConditionalContainer(Window(FormattedTextControl(self._question_text), dont_extend_height=True,
+                                        wrap_lines=True), filter=Condition(lambda: bool(self._pending_questions()))),
             ConditionalContainer(Window(FormattedTextControl(self._stage), height=meter.STAGE_ROWS), filter=staging),
             Window(char="─", height=1, style=rule),
-            ConditionalContainer(self.input_window, filter=~finding),
+            ConditionalContainer(self.input_window, filter=~finding & ~answering),
+            ConditionalContainer(answer, filter=answering),
             ConditionalContainer(self.find_window, filter=finding),
             Window(char="─", height=1, style=rule),
             ConditionalContainer(Window(FormattedTextControl(self._menu), dont_extend_height=True),
@@ -1401,6 +1511,8 @@ class InputArea:
         return out
 
     def _hints(self) -> Fragments:
+        if self.question:
+            return [("class:dim", "enter confirms answer")]
         if self.finding:
             which, count = self.found
             got = (f"{which} of {count}" if count else "no match") if self.find.text else "type to search"

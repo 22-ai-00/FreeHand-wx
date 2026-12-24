@@ -49,6 +49,77 @@ def test_file_index_outside_git_skips_hidden_and_dependency_dirs(tmp_path):
     assert inputs.FileIndex(tmp_path).list() == ["notes.md"]
 
 
+def test_project_file_index_refreshes_when_additional_folders_change(tmp_path):
+    workspace, reference = tmp_path / "workspace", tmp_path / "reference folder"
+    workspace.mkdir()
+    reference.mkdir()
+    (workspace / "notes.md").write_text("")
+    (reference / "notes.md").write_text("")
+    (reference / "examples").mkdir()
+    (reference / "examples" / "sample.py").write_text("")
+    (reference / ".hidden").mkdir()
+    (reference / ".hidden" / "secret.py").write_text("")
+    index = inputs.FileIndex(workspace, project=workspace)
+    assert index.list() == ["notes.md"]
+    assert session.set_additional_directory(workspace, workspace, "../reference folder") == [reference.resolve()]
+    assert session.set_additional_directory(workspace, workspace, str(reference)) == [reference.resolve()]
+    assert set(index.matches("notes")) == {"notes.md", (reference / "notes.md").as_posix()}
+    assert (reference / "examples").as_posix() + "/" in index.matches("examples")
+    assert index.matches("secret.py") == []
+    assert not any(p == tmp_path.as_posix() + "/" for p in index.dirs)
+    assert inputs.FileIndex(reference, project=reference).matches("notes") == ["notes.md"]
+    session.set_additional_directory(workspace, workspace, str(reference / "examples"))
+    assert index.list().count((reference / "examples" / "sample.py").as_posix()) == 1
+    session.set_additional_directory(workspace, workspace, str(reference / "examples"), remove=True)
+    reference.rename(reference.with_name("moved"))
+    assert index.list() == ["notes.md"]
+    assert session.set_additional_directory(workspace, workspace, str(reference), remove=True) == []
+    assert index.list() == ["notes.md"]
+
+
+def test_removing_a_replaced_directory_keeps_the_links_registered_target(tmp_path):
+    workspace, first, second = (tmp_path / name for name in ("workspace", "first", "second"))
+    for path in (workspace, first, second):
+        path.mkdir()
+    for path in (first, second):
+        session.set_additional_directory(workspace, workspace, str(path))
+    first.rmdir()
+    try:
+        first.symlink_to(second, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create directory symlinks: {exc}")
+    # Removing a stale entry must not also remove the folder it now points to.
+    assert session.set_additional_directory(workspace, workspace, "../first", remove=True) == [second.resolve()]
+    assert session.additional_directories(workspace) == [second.resolve()]
+
+
+def test_terminal_add_dir_and_remove_dir_update_file_completion(tmp_path):
+    workspace, reference = tmp_path / "workspace", tmp_path / "reference"
+    workspace.mkdir()
+    reference.mkdir()
+    (reference / "extra.txt").write_text("")
+    srv = FakeResponses([])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(workspace, interactive=True), workspace)
+        try:
+            assert drv.app.prompt._suggest("@extra") == []
+            drv.send("/add-dir ../reference\r")
+            wait_until(lambda: session.additional_directories(workspace) == [reference.resolve()], what="added folder")
+            drv.wait_idle()
+            assert drv.app.prompt._suggest("@extra")[0][1] == (reference / "extra.txt").as_posix()
+            assert drv.app.cwd == workspace
+            drv.send("/remove-dir ../reference\r")
+            wait_until(lambda: not session.additional_directories(workspace), what="removed folder")
+            drv.wait_idle()
+            assert drv.app.prompt._suggest("@extra") == []
+        finally:
+            drv.quit()
+        assert not srv.requests
+    finally:
+        srv.close()
+
+
 def test_images_named_in_a_message_are_found_however_they_are_written(tmp_path):
     (tmp_path / "Screen Shot.png").write_bytes(PNG)
     (tmp_path / "pics").mkdir()

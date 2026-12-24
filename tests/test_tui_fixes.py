@@ -682,6 +682,30 @@ def test_vim_keys_in_the_input(tmp_path):
         srv.close()
 
 
+def test_search_measures_dense_matches_in_one_pass(monkeypatch):
+    from freehand import tui
+
+    log = tui.ScreenLog()
+    text = "界aA" * 100
+    log.lines = [text, ""]
+    log.view(10)
+    measured = 0
+    original = tui.get_cwidth
+
+    def measure(s):
+        nonlocal measured
+        measured += len(s)
+        return original(s)
+
+    monkeypatch.setattr(tui, "get_cwidth", measure)
+    assert log.search("a") == (200, 200)
+    line = log.view(10)[0]
+    assert log.found == (0, 399)
+    assert "".join(ch for style, ch in line if "class:search.current" in style) == "A"
+    assert "".join(ch for style, ch in line if "class:search" in style) == "aA" * 100
+    assert measured < 6 * len(text)
+
+
 def test_search_marks_the_matches_and_moves_between_them():
     r, log, _ = screen(height=10)
     for i in range(30):

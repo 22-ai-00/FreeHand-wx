@@ -40,7 +40,7 @@ list back at any time.
 |---|---|---|
 | OpenAI Responses (default) | none | `freehand login` (ChatGPT plan), `freehand login openai` or `OPENAI_API_KEY` |
 | Anthropic Messages | `--provider anthropic` | `freehand login anthropic` or `ANTHROPIC_API_KEY` |
-| OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
+| OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
 
 Claude subscriptions cannot be used; Claude models need an API key.
 
@@ -66,6 +66,7 @@ input and a footer with the model, context use and cost.
 | Enter | send; while the model works, the message is delivered at its next step |
 | ↑, ↓ | go through what you sent; past the newest, back to what you were typing |
 | ↑ on an empty input, while the model works | take back the last queued message before the model reads it |
+| F2 | answer a pending question without losing your draft; ↑/↓ select or type, Enter confirms, F3 skips, Esc returns |
 | Ctrl-R | search what you sent (also while the model works); the pick goes in the input |
 | Ctrl-F | find words in the conversation: Enter or `n` older, `N` newer, Esc closes |
 | Alt-↑, Alt-↓ (Ctrl-↑, Ctrl-↓) | go to your previous or next message in the conversation |
@@ -95,6 +96,8 @@ sharing.
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/skills` | the skills this folder's sessions are told about |
+| `/add-dir` | add a folder to this project's `@` file completion (optional path argument) |
+| `/remove-dir` | remove an additional folder from this project's `@` file completion (optional path argument) |
 | `/diff` | what the files changed since your last message (`/diff all`: the whole session; `/diff PATH` for one) |
 | `/undo` | restore the files to before one of your messages, one turn at a time |
 | `/copy` | copy the model's last reply as Markdown; `/copy N` the Nth from the end, `/copy code` a code block |
@@ -108,6 +111,11 @@ sharing.
 | `/login` | continue with ChatGPT or paste an API key (typed unseen) |
 | `/logout` | remove the ChatGPT sign-in or a saved key; asks which when there are several |
 | `/help`, `/quit` (or `/exit`) | commands by group and the keys; leave |
+
+Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts
+absolute paths for their files. Other projects have their own lists; the working directory and file preview and
+undo boundaries stay the same. In web and desktop, the project picker's **Additional folders…** menu also manages
+these folders.
 
 With `auto`, supported terminals notify Freehand when their appearance changes. Other terminals are detected at
 startup; run `/theme auto` again to request a fresh background reading. Explicit `light` and `dark` selections stay
@@ -381,6 +389,18 @@ a thought, a tool call) and continues in a new response that has your message, s
 first finishing what it was doing. A response that ends in a command is not continued by the service; your message
 then goes with the command's output, as before. `"mid_turn_steering": false` in `config.json` turns this off,
 `true` turns it on for a gateway that supports it; headless runs never use it.
+
+### Questions from the model
+
+In the terminal, browser and desktop app the model can call `request_user_input` with up to three questions.
+By default the tool returns immediately so independent work can continue. Answer above the message input, or
+press F2 in the terminal. Choose an option or type your own answer. The reply goes to the model like a steering
+message, or starts a new turn if it has already finished. With `wait: true` the tool instead waits for your answer
+or an explicit skip. A regular message never counts as an answer. No option is selected on your behalf.
+
+Pending questions survive switching conversations or reloading the browser while the same service is running.
+Stopping the turn dismisses them. Questions are not permission checks: commands still run without approval.
+Headless runs and ACP clients do not receive this tool.
 
 ### Local images in an edited transcript
 

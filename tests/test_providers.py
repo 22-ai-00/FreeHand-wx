@@ -837,3 +837,37 @@ def test_a_tool_result_that_is_already_a_string_goes_out_unchanged():
     agent = SimpleNamespace(cfg={"api_base": "https://gateway.example/v1", "model": "m", "send_reasoning": "auto"},
                             prompt="sys", items=items, tools=[])
     assert [m for m in chat.body(agent)["messages"] if m["role"] == "tool"] == items
+
+
+def test_responses_digest_preserves_nonempty_message_phase():
+    resp = {"output": [
+        {"type": "message", "role": "assistant", "id": "rs_1", "phase": "commentary",
+         "content": [{"type": "output_text", "text": "Working on it."}]},
+        {"type": "message", "role": "assistant", "id": "msg_2", "phase": "final_answer",
+         "content": [{"type": "output_text", "text": "Done."}]},
+        {"type": "message", "role": "assistant", "id": "msg_3", "phase": None,
+         "content": [{"type": "output_text", "text": "Plain."}]},
+        {"type": "message", "role": "assistant", "id": "msg_4", "phase": "",
+         "content": [{"type": "output_text", "text": "Empty."}]},
+    ]}
+    kept, calls, text = providers.Responses().digest(resp)
+    assert calls == [] and text == "Working on it.Done.Plain.Empty."
+    assert [m.get("phase") for m in kept] == ["commentary", "final_answer", None, None]
+    assert "phase" not in kept[2] and "phase" not in kept[3]
+
+
+def test_responses_replays_assistant_message_phase_without_id(tmp_path):
+    from fakes import FakeResponses, call, say
+
+    commentary = {"type": "message", "id": "rs_commentary_1", "role": "assistant", "status": "completed",
+                  "phase": "commentary", "content": [{"type": "output_text", "text": "Checking files."}]}
+    srv = FakeResponses([[commentary, call("bash", 1, command="true")], [say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    replayed = [m for m in srv.requests[1]["input"] if m.get("type") == "message" and m.get("role") == "assistant"]
+    assert len(replayed) == 1
+    assert replayed[0]["phase"] == "commentary"
+    assert "id" not in replayed[0]

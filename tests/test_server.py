@@ -613,6 +613,34 @@ def test_mcp_servers_are_added_asked_and_removed_from_the_page(tmp_path, client)
     assert [m["name"] for m in shown["mcp"]] == ["docs"]
 
 
+def test_additional_directories_are_scoped_to_the_project_and_used_for_file_mentions(project, tmp_path):
+    cwd = project.hub.cwd
+    reference, other, worktree = (tmp_path / name for name in ("reference folder", "other", "worktree"))
+    for path in (reference, other, worktree):
+        path.mkdir()
+    (cwd / "notes.md").write_text("")
+    (reference / "notes.md").write_text("")
+    (worktree / "tree.md").write_text("")
+    endpoint = "/api/additional-directories"
+    assert project.request("/api/files?q=notes")[1]["files"] == ["notes.md"]
+    assert project.request(endpoint, {"path": "missing"})[0] == 400
+    assert project.request(endpoint, {"path": "notes.md"})[0] == 400
+    assert project.request(endpoint, {"path": "."})[0] == 400
+    assert project.request(endpoint, {"path": "../reference folder"}) == (200, {"directories": [str(reference)]})
+    assert project.request(endpoint) == (200, {"directories": [str(reference)]})
+    assert project.request(endpoint, {"path": str(reference)})[1]["directories"] == [str(reference)]
+    expected = ["notes.md", (reference / "notes.md").as_posix()]
+    assert project.request("/api/files?q=notes")[1]["files"] == expected
+    assert project.request(f"/api/files?cwd={urllib.parse.quote(str(other))}&q=notes")[1]["files"] == []
+    assert project.request(endpoint, {"project": None, "path": str(reference)})[0] == 400
+    d = session.create(worktree, interactive=True, web=True, worktree={"project": cwd, "branch": "test"})
+    assert project.request(f"/api/files?session={d.name}&q=notes")[1]["files"] == [expected[1]]
+    assert project.request(f"/api/files?session={d.name}&q=tree")[1]["files"] == ["tree.md"]
+    assert project.request(endpoint, {"session": d.name, "path": str(reference), "remove": True}) == (
+        200, {"directories": []})
+    assert project.request("/api/files?q=notes")[1]["files"] == ["notes.md"]
+
+
 def test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention(project):
     cwd = project.hub.cwd
     (cwd / "src").mkdir()
@@ -884,21 +912,45 @@ def test_a_session_is_listed_from_its_first_message_and_projects_keep_the_order_
 
 
 def test_a_new_session_is_listed_at_once_even_while_its_first_snapshot_is_slow(tmp_path, client, monkeypatch):
-    import time as _time
-    from freehand import snapshots
-    real = snapshots.Snapshots.checkpoint
-    monkeypatch.setattr(snapshots.Snapshots, "checkpoint", lambda self, label: (_time.sleep(1.5), real(self, label))[1])
-    srv = FakeResponses([[say("ok")]])
+    started, release = threading.Event(), threading.Event()
+
+    # A text reply can finish before the checkpoint, at which point the turn no longer has a start time.
+    def reply(_body):
+        release.wait(10)
+        return [say("ok")]
+
+    srv = FakeResponses([reply])
     try:
         session.save_setting("api_base", srv.url)
         session.set_trust(tmp_path, True)
         sid = client.request("/api/sessions", {"cwd": str(tmp_path)})[1]["id"]
-        client.request(f"/api/sessions/{sid}/message", {"text": "a big folder"})
-        projects = client.request("/api/state")[1]["projects"]
-        assert projects[0]["path"] == str(tmp_path.resolve()) and [s["id"] for s in projects[0]["sessions"]] == [sid]
-        since = client.request(f"/api/sessions/{sid}")[1]["state"]["since"]
-        assert since and abs(since - __import__("time").time()) < 10          # a page opened now times the whole turn
-        wait_until(lambda: not client.request(f"/api/sessions/{sid}")[1]["state"]["busy"], what="the turn")
+        controller = client.hub.controller(sid)
+        checkpoint = controller.snaps.checkpoint
+
+        def slow(label):
+            started.set()
+            release.wait(10)
+            return checkpoint(label)
+
+        monkeypatch.setattr(controller.snaps, "checkpoint", slow)
+        at = f"/api/sessions/{sid}"
+        before = time.time()
+        assert client.request(at + "/message", {"text": "a big folder"}) == (200, {"result": "started"})
+        sent = time.time()
+        try:
+            wait_until(lambda: started.is_set() and srv.requests, timeout=5, what="the checkpoint and model call")
+            project = client.request("/api/state")[1]["projects"][0]
+            assert project["path"] == str(tmp_path.resolve())
+            assert [s["id"] for s in project["sessions"]] == [sid]
+            state = client.request(at)[1]["state"]
+            assert state["busy"] and before <= state["since"] <= sent
+            assert not controller._last_snap.is_set()
+        finally:
+            release.set()
+            controller.worker.join(5)
+            if controller._last_snap is not None:
+                assert controller._last_snap.wait(5)
+        assert not client.request(at)[1]["state"]["busy"]
     finally:
         srv.close()
 

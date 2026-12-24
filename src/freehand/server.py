@@ -76,7 +76,7 @@ MAX_LISTED = 60                                   # projects in the sidebar, and
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
-                 "skills", "login", "settings", "help", "pin", "archive")
+                 "skills", "login", "settings", "help", "pin", "archive", "add-dir", "remove-dir")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
             "next_question": (None, False, True)}
@@ -355,15 +355,27 @@ class Hub:
     def _bridge_info(self) -> tuple[str, str]:
         return (f"{self.url}/api/bridge/v1", self.bridge_token) if self.url else ("", "")
 
+    def file_search_location(self, data: dict[str, Any]) -> tuple[Path | None, Path | None]:
+        """A worktree searches its own files but shares the extra folders selected for its project."""
+        sid = data.get("session")
+        if sid:
+            c = self.controller(str(sid))
+            project = session.project_path(session.info(c.dir))
+            return c.cwd, Path(project) if project else None
+        cwd = self.location(data)
+        return cwd, cwd
+
     def controller(self, sid: str) -> Controller:
         with self.lock:
             if sid not in self.controllers:
                 d = session.sessions_dir() / sid
                 if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
+                info = session.info(d)
                 self.controllers[sid] = Controller(
                     d,
-                    Path(session.info(d).get("cwd") or self.cwd),
+                    Path(info.get("cwd") or self.cwd),
+                    user_input=not bool(info.get("assistant_worker")),
                     fallback_state=self.fallback_state,
                     provider_store=self.providers,
                     bridge_info_fn=self._bridge_info,
@@ -426,6 +438,7 @@ class Hub:
                 "project": Path(folder).name if folder else "No project",
                 "branch": (s.get("worktree") or {}).get("branch") or "",
                 "calls": s.get("turns", 0), "busy": bool(c and (c.busy or c.elsewhere)),
+                "question_count": sum(len(q["questions"]) for q in c.questions.snapshot()) if c else 0,
                 "pinned": bool(s.get("pinned")), "archived": bool(s.get("archived"))}
 
     def flag(self, sid: str, name: str, on: bool) -> None:
@@ -767,8 +780,8 @@ class Hub:
         with self.lock:
             self.controllers.pop(sid, None)
 
-    def files(self, cwd: Path, q: str) -> list[str]:
-        """Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one."""
+    @staticmethod
+    def _files_in(cwd: Path) -> list[str]:
         try:
             # -z: without it Git quotes and escapes a name with non-ASCII bytes, a quote, a backslash or a tab
             out = subprocess.run([*session.GIT, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -783,11 +796,23 @@ class Hub:
                 names += [os.path.relpath(os.path.join(root, f), cwd).replace(os.sep, "/") for f in found]  # as git
                 if len(names) > FILES_MAX:
                     break
+        return names[:FILES_MAX]
+
+    def files(self, cwd: Path, q: str, project: Path | None = None) -> list[str]:
+        """Paths matching what was typed after an @, best first: git's own list where there is one."""
         q = q.lower()
-        hits = [n for n in names[:FILES_MAX] if q in n.lower()]
-        hits.sort(key=lambda n: (q not in os.path.basename(n).lower(), not os.path.basename(n).lower().startswith(q),
-                                 len(n)))
-        return hits[:30]
+        absolute = Path(q).is_absolute()
+        names = {}
+        for root in session.file_search_roots(cwd, project):
+            prefix = "" if root == cwd else root.name + "/"
+            for name in self._files_in(root):
+                path = root / name
+                shown = name if root == cwd else path.as_posix()
+                names.setdefault(path, (shown, shown if absolute else prefix + name))
+        hits = [(shown, name) for shown, name in names.values() if q in name.lower()]
+        hits.sort(key=lambda hit: (q not in os.path.basename(hit[1]).lower(),
+                                   not os.path.basename(hit[1]).lower().startswith(q), len(hit[1])))
+        return [shown for shown, _ in hits[:30]]
 
     def commands(self, cwd: Path | None, c: Controller | None) -> list[dict[str, str]]:
         """The slash commands that are messages (usercommands.py), for the page's `/` menu: the project's own only
@@ -837,7 +862,7 @@ class Hub:
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
-            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]))
+            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]), user_input=True)
             return self.controllers[d.name]
 
 
@@ -1192,8 +1217,11 @@ class Handler(BaseHTTPRequestHandler):
             q = str(query.get("q") or "")[:200]
             self.json({"hits": hub.search(q), "projects": hub.found_projects(q, hub.location(query))})
         elif parts == ["api", "files"]:
-            cwd = hub.location(query)
-            self.json({"files": hub.files(cwd, query.get("q", "")) if cwd else []})
+            cwd, project = hub.file_search_location(query)
+            self.json({"files": hub.files(cwd, query.get("q", ""), project) if cwd else []})
+        elif parts == ["api", "additional-directories"]:
+            _, project = hub.file_search_location(query)
+            self.json({"directories": [str(p) for p in session.additional_directories(project)] if project else []})
         elif len(parts) == 4 and parts[:2] == ["api", "mcp"] and parts[3] == "tools":
             spec = mcp.servers(session.load_settings()).get(parts[2])
             if spec is None:
@@ -1865,6 +1893,18 @@ class Handler(BaseHTTPRequestHandler):
             return {"id": hub.create(hub.location(data), data.get("worktree")).dir.name}
         if parts == ["api", "projects"]:
             return {"path": hub.list_project(data.get("path"), not data.get("remove"))}
+        if parts == ["api", "additional-directories"]:
+            cwd, project = hub.file_search_location(data)
+            if cwd is None or project is None:
+                raise ApiError(400, "Open a project to manage additional folders.")
+            raw, remove = data.get("path"), data.get("remove", False)
+            if not isinstance(raw, str) or not isinstance(remove, bool):
+                raise ApiError(400, "Which folder?")
+            try:
+                directories = session.set_additional_directory(project, cwd, raw, remove=remove)
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+            return {"directories": [str(p) for p in directories]}
         if parts == ["api", "settings"]:
             key, value = str(data.get("key")), data.get("value")
             if (key not in SETTINGS or value not in SETTINGS[key]
@@ -1978,6 +2018,11 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
             if action == "interrupt":
                 c.interrupt()
+                return {"ok": True}
+            if action == "answer":
+                if "answers" not in data:
+                    raise ControlError("An answer or explicit skip is required.")
+                c.answer(str(data.get("id") or ""), data["answers"])
                 return {"ok": True}
             if action == "unqueue":
                 c.unqueue(str(data.get("text") or ""), queue_id=str(data.get("queue_id") or ""))

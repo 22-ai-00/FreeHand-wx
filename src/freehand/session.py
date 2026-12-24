@@ -291,6 +291,18 @@ def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
     return changed
 
 
+def apply_run_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> None:
+    """Apply --model and --effort to a resumed session's config for this run. A new model brings its own context
+    window and output limits, as /model and a new session give it, so the context meter and compaction follow the
+    model in use rather than the one the session was saved with."""
+    if not overrides:
+        return
+    if "model" in overrides:
+        config.update(model_changes({**config, **overrides}, str(overrides["model"])))
+    # Only inherited settings should be fitted to the model, not an explicit --effort.
+    config.update(overrides)
+
+
 def save_setting(key: str, value: Any) -> None:
     """Set one key. Raises SettingsError rather than replace a file it could not read."""
     with _settings_lock():
@@ -298,6 +310,70 @@ def save_setting(key: str, value: Any) -> None:
         data[key] = value
         sync_connection(data)
         write_settings(data)
+
+
+def additional_directories(project: Path, settings: dict[str, Any] | None = None) -> list[Path]:
+    """Folders the person added for file completion in this project, including any now missing."""
+    saved = (load_settings() if settings is None else settings).get("additional_directories")
+    paths = saved.get(str(project.resolve())) if isinstance(saved, dict) else None
+    if not isinstance(paths, list):
+        return []
+    return list(dict.fromkeys(Path(p) for p in paths if isinstance(p, str) and Path(p).is_absolute()))
+
+
+def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool = False) -> list[Path]:
+    """Change the person's file picker without loading configuration from the added folder."""
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        raw = raw[1:-1]
+    if not raw:
+        raise ValueError("Which folder?")
+    try:
+        path = Path(os.path.abspath(cwd / Path(raw).expanduser()))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"Cannot resolve {raw}: {exc}") from None
+    try:
+        target = path.resolve()
+        if not remove and not target.is_dir():
+            raise ValueError(f"{target} is not a folder.")
+    except (OSError, RuntimeError) as exc:
+        if not remove:
+            raise ValueError(f"Cannot resolve {raw}: {exc}") from None
+        target = path
+    if not remove and target == project.resolve():
+        raise ValueError("That is already the project folder.")
+    with _settings_lock():
+        data = read_settings()
+        saved = data.get("additional_directories")
+        saved = dict(saved) if isinstance(saved, dict) else {}
+        paths = additional_directories(project, data)
+        if remove:
+            # A saved folder may now be a link to another entry. Prefer the exact saved path.
+            entry = path if path in paths else target
+            if entry in paths:
+                paths.remove(entry)
+        elif target not in paths:
+            paths.append(target)
+        key = str(project.resolve())
+        if paths:
+            saved[key] = [str(p) for p in paths]
+        else:
+            saved.pop(key, None)
+        data["additional_directories"] = saved
+        write_settings(data)
+    return paths
+
+
+def file_search_roots(cwd: Path, project: Path | None) -> list[Path]:
+    roots = [cwd]
+    for path in additional_directories(project) if project is not None else []:
+        try:
+            # A deleted folder or one replaced with a symlink should not silently point the picker elsewhere.
+            if path not in roots and path.is_dir() and path.resolve() == path:
+                roots.append(path)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return roots
 
 
 def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
@@ -1041,7 +1117,11 @@ def project_files(cwd: Path) -> list[Path]:
     root = git_root(cwd) or cwd
     dirs = [cwd] + [p for p in cwd.parents if root == p or root in p.parents]
     found = []
-    fallbacks = read_settings().get("instruction_fallbacks", INSTRUCTION_FALLBACKS)
+    try:
+        fallbacks = read_settings().get("instruction_fallbacks", INSTRUCTION_FALLBACKS)
+    except SettingsError:
+        # An unreadable setting may have disabled optional instructions. AGENTS.md still applies.
+        fallbacks = []
     if not isinstance(fallbacks, list):
         fallbacks = INSTRUCTION_FALLBACKS
     names = ["AGENTS.md"]

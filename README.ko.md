@@ -229,7 +229,7 @@ Claude Sonnet 5.5(Claude Code 41.6% 대 34.9%), DeepSeek V4.1 Flash(DeepSeek Har
 |---|---|
 | OpenAI(기본값) | ChatGPT Plus 또는 Pro 요금제는 `freehand login`, API 키는 `freehand login openai` |
 | Anthropic | `freehand login anthropic` 실행 후 `freehand --provider anthropic` |
-| 모든 OpenAI 호환 Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
+| 모든 OpenAI 호환 Chat Completions API | `freehand --provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` |
 | LiteLLM 같은 게이트웨이(키 하나로 GPT, Claude, Gemini 사용) | [docs/gateway.md](docs/gateway.md) |
 
 실행 중인 세션에서 `/model`로 모델을 전환하면 공급자도 함께 전환됩니다.
