@@ -1209,3 +1209,76 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
         disabled_ch,
         env={"FEISHU_APP_ID": "cli_only_env", "FEISHU_APP_SECRET": "sec_only_env"},
     ) == []
+
+    # 6. Unit-provided Environment= / EnvironmentFile= channel creds are detected by active-service
+    #    discovery (without exposing secret values) and honored by run_systemd_safe_update().
+    unit_env_file = tmp_path / "gateway.env"
+    unit_env_file.write_text(
+        f"FREEHAND_HOME={fh_home}\n"
+        f"FREEHAND_ASSISTANT_HOME={asst_home}\n"
+        "FEISHU_APP_SECRET=sec_unit_file_never_expose\n",
+        encoding="utf-8",
+    )
+    proc_root = tmp_path / "proc"
+    _write_cgroup(proc_root, "self", "0::/user.slice/user-1000.slice/session-1.scope\n")
+    asst_home_no_ch = tmp_path / "ray-fh-empty"
+    asst_home_no_ch.mkdir()
+    unit_env_file_clean = tmp_path / "gateway-unit-only.env"
+    unit_env_file_clean.write_text(
+        f"FREEHAND_HOME={fh_home}\n"
+        f"FREEHAND_ASSISTANT_HOME={asst_home_no_ch}\n"
+        "TELEGRAM_BOT_TOKEN=tg_unit_file_never_expose\n",
+        encoding="utf-8",
+    )
+    show_unit = (
+        _show_output(active_state="active", main_pid=404, env="FEISHU_APP_ID=cli_unit_dir")
+        + f"EnvironmentFiles={unit_env_file_clean} (ignore_errors=no)\n"
+    )
+    monkeypatch_fh = pytest.MonkeyPatch()
+    try:
+        monkeypatch_fh.setenv("FREEHAND_HOME", str(fh_home))
+        monkeypatch_fh.setenv("FREEHAND_ASSISTANT_HOME", str(asst_home_no_ch))
+        discovered = gw_service.detect_active_systemd_services(
+            runner=lambda cmd, env=None: (
+                (0, show_unit, "")
+                if ("--user" in cmd and cmd[3] == "freehand-gateway.service")
+                else (0, "LoadState=not-found\n", "")
+            ),
+            proc_root=proc_root,
+            platform="linux",
+            unit_dirs={"user": [], "system": []},
+        )
+    finally:
+        monkeypatch_fh.undo()
+    assert len(discovered) == 1
+    assert discovered[0]["enabled_channels"] == ["telegram"]
+    assert "tg_unit_file_never_expose" not in json.dumps(discovered)
+
+    res_unit_ch = gw_service.run_systemd_safe_update(
+        discovered,
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=tmp_path / "nonexistent-channels.json",
+        runner=fake_runner,
+        env=base_env,
+    )
+    assert res_unit_ch["verified_channels"] == ["telegram"]
+    assert "tg_unit_file_never_expose" not in " ".join(cmds[-1])
+    assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
+
+    # Direct Environment=/EnvironmentFiles= passed to run_systemd_safe_update also works without leaking.
+    res_unit_direct = gw_service.run_systemd_safe_update(
+        [{
+            "unit": "freehand-gateway.service",
+            "scope": "user",
+            "in_same_cgroup": False,
+            "environment": "FEISHU_APP_ID=cli_unit_dir",
+            "environment_files": f"{unit_env_file} (ignore_errors=no)",
+        }],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=tmp_path / "nonexistent-channels.json",
+        runner=fake_runner,
+        env=base_env,
+    )
+    assert res_unit_direct["verified_channels"] == ["feishu"]
+    assert "sec_unit_file_never_expose" not in " ".join(cmds[-1])
+    assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]

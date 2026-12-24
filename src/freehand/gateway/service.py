@@ -1502,12 +1502,8 @@ def _parse_systemd_environment(raw_env: str) -> dict[str, str]:
     return env_map
 
 
-def _evaluate_systemd_unit_home(
-    props: dict[str, str],
-    *,
-    require_explicit: bool = False,
-) -> str:
-    """Classify a unit's Environment/EnvironmentFiles as 'match', 'mismatch', or 'indeterminate'."""
+def _collect_systemd_unit_env(props: dict[str, str]) -> tuple[dict[str, str], bool]:
+    """Collect Environment= and EnvironmentFiles= entries in systemd precedence order."""
     unit_env = _parse_systemd_environment(props.get("Environment", ""))
     indeterminate = False
     for raw_path, ignore_errors in _parse_systemd_environment_files(props.get("EnvironmentFiles", "")):
@@ -1532,6 +1528,16 @@ def _evaluate_systemd_unit_home(
             continue
         # systemd applies EnvironmentFile= after Environment=, so file values override directive values.
         unit_env.update(ef_vars)
+    return unit_env, indeterminate
+
+
+def _evaluate_systemd_unit_home(
+    props: dict[str, str],
+    *,
+    require_explicit: bool = False,
+) -> str:
+    """Classify a unit's Environment/EnvironmentFiles as 'match', 'mismatch', or 'indeterminate'."""
+    unit_env, indeterminate = _collect_systemd_unit_env(props)
     if indeterminate:
         return "indeterminate"
     cur_fh = auth.home().expanduser().resolve()
@@ -1842,6 +1848,13 @@ def detect_active_systemd_services(
             if verdict != "match":
                 continue
 
+        unit_channels: list[str] = []
+        if _units_involve_gateway([unit_name]):
+            unit_env, _indet = _collect_systemd_unit_env(props)
+            merged_env = {**sub_env, **unit_env}
+            # Store only non-secret channel names on the service record.
+            unit_channels = enabled_external_channels(env=merged_env)
+
         active_services.append({
             "managed_by": "systemd",
             "unit": unit_name,
@@ -1854,6 +1867,7 @@ def detect_active_systemd_services(
             "restart_policy": props.get("Restart", ""),
             "fragment_path": props.get("FragmentPath", ""),
             "user": props.get("User", ""),
+            "enabled_channels": unit_channels,
             "in_same_cgroup": is_same_systemd_cgroup(
                 unit_name,
                 scope=cand_scope,
@@ -2659,11 +2673,27 @@ def run_systemd_safe_update(
     )
     if system_owner is not None and system_owner[3]:
         safe_setenv["HOME"] = system_owner[3]
-    expected_channels = (
-        enabled_external_channels(channels_path=channels_path, env=sub_env)
-        if (verify_channels and _units_involve_gateway(units))
-        else []
-    )
+    expected_set: set[str] = set()
+    if verify_channels and _units_involve_gateway(units):
+        expected_set.update(enabled_external_channels(channels_path=channels_path, env=sub_env))
+        for svc in services:
+            if not _units_involve_gateway([str(svc.get("unit") or "")]):
+                continue
+            raw_ch = svc.get("enabled_channels")
+            if isinstance(raw_ch, (list, tuple, set)):
+                for item in raw_ch:
+                    name = str(item or "").strip().lower()
+                    if name and name != "local":
+                        expected_set.add(name)
+            if svc.get("environment") or svc.get("environment_files"):
+                unit_props = {
+                    "Environment": str(svc.get("environment") or ""),
+                    "EnvironmentFiles": str(svc.get("environment_files") or ""),
+                }
+                unit_env, _indet = _collect_systemd_unit_env(unit_props)
+                merged_env = {**sub_env, **unit_env}
+                expected_set.update(enabled_external_channels(channels_path=channels_path, env=merged_env))
+    expected_channels = sorted(expected_set)
     channel_check_cmd: list[str] | None = None
     if expected_channels:
         sys_py = _resolve_system_python(safe_setenv, runner=runner)
