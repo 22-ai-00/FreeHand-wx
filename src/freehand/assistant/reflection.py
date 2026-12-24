@@ -23,7 +23,17 @@ MAX_DAILY_WORKERS = 20
 MAX_WEEKLY_JOURNALS = 7
 MAX_WEEKLY_IDEAS = 25
 DEFAULT_REFLECTION_MAX_TURNS = 12
+DEFAULT_TIER_MAX_TURNS: dict[str, int] = {
+    "light": DEFAULT_REFLECTION_MAX_TURNS,
+    "daily": 24,
+    "weekly": 32,
+}
 _REFLECTION_STATE_LOCK = threading.RLock()
+
+
+def default_max_turns_for_tier(tier: str) -> int:
+    clean_tier = str(tier or "").strip().lower()
+    return int(DEFAULT_TIER_MAX_TURNS.get(clean_tier, DEFAULT_REFLECTION_MAX_TURNS))
 
 
 def _default_state() -> dict[str, Any]:
@@ -530,10 +540,11 @@ def run_reflection(
         overrides["provider"] = str(provider).strip()
     probe_cfg = session.new_config(home.root, interactive=False, overrides=overrides or None)
     rem_turns = acq["remaining_turns"]
+    tier_default_turns = default_max_turns_for_tier(clean_tier)
     default_turns = (
-        DEFAULT_REFLECTION_MAX_TURNS
+        tier_default_turns
         if rem_turns is None
-        else min(DEFAULT_REFLECTION_MAX_TURNS, int(rem_turns))
+        else min(tier_default_turns, int(rem_turns))
     )
     eff_turns, eff_cost = budget_mod.per_run_limits(
         acq["remaining_cost_usd"],
@@ -595,6 +606,7 @@ def run_reflection(
     cost_usd, cost_known, turns = budget_mod.session_usage(sdir)
     ok = raw_status in ("done", "replied")
     final_status = "completed" if ok else "failed"
+    error_msg = "" if ok else (summary or raw_status)
     budget_tracker.record_outcome(
         budget_run_id,
         status=final_status,
@@ -602,7 +614,7 @@ def run_reflection(
         cost_known=cost_known,
         turns=turns,
         session_id=sdir.name,
-        error="" if ok else (summary or raw_status),
+        error=error_msg,
         now_ts=time.time(),
     )
 
@@ -618,6 +630,7 @@ def run_reflection(
         "status": final_status,
         "session_id": sdir.name,
         "summary": summary,
+        "error": error_msg,
         "cost_usd": cost_usd,
         "cost_known": cost_known,
         "turns": turns,
