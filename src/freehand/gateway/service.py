@@ -1992,6 +1992,18 @@ def _build_systemd_update_env(
     return result
 
 
+def _default_install_target() -> Path:
+    """Return the installed `freehand` package directory (falling back to `sys.prefix`)."""
+    try:
+        import freehand
+        pkg_file = getattr(freehand, "__file__", None)
+        if pkg_file:
+            return Path(pkg_file).resolve().parent
+    except Exception:  # noqa: BLE001
+        pass
+    return Path(sys.prefix)
+
+
 def _resolve_system_upgrade_user(
     services: Sequence[dict[str, Any]],
     *,
@@ -2000,32 +2012,37 @@ def _resolve_system_upgrade_user(
 ) -> tuple[str, int | None, int | None, str | None] | None:
     """Resolve the account that should execute the upgrade inside a system-scope unit.
 
-    Prefers the owner of the installation prefix when inspectable so a root-owned system
-    prefix is upgraded as root even when the unit drops runtime privileges via ``User=``,
-    while a user-owned tool prefix is upgraded as its owning account (never as root).
+    Prefers the owner of the actual installed package directory (covering ``pip --user``,
+    ``uv tool``, ``pipx``, and root-owned system installs) so a root-owned site-packages
+    is upgraded as root even when the unit sets ``User=``, while a user-owned package
+    (even under a root-owned interpreter ``sys.prefix``) is upgraded as its owning account.
     """
     try:
         import pwd
     except ImportError:
         pwd = None  # type: ignore[assignment]
 
-    prefix_path = install_prefix if install_prefix is not None else (Path(sys.prefix) if runner is None else None)
-    if prefix_path is not None:
+    target_path = (
+        install_prefix
+        if install_prefix is not None
+        else (_default_install_target() if runner is None else None)
+    )
+    if target_path is not None:
         try:
-            prefix_uid: int | None = int(os.stat(prefix_path.resolve()).st_uid)
+            owner_uid: int | None = int(os.stat(target_path.resolve()).st_uid)
         except OSError:
-            prefix_uid = None
-        if prefix_uid == 0:
+            owner_uid = None
+        if owner_uid == 0:
             return None
-        if prefix_uid is not None:
+        if owner_uid is not None:
             if pwd is not None:
                 try:
-                    pw = pwd.getpwuid(prefix_uid)
+                    pw = pwd.getpwuid(owner_uid)
                     return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir
                 except KeyError:
                     pass
             raise RuntimeError(
-                f"Cannot determine account name for non-root tool owner UID {prefix_uid}; "
+                f"Cannot determine account name for non-root package owner UID {owner_uid}; "
                 "refusing to run system-scope upgrade as root."
             )
 

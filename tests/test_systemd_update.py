@@ -609,6 +609,40 @@ def test_run_systemd_safe_update_outside_cgroup_and_system_scope(tmp_path):
         finally:
             mp_owner.undo()
 
+        # pip --user install: root-owned sys.prefix, user-owned freehand.__file__ must select the package owner.
+        mp_user_site = pytest.MonkeyPatch()
+        try:
+            import freehand
+
+            sys_prefix = tmp_path / "usr-root"
+            user_site_pkg = tmp_path / "alice-user-site" / "freehand"
+            sys_prefix.mkdir()
+            user_site_pkg.mkdir(parents=True)
+            mp_user_site.setattr(sys, "prefix", str(sys_prefix))
+            mp_user_site.setattr(freehand, "__file__", str(user_site_pkg / "__init__.py"))
+            mp_user_site.setattr(
+                gw_service.os,
+                "stat",
+                lambda path, real_stat=os.stat: (
+                    types.SimpleNamespace(st_uid=0)
+                    if Path(path) == sys_prefix.resolve()
+                    else types.SimpleNamespace(st_uid=1001)
+                    if Path(path) == user_site_pkg.resolve()
+                    else real_stat(path)
+                ),
+            )
+            mp_user_site.setattr(
+                pwd,
+                "getpwuid",
+                lambda uid: types.SimpleNamespace(pw_name="alice", pw_uid=uid, pw_gid=1001, pw_dir="/home/alice"),
+            )
+            assert gw_service._resolve_system_upgrade_user(
+                [{"unit": "freehand-gateway.service", "scope": "system", "user": "alice"}],
+                runner=None,
+            ) == ("alice", 1001, 1001, "/home/alice")
+        finally:
+            mp_user_site.undo()
+
     # Missing both setpriv and runuser fails closed before stopping services.
     mp2 = pytest.MonkeyPatch()
     try:
