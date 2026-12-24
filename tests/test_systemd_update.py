@@ -384,6 +384,12 @@ def test_run_systemd_safe_update_same_cgroup_detached_and_env(tmp_path, monkeypa
         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
         "FREEHAND_HOME": str(isolated_home),
         "FREEHAND_ASSISTANT_HOME": str(tmp_path / "ray-fh"),
+        "UV_TOOL_DIR": "/opt/custom-uv/tools",
+        "UV_TOOL_BIN_DIR": "/opt/custom-uv/bin",
+        "PIPX_HOME": "/opt/custom-pipx",
+        "PIPX_BIN_DIR": "/opt/custom-pipx/bin",
+        "XDG_DATA_HOME": "/opt/custom-xdg/share",
+        "UV_INDEX_URL": "https://user:pass@private.invalid/simple",
         "OPENAI_API_KEY": "sk-secret-should-not-leak",
         "HTTPS_PROXY": "http://127.0.0.1:7890",
     }
@@ -411,6 +417,12 @@ def test_run_systemd_safe_update_same_cgroup_detached_and_env(tmp_path, monkeypa
     joined_env = "\n".join(setenvs)
     assert "FREEHAND_HOME=" in joined_env
     assert "FREEHAND_ASSISTANT_HOME=" in joined_env
+    assert "UV_TOOL_DIR=/opt/custom-uv/tools" in joined_env
+    assert "UV_TOOL_BIN_DIR=/opt/custom-uv/bin" in joined_env
+    assert "PIPX_HOME=/opt/custom-pipx" in joined_env
+    assert "PIPX_BIN_DIR=/opt/custom-pipx/bin" in joined_env
+    assert "XDG_DATA_HOME=/opt/custom-xdg/share" in joined_env
+    assert "UV_INDEX_URL" not in joined_env
     assert "XDG_RUNTIME_DIR=/run/user/1000" in joined_env
     assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" in joined_env
     assert "OPENAI_API_KEY" not in joined_env

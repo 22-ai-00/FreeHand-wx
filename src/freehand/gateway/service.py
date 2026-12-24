@@ -127,6 +127,32 @@ _SYSTEMD_SHOW_PROPS: tuple[str, ...] = (
 )
 _SYSTEMD_ENV_FILE_MAX_BYTES = 64 * 1024
 _SYSTEMD_ENV_FILE_LINE_RE = re.compile(r"^(.*?)\s+\(ignore_errors=(yes|no)\)\s*$")
+_SYSTEMD_UPDATE_XDG_ENV_KEYS: tuple[str, ...] = (
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_BIN_HOME",
+)
+_SYSTEMD_UPDATE_INSTALLER_ENV_KEYS: tuple[str, ...] = (
+    "UV_TOOL_DIR",
+    "UV_TOOL_BIN_DIR",
+    "UV_CACHE_DIR",
+    "UV_PYTHON_INSTALL_DIR",
+    "UV_PYTHON_BIN_DIR",
+    "UV_PYTHON",
+    "UV_CONFIG_FILE",
+    "UV_NO_CONFIG",
+    "UV_LINK_MODE",
+    "UV_OFFLINE",
+    "UV_SYSTEM_CERTS",
+    "UV_FIND_LINKS",
+    "PIPX_HOME",
+    "PIPX_BIN_DIR",
+    "PIPX_MAN_DIR",
+    "PIPX_SHARED_LIBS",
+    "PIPX_DEFAULT_PYTHON",
+    "PIP_CACHE_DIR",
+)
 _SYSTEMD_IDLE_RESTART_SCRIPT = (
     "import json, os, subprocess, sys, time, urllib.request\n"
     "home, wait_s, delay_s, ctl = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4:]\n"
@@ -1891,7 +1917,13 @@ def _resolve_sh_binary(env: dict[str, str], *, runner: CommandRunner | None) -> 
     raise RuntimeError("POSIX shell /bin/sh not found; cannot run systemd-safe update.")
 
 
-def _build_systemd_update_env(scope: str, sub_env: dict[str, str], resolved_upgrade_bin: str) -> dict[str, str]:
+def _build_systemd_update_env(
+    scope: str,
+    sub_env: dict[str, str],
+    resolved_upgrade_bin: str,
+    *,
+    preserve_xdg: bool = True,
+) -> dict[str, str]:
     prefix_resolved = Path(sys.prefix).resolve()
     bin_inside_prefix = False
     installer_dir = ""
@@ -1948,6 +1980,11 @@ def _build_systemd_update_env(scope: str, sub_env: dict[str, str], resolved_upgr
         ("FREEHAND_HOME", str(sub_env.get("FREEHAND_HOME") or auth.home())),
         ("FREEHAND_ASSISTANT_HOME", str(sub_env.get("FREEHAND_ASSISTANT_HOME") or assistant_home.assistant_home())),
     ])
+    if scope == "user" or preserve_xdg:
+        for key in _SYSTEMD_UPDATE_XDG_ENV_KEYS:
+            safe_keys.append((key, str(sub_env.get(key) or "")))
+    for key in _SYSTEMD_UPDATE_INSTALLER_ENV_KEYS:
+        safe_keys.append((key, str(sub_env.get(key) or "")))
 
     result: dict[str, str] = {}
     for key, val in safe_keys:
@@ -2247,7 +2284,12 @@ def run_systemd_safe_update(
         if resolved_scope == "system"
         else f"journalctl --user -u {shlex.quote(transient_unit)}"
     )
-    safe_setenv = _build_systemd_update_env(resolved_scope, sub_env, resolved_bin)
+    safe_setenv = _build_systemd_update_env(
+        resolved_scope,
+        sub_env,
+        resolved_bin,
+        preserve_xdg=(system_owner is None or not system_owner[3]),
+    )
     if system_owner is not None and system_owner[3]:
         safe_setenv["HOME"] = system_owner[3]
     script = _build_systemd_update_script(
