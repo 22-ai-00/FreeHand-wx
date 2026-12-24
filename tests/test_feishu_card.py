@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import logging
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
+
+import pytest
 
 from freehand.gateway import feishu_card as feishu_card_mod
 from freehand.gateway.adapters import feishu as feishu_mod
@@ -1042,3 +1047,239 @@ def test_generic_custom_card_action_disabled_when_env_unset(monkeypatch):
     }
     resp = adapter.handle_card_action_dict(event)
     assert resp["toast"]["type"] == "error"
+
+
+def _make_custom_card_adapter():
+    adapter = FeishuAdapter.__new__(FeishuAdapter)
+    adapter._lock = __import__("threading").RLock()
+    adapter._secret_nonces = {}
+    adapter._on_stop_turn = None
+    adapter._home_root = None
+    adapter._is_authorized_owner = lambda op_id: op_id == "ou_owner_1"
+    return adapter
+
+
+def test_custom_card_action_redacts_sensitive_keys_recursively(tmp_path, monkeypatch):
+    inbox = tmp_path / "custom-card-actions.jsonl"
+    monkeypatch.setenv("FREEHAND_FEISHU_CARD_ACTION_LOG", str(inbox))
+    adapter = _make_custom_card_adapter()
+
+    synthetic_secrets = [
+        "synth-api-key-val",
+        "synth-token-val",
+        "synth-secret-val",
+        "synth-password-val",
+        "synth-auth-header-val",
+        "synth-passwd-val",
+        "synth-credential-val",
+        "synth-cookie-val",
+        "synth-passphrase-val",
+        "synth-trade-pin-val",
+        "synth-pin-val",
+        "synth-access-key-val",
+        "synth-signing-key-val",
+        "synth-session-id-val",
+        "synth-nested-secret-val",
+        "synth-tuple-token-val",
+        "synth-form-auth-val",
+        "sk-syntheticTestKey123456",
+    ]
+    event = {
+        "operator": {"open_id": "ou_owner_1"},
+        "context": {"open_chat_id": "oc_chat_1", "open_message_id": "om_msg_1"},
+        "action": {
+            "value": {
+                "ray_action": "custom_approval",
+                "item_id": "item-42",
+                "decision": "approve",
+                "toast": "Approved item-42",
+                "toast_type": "success",
+                "api_key": "synth-api-key-val",
+                "token": "synth-token-val",
+                "secret": "synth-secret-val",
+                "password": "synth-password-val",
+                "authorization": "synth-auth-header-val",
+                "passwd": "synth-passwd-val",
+                "credential": "synth-credential-val",
+                "cookie": "synth-cookie-val",
+                "passphrase": "synth-passphrase-val",
+                "trade_pin": "synth-trade-pin-val",
+                "pin": "synth-pin-val",
+                "access_key": "synth-access-key-val",
+                "signing_key": "synth-signing-key-val",
+                "session_id": "synth-session-id-val",
+                "empty_secret": "",
+                "none_token": None,
+                "api_key_env": "MY_CUSTOM_API_KEY",
+                "leaked_token_env": "sk-syntheticTestKey123456",
+                "nested": {
+                    "safe": "kept",
+                    "auth_header": "synth-nested-secret-val",
+                    "items": ({"token": "synth-tuple-token-val", "label": "ok"},),
+                },
+            },
+            "form_value": {
+                "note": "looks good",
+                "token_env": "MY_FORM_TOKEN_ENV",
+                "api_key": "synth-api-key-val",
+                "secret": "synth-secret-val",
+                "password": "synth-password-val",
+                "nested_list": [{"authorization": "synth-form-auth-val", "keep": 7}],
+            },
+        },
+    }
+    snapshot = copy.deepcopy(event)
+
+    resp = adapter.handle_card_action_dict(event, now=1700000000.0)
+    assert event == snapshot
+    assert resp == {"toast": {"type": "success", "content": "Approved item-42"}}
+
+    raw_text = inbox.read_text(encoding="utf-8")
+    for leaked in synthetic_secrets:
+        assert leaked not in raw_text
+
+    rec = json.loads(raw_text.strip())
+    val = rec["value"]
+    form = rec["form_value"]
+    for key in (
+        "api_key",
+        "token",
+        "secret",
+        "password",
+        "authorization",
+        "passwd",
+        "credential",
+        "cookie",
+        "passphrase",
+        "trade_pin",
+        "pin",
+        "access_key",
+        "signing_key",
+        "session_id",
+        "leaked_token_env",
+    ):
+        assert val[key] == "[REDACTED]"
+    assert val["empty_secret"] == ""
+    assert val["none_token"] is None
+    assert val["api_key_env"] == "MY_CUSTOM_API_KEY"
+    assert val["item_id"] == "item-42"
+    assert val["decision"] == "approve"
+    assert val["toast"] == "Approved item-42"
+    assert val["nested"]["safe"] == "kept"
+    assert val["nested"]["auth_header"] == "[REDACTED]"
+    assert val["nested"]["items"] == [{"token": "[REDACTED]", "label": "ok"}]
+
+    assert form["note"] == "looks good"
+    assert form["token_env"] == "MY_FORM_TOKEN_ENV"
+    assert form["api_key"] == "[REDACTED]"
+    assert form["secret"] == "[REDACTED]"
+    assert form["password"] == "[REDACTED]"
+    assert form["nested_list"] == [{"authorization": "[REDACTED]", "keep": 7}]
+
+
+def test_custom_card_action_scrubs_credential_substrings_and_preserves_newlines(tmp_path, monkeypatch):
+    inbox = tmp_path / "custom-card-actions.jsonl"
+    monkeypatch.setenv("FREEHAND_FEISHU_CARD_ACTION_LOG", str(inbox))
+    adapter = _make_custom_card_adapter()
+
+    pem_body = "SYNTHETIC_KEY_BODY"
+    secrets_in_text = [
+        "synthetic_bearer_token_1234",
+        "sk-syntheticTestKey123456",
+        "ghp_SyntheticTestToken123456",
+        "github_pat_synthetic_test_token_1234567890",
+        "AKIA000000000000TEST",
+        "alice:s3cr3t",
+        pem_body,
+        "BEGIN PRIVATE KEY",
+    ]
+    note = "\n".join([
+        "line one",
+        "Bearer synthetic_bearer_token_1234",
+        "sk-syntheticTestKey123456",
+        "ghp_SyntheticTestToken123456",
+        "github_pat_synthetic_test_token_1234567890",
+        "AKIA000000000000TEST",
+        "https://alice:s3cr3t@proxy.example/x",
+        "-----BEGIN PRIVATE KEY-----",
+        pem_body,
+        "-----END PRIVATE KEY-----",
+        "final line",
+    ])
+    event = {
+        "operator": {"open_id": "ou_owner_1"},
+        "context": {"open_chat_id": "oc_chat_1", "open_message_id": "om_msg_1"},
+        "action": {
+            "value": {
+                "ray_action": "custom_note",
+                "toast": "Saved Bearer synthetic_bearer_token_1234 and sk-syntheticTestKey123456",
+                "toast_type": "info",
+            },
+            "form_value": {"note": note},
+        },
+    }
+
+    resp = adapter.handle_card_action_dict(event, now=1700000000.0)
+    raw_text = inbox.read_text(encoding="utf-8")
+    for leaked in secrets_in_text:
+        assert leaked not in raw_text
+        assert leaked not in resp["toast"]["content"]
+
+    rec = json.loads(raw_text.strip())
+    scrubbed_note = rec["form_value"]["note"]
+    assert "\n" in scrubbed_note
+    assert scrubbed_note.startswith("line one\n")
+    assert scrubbed_note.endswith("\nfinal line")
+    assert "https://[REDACTED]@proxy.example/x" in scrubbed_note
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions and O_NOFOLLOW semantics")
+def test_custom_card_action_posix_0600_permissions_and_symlink_rejection(tmp_path, monkeypatch, caplog):
+    adapter = _make_custom_card_adapter()
+    event = {
+        "operator": {"open_id": "ou_owner_1"},
+        "context": {"open_chat_id": "oc_chat_1", "open_message_id": "om_msg_1"},
+        "action": {
+            "value": {"ray_action": "custom_perm_check", "toast": "ok", "toast_type": "success"},
+            "form_value": {"note": "hello"},
+        },
+    }
+
+    old_umask = os.umask(0o022)
+    try:
+        # Newly created directory, inbox, and lock files under umask 0022.
+        nested_inbox = tmp_path / "nested_sink" / "custom-card-actions.jsonl"
+        nested_lock = nested_inbox.with_suffix(nested_inbox.suffix + ".lock")
+        monkeypatch.setenv("FREEHAND_FEISHU_CARD_ACTION_LOG", str(nested_inbox))
+        resp = adapter.handle_card_action_dict(event, now=1700000000.0)
+        assert resp["toast"]["type"] == "success"
+        assert stat.S_IMODE(nested_inbox.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(nested_inbox.stat().st_mode) == 0o600
+        assert stat.S_IMODE(nested_lock.stat().st_mode) == 0o600
+
+        # Pre-existing 0644 inbox file is tightened to 0600 on append.
+        existing_inbox = tmp_path / "existing.jsonl"
+        existing_inbox.write_text('{"status":"existing"}\n', encoding="utf-8")
+        os.chmod(existing_inbox, 0o644)
+        assert stat.S_IMODE(existing_inbox.stat().st_mode) == 0o644
+        monkeypatch.setenv("FREEHAND_FEISHU_CARD_ACTION_LOG", str(existing_inbox))
+        resp2 = adapter.handle_card_action_dict(event, now=1700000001.0)
+        assert resp2["toast"]["type"] == "success"
+        assert stat.S_IMODE(existing_inbox.stat().st_mode) == 0o600
+        assert len(existing_inbox.read_text(encoding="utf-8").strip().splitlines()) == 2
+
+        # Symlink at inbox is refused and target remains unmodified.
+        target = tmp_path / "target.txt"
+        target.write_text("sentinel\n", encoding="utf-8")
+        link = tmp_path / "symlink-inbox.jsonl"
+        link.symlink_to(target)
+        monkeypatch.setenv("FREEHAND_FEISHU_CARD_ACTION_LOG", str(link))
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="freehand.gateway.adapters.feishu"):
+            resp3 = adapter.handle_card_action_dict(event, now=1700000002.0)
+        assert resp3["toast"]["type"] == "error"
+        assert target.read_text(encoding="utf-8") == "sentinel\n"
+        assert any("OSError" in r.message for r in caplog.records)
+        assert all(str(link) not in r.message for r in caplog.records)
+    finally:
+        os.umask(old_umask)
