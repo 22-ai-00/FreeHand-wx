@@ -167,6 +167,78 @@ def test_detect_active_systemd_services_skips_non_linux():
     assert called == []
 
 
+def test_detect_active_systemd_services_respects_environment_files(tmp_path, isolated_home):
+    proc_root = tmp_path / "proc"
+    asst_home = tmp_path / "ray-fh"
+    _write_cgroup(proc_root, "self", "0::/user.slice/user-1000.slice/session-1.scope\n")
+
+    other_env = tmp_path / "other.env"
+    other_env.write_text(f'FREEHAND_HOME="{tmp_path / "other-home"}"\n', encoding="utf-8")
+    match_env = tmp_path / "match.env"
+    match_env.write_text(
+        f"export FREEHAND_HOME={isolated_home}\n"
+        f"FREEHAND_ASSISTANT_HOME={asst_home}\n",
+        encoding="utf-8",
+    )
+    missing_env = tmp_path / "missing.env"
+    oversized_env = tmp_path / "oversized.env"
+    oversized_env.write_text("X=" + ("a" * (65 * 1024)), encoding="utf-8")
+
+    # 1. Default unit whose EnvironmentFiles overrides matching Environment= to another home must be rejected.
+    #    Multiple EnvironmentFiles= lines must ALL be parsed (second missing optional file must not mask first).
+    show_override = (
+        _show_output(active_state="active", main_pid=301, env=f"FREEHAND_HOME={isolated_home}")
+        + f"EnvironmentFiles={other_env} (ignore_errors=no)\n"
+        + f"EnvironmentFiles={missing_env} (ignore_errors=yes)\n"
+    )
+    assert gw_service.detect_active_systemd_services(
+        runner=lambda cmd, env=None: (
+            (0, show_override, "")
+            if ("--user" in cmd and cmd[3] == "freehand-gateway.service")
+            else (0, "LoadState=not-found\n", "")
+        ),
+        proc_root=proc_root,
+        platform="linux",
+        unit_dirs={"user": [], "system": []},
+    ) == []
+
+    # 2. Missing required (ignore_errors=no) or oversized EnvironmentFiles must fail closed.
+    for bad_line in (
+        f"EnvironmentFiles={missing_env} (ignore_errors=no)\n",
+        f"EnvironmentFiles={oversized_env} (ignore_errors=no)\n",
+        "EnvironmentFiles=/etc/ray-%u.env (ignore_errors=no)\n",
+    ):
+        bad_show = _show_output(active_state="active", main_pid=302, env="") + bad_line
+        assert gw_service.detect_active_systemd_services(
+            runner=lambda cmd, env=None, s=bad_show: (
+                (0, s, "")
+                if ("--user" in cmd and cmd[3] == "freehand-gateway.service")
+                else (0, "LoadState=not-found\n", "")
+            ),
+            proc_root=proc_root,
+            platform="linux",
+            unit_dirs={"user": [], "system": []},
+        ) == []
+
+    # 3. Matching EnvironmentFiles (+ optional missing file) must be accepted.
+    show_match = (
+        _show_output(active_state="active", main_pid=303, env="")
+        + f"EnvironmentFiles={missing_env} (ignore_errors=yes)\n"
+        + f"EnvironmentFiles={match_env} (ignore_errors=no)\n"
+    )
+    found = gw_service.detect_active_systemd_services(
+        runner=lambda cmd, env=None: (
+            (0, show_match, "")
+            if ("--user" in cmd and cmd[3] == "freehand-gateway.service")
+            else (0, "LoadState=not-found\n", "")
+        ),
+        proc_root=proc_root,
+        platform="linux",
+        unit_dirs={"user": [], "system": []},
+    )
+    assert [(s["unit"], s["scope"]) for s in found] == [("freehand-gateway.service", "user")]
+
+
 @pytest.mark.parametrize("use_fallback", [False, True])
 @pytest.mark.parametrize(
     ("receipt_text", "expected"),

@@ -122,7 +122,10 @@ _SYSTEMD_SHOW_PROPS: tuple[str, ...] = (
     "Restart",
     "FragmentPath",
     "Environment",
+    "EnvironmentFiles",
 )
+_SYSTEMD_ENV_FILE_MAX_BYTES = 64 * 1024
+_SYSTEMD_ENV_FILE_LINE_RE = re.compile(r"^(.*?)\s+\(ignore_errors=(yes|no)\)\s*$")
 _SYSTEMD_IDLE_RESTART_SCRIPT = (
     "import json, os, subprocess, sys, time, urllib.request\n"
     "home, wait_s, delay_s, ctl = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4:]\n"
@@ -1227,8 +1230,76 @@ def _parse_systemd_show(stdout: str) -> dict[str, str]:
         if "=" not in line:
             continue
         key, val = line.split("=", 1)
-        props[key.strip()] = val.strip()
+        clean_key = key.strip()
+        clean_val = val.strip()
+        # systemd emits one EnvironmentFiles= line per configured file.
+        if clean_key == "EnvironmentFiles" and props.get(clean_key):
+            props[clean_key] = f"{props[clean_key]}\n{clean_val}"
+        else:
+            props[clean_key] = clean_val
     return props
+
+
+def _parse_systemd_environment_files(raw_env_files: str) -> list[tuple[str, bool]]:
+    entries: list[tuple[str, bool]] = []
+    for raw_line in str(raw_env_files or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _SYSTEMD_ENV_FILE_LINE_RE.match(line)
+        if match is not None:
+            raw_path = match.group(1).strip()
+            ignore_errors = match.group(2) == "yes"
+        else:
+            raw_path = line
+            ignore_errors = False
+        if raw_path.startswith("-"):
+            ignore_errors = True
+            raw_path = raw_path[1:]
+        if len(raw_path) >= 2 and raw_path[0] == raw_path[-1] and raw_path[0] in ("'", '"'):
+            raw_path = raw_path[1:-1]
+        if raw_path:
+            entries.append((raw_path, ignore_errors))
+    return entries
+
+
+def _read_systemd_environment_file(path: Path) -> dict[str, str] | None:
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _SYSTEMD_ENV_FILE_MAX_BYTES:
+            return None
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    env_map: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        clean_key = key.strip()
+        if not clean_key:
+            continue
+        clean_val = val.strip()
+        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ("'", '"'):
+            if clean_val[0] == "'":
+                clean_val = clean_val[1:-1]
+            else:
+                clean_val = (
+                    clean_val[1:-1]
+                    .replace(r"\\", "\x00")
+                    .replace(r'\"', '"')
+                    .replace(r"\n", "\n")
+                    .replace(r"\r", "\r")
+                    .replace(r"\t", "\t")
+                    .replace("\x00", "\\")
+                )
+        env_map[clean_key] = clean_val
+    return env_map
 
 
 def _parse_systemd_environment(raw_env: str) -> dict[str, str]:
@@ -1254,8 +1325,26 @@ def _systemd_unit_matches_home(
     *,
     require_explicit: bool = False,
 ) -> bool:
-    """Verify a systemd unit's Environment targets the active FREEHAND_HOME / FREEHAND_ASSISTANT_HOME."""
+    """Verify a systemd unit's Environment/EnvironmentFiles target the active Ray/FreeHand home."""
     unit_env = _parse_systemd_environment(props.get("Environment", ""))
+    for raw_path, ignore_errors in _parse_systemd_environment_files(props.get("EnvironmentFiles", "")):
+        resolved_raw = raw_path.replace("%h", str(Path.home()))
+        if any(ch in resolved_raw for ch in ("%", "*", "?", "[")):
+            return False
+        ef_path = Path(resolved_raw).expanduser()
+        try:
+            exists = ef_path.exists()
+        except OSError:
+            return False
+        if not exists:
+            if ignore_errors:
+                continue
+            return False
+        ef_vars = _read_systemd_environment_file(ef_path)
+        if ef_vars is None:
+            return False
+        # systemd applies EnvironmentFile= after Environment=, so file values override directive values.
+        unit_env.update(ef_vars)
     cur_fh = auth.home().expanduser().resolve()
     cur_ah = assistant_home.assistant_home().expanduser().resolve()
     unit_fh = unit_env.get("FREEHAND_HOME")
