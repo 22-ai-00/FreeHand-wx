@@ -314,7 +314,8 @@ def test_reflection_tier_default_max_turns_and_budget_clamp():
         # Explicit max_turns override takes precedence over tier default.
         res_override = reflection.run_reflection("daily", max_turns=40, force=True, now_ts=now)
         assert res_override["ok"] is True
-        cfg_override = json.loads((session.sessions_dir() / res_override["session_id"] / "config.json").read_text(encoding="utf-8"))
+        cfg_override_path = session.sessions_dir() / res_override["session_id"] / "config.json"
+        cfg_override = json.loads(cfg_override_path.read_text(encoding="utf-8"))
         assert cfg_override["max_turns"] == 40
     finally:
         srv.close()
@@ -326,7 +327,8 @@ def test_reflection_tier_default_max_turns_and_budget_clamp():
         _configure_chat(srv2.url)
         res_clamped = reflection.run_reflection("daily", force=True, now_ts=now + 3600)
         assert res_clamped["ok"] is True
-        cfg_clamped = json.loads((session.sessions_dir() / res_clamped["session_id"] / "config.json").read_text(encoding="utf-8"))
+        cfg_clamped_path = session.sessions_dir() / res_clamped["session_id"] / "config.json"
+        cfg_clamped = json.loads(cfg_clamped_path.read_text(encoding="utf-8"))
         assert 1 <= cfg_clamped["max_turns"] <= 15
     finally:
         srv2.close()
