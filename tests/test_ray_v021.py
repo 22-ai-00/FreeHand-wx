@@ -127,6 +127,20 @@ def test_self_md_proactive_secret_card_rule_and_self_config_skill():
     assert "secret-card" in ctx
 
 
+def test_self_upgrade_discipline_in_startup_context_and_skills():
+    for text in (
+        assistant_home.DEFAULT_SELF_MD,
+        assistant_home.DEFAULT_SELF_MD_EN,
+        assistant_home.DEFAULT_STARTER_SKILLS["self-config"],
+        assistant_home.DEFAULT_STARTER_SKILLS_EN["self-config"],
+        assistant_home.AssistantHome().context_block(),
+    ):
+        assert "ray update" in text
+        assert "uv tool install" in text
+        assert "ray gateway status" in text
+        assert "connected" in text
+
+
 def test_feishu_inbound_framing_and_recall_safety(tmp_path, monkeypatch):
     srv = FakeChat([{"content": "FRAMED_OK"}, {"content": "LOCAL_OK"}])
     httpd, hub, local, _feishu, _store, base, _cards, _msgs = _start_hub_with_feishu(tmp_path)

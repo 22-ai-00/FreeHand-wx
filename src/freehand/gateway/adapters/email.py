@@ -5,6 +5,7 @@ import email
 import email.policy
 import email.utils
 import imaplib
+import logging
 import smtplib
 import ssl
 import threading
@@ -16,6 +17,7 @@ from freehand.gateway.security import resolve_secret
 from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
 
 MAX_MESSAGE_CHARS = 32000
+logger = logging.getLogger(__name__)
 
 
 def _decode_text_part(msg: email.message.Message) -> str:
@@ -133,6 +135,7 @@ class EmailAdapter(PlatformAdapter):
         self._imap_factory = imap_factory
         self._smtp_factory = smtp_factory
         self._on_message: Callable[[InboundMessage], Any] | None = None
+        self._on_poll_ready: Callable[[], None] | None = None
         self._loop: ReconnectLoop | None = None
         self._threads: dict[str, dict[str, str]] = {}
         self._lock = threading.Lock()
@@ -167,6 +170,8 @@ class EmailAdapter(PlatformAdapter):
             client.login(self.address, self.password)
             client.select(self.folder)
             status, data = client.search(None, "UNSEEN")
+            if self._on_poll_ready is not None:
+                self._on_poll_ready()
             if status != "OK" or not data or not data[0]:
                 return 0
             for uid in data[0].split():
@@ -201,16 +206,29 @@ class EmailAdapter(PlatformAdapter):
         return processed
 
     def _run_poll(self, stop_event: threading.Event, set_state: Callable[[str], None]) -> None:
-        set_state("connected")
-        while not stop_event.is_set():
-            self.poll_once()
-            stop_event.wait(self.poll_interval_s)
+        connected = False
+
+        def _mark_connected() -> None:
+            nonlocal connected
+            if not connected:
+                set_state("connected")
+                connected = True
+
+        self._on_poll_ready = _mark_connected
+        try:
+            while not stop_event.is_set():
+                self.poll_once()
+                _mark_connected()
+                stop_event.wait(self.poll_interval_s)
+        finally:
+            self._on_poll_ready = None
 
     def start(self, on_message: Callable[[InboundMessage], Any]) -> None:
         self._on_message = on_message
         if not (self.imap_host and self.smtp_host and self.address and self.password):
             self._static_state = "error"
             self._static_error = "Email adapter requires imap_host, smtp_host, address, and password."
+            logger.error("ERROR: %s", self._static_error)
             return
         self._loop = ReconnectLoop(self.platform, self._run_poll)
         self._loop.start()

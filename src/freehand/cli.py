@@ -3641,7 +3641,12 @@ def _read_uv_receipt_requirements(receipt_path: Path) -> list[dict[str, Any]]:
     return _parse_uv_receipt_fallback(text)
 
 
-def update_command(prefix: Path, package_file: Path) -> list[str] | None:
+def update_command(
+    prefix: Path,
+    package_file: Path,
+    *,
+    channels_path: Path | None = None,
+) -> list[str] | None:
     """How to upgrade this installation, judged by what installed it; None for a source checkout."""
     if "site-packages" not in package_file.resolve().parts:
         return None
@@ -3658,6 +3663,14 @@ def update_command(prefix: Path, package_file: Path) -> list[str] | None:
                     ext = str(item or "").strip()
                     if ext and ext not in extras:
                         extras.append(ext)
+            from freehand.gateway import service as gw_service
+            active_channels = gw_service.enabled_external_channels(channels_path=channels_path)
+            if active_channels:
+                if not extras:
+                    extras = ["all"]
+                elif "all" not in extras and "channels" not in extras:
+                    if any(p != "feishu" for p in active_channels) or "feishu" not in extras:
+                        extras.append("all")
             extras_suffix = f"[{','.join(extras)}]" if extras else ""
 
             editable_val = req.get("editable")
@@ -3785,9 +3798,13 @@ def cmd_update(args: argparse.Namespace | None) -> int:
                 )
                 return 0
             if res["returncode"] == 0:
+                verified = res.get("verified_channels") or []
+                verified_note = (
+                    f"; verified channels connected: {', '.join(verified)}" if verified else ""
+                )
                 print(
                     f"Updated successfully via {res['transient_unit']}; verified active: "
-                    f"{', '.join(res['units'])}\n"
+                    f"{', '.join(res['units'])}{verified_note}\n"
                     f"  logs: {res['journal_cmd']}"
                 )
                 return 0
@@ -3797,6 +3814,23 @@ def cmd_update(args: argparse.Namespace | None) -> int:
                 f"attempted restart of {', '.join(res['units'])}.\n"
                 f"  logs: {res['journal_cmd']}"
             )
+            try:
+                from freehand import daemon
+                from freehand.assistant import providers as asst_providers
+                st = daemon.status()
+                gw_st = st.get("gateway") if isinstance(st, dict) else None
+                adapters = gw_st.get("adapters") if isinstance(gw_st, dict) else None
+                if isinstance(adapters, list):
+                    ch_errs = []
+                    for item in adapters:
+                        if isinstance(item, dict) and item.get("state") == "error":
+                            plat = str(item.get("platform") or "unknown")
+                            raw_err = str(item.get("error") or "startup error")
+                            ch_errs.append(f"{plat}=error ({asst_providers.redact_error_text(raw_err, limit=200)})")
+                    if ch_errs:
+                        msg = f"{msg}\n  channels: {'; '.join(ch_errs)}"
+            except Exception:  # noqa: BLE001
+                pass
             if detail:
                 excerpt = "\n".join(detail.splitlines()[-10:])
                 msg = f"{msg}\n{excerpt}"

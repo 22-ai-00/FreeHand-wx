@@ -1455,11 +1455,8 @@ class GatewayManager:
             except Exception:  # noqa: BLE001
                 pass
         if self.started:
-            for _plat, adapter in to_start:
-                try:
-                    adapter.start(self.handle_inbound)
-                except Exception:  # noqa: BLE001
-                    pass
+            for plat, adapter in to_start:
+                self._start_adapter(plat, adapter)
         return {
             "ok": True,
             "added": sorted(added),
@@ -1468,6 +1465,32 @@ class GatewayManager:
             "unchanged": sorted(unchanged),
             "summary": self.summary(),
         }
+
+    def _start_adapter(self, plat: str, adapter: PlatformAdapter) -> None:
+        try:
+            adapter.start(self.handle_inbound)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "ERROR: Gateway adapter %s failed to start: %s",
+                plat,
+                asst_providers.redact_error_text(f"{type(exc).__name__}: {exc}"),
+            )
+            return
+        try:
+            st = adapter.status()
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "ERROR: Gateway adapter %s status probe failed on startup: %s",
+                plat,
+                asst_providers.redact_error_text(f"{type(exc).__name__}: {exc}"),
+            )
+            return
+        if isinstance(st, dict) and st.get("state") == "error":
+            logger.error(
+                "ERROR: Gateway adapter %s entered error state on startup: %s",
+                plat,
+                asst_providers.redact_error_text(str(st.get("error") or "unknown error")),
+            )
 
     def start(self) -> None:
         with self._lock:
@@ -1480,10 +1503,7 @@ class GatewayManager:
             items = list(self.adapters.items())
         for plat, adapter in items:
             self._bind_adapter_hooks(plat, adapter)
-            try:
-                adapter.start(self.handle_inbound)
-            except Exception:  # noqa: BLE001
-                pass
+            self._start_adapter(plat, adapter)
 
     def stop(self) -> None:
         with self._lock:

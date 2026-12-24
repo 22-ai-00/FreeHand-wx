@@ -942,9 +942,11 @@ class FeishuAdapter(PlatformAdapter):
             if self._stop_event.is_set():
                 return
             if isinstance(err, Exception):
-                self._error = _format_ws_error(err)
+                err_msg = _format_ws_error(err)
             else:
-                self._error = str(err)[:240]
+                err_msg = str(err)[:240]
+            self._error = err_msg
+        logger.error("ERROR: Feishu SDK error: %s", asst_providers.redact_error_text(err_msg))
 
     def _sync_bot_identity_obj(self, identity: Any) -> None:
         if identity is None:
@@ -960,6 +962,7 @@ class FeishuAdapter(PlatformAdapter):
 
     async def _connect_channel_loop(self, channel: Any) -> None:
         delay = 0.5
+        attempt = 0
         while not self._stop_event.is_set():
             try:
                 if hasattr(channel, "connect_until_ready"):
@@ -989,10 +992,17 @@ class FeishuAdapter(PlatformAdapter):
             except Exception as exc:  # noqa: BLE001
                 if self._stop_event.is_set():
                     return
+                attempt += 1
+                err_msg = _format_ws_error(exc)
                 with self._lock:
                     self._state = "reconnecting"
-                    self._error = _format_ws_error(exc)
+                    self._error = err_msg
                     self._reconnects += 1
+                logger.error(
+                    "ERROR: Feishu connection failed (attempt %d): %s",
+                    attempt,
+                    asst_providers.redact_error_text(err_msg),
+                )
                 await asyncio.sleep(delay)
                 delay = min(30.0, delay * 2.0)
 
@@ -1000,19 +1010,23 @@ class FeishuAdapter(PlatformAdapter):
         self._on_message = on_message
         if self._injected_channel is None and self._channel_factory is None:
             if not self.app_id or not self.app_secret:
+                err_msg = "Feishu adapter requires app_id and app_secret."
                 with self._lock:
                     self._state = "error"
-                    self._error = "Feishu adapter requires app_id and app_secret."
+                    self._error = err_msg
+                logger.error("ERROR: %s", err_msg)
                 return
             try:
                 self._load_sdk()
             except ImportError:
+                err_msg = (
+                    "Feishu adapter requires optional package 'lark-channel-sdk' "
+                    "(uv pip install lark-channel-sdk)."
+                )
                 with self._lock:
                     self._state = "error"
-                    self._error = (
-                        "Feishu adapter requires optional package 'lark-channel-sdk' "
-                        "(uv pip install lark-channel-sdk)."
-                    )
+                    self._error = err_msg
+                logger.error("ERROR: %s", err_msg)
                 return
         with self._lock:
             self._stop_event.clear()
@@ -1022,9 +1036,14 @@ class FeishuAdapter(PlatformAdapter):
         try:
             channel = self._ensure_channel()
         except Exception as exc:  # noqa: BLE001
+            err_msg = _format_ws_error(exc)
             with self._lock:
                 self._state = "error"
-                self._error = _format_ws_error(exc)
+                self._error = err_msg
+            logger.error(
+                "ERROR: Feishu adapter initialization failed: %s",
+                asst_providers.redact_error_text(err_msg),
+            )
             return
         self._register_channel_events(channel)
         loop = self._ensure_async_loop()

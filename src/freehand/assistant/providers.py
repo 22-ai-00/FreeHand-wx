@@ -366,6 +366,13 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"), "<redacted-token>"),
     (re.compile(r"\bt-[A-Za-z0-9]{16,}"), "<redacted-token>"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted-key>"),
+    (
+        re.compile(
+            r"(?i)(['\"]?(?:ticket|access_key|access_token|client_secret|app_secret)['\"]?\s*[:=]\s*)"
+            r"(?:\"[^\"]+\"|'[^']+'|[^\s&,;}\]]+)"
+        ),
+        r"\1<redacted>",
+    ),
 )
 
 _NON_FAILOVER_STATUSES = frozenset({

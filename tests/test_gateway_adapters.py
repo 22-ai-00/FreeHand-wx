@@ -109,12 +109,102 @@ def test_feishu_parse_text_post_image_file_mentions_and_filters():
     assert fmsg is not None and fmsg.attachments[0].name == "a.pdf" and fmsg.attachments[0].url == "fk_1"
 
 
-def test_feishu_adapter_missing_sdk_graceful_error(monkeypatch):
+def test_feishu_adapter_missing_sdk_graceful_error(monkeypatch, caplog):
+    import logging
+
     monkeypatch.setitem(sys.modules, "lark_channel", None)
     adapter = FeishuAdapter({"app_id": "id", "app_secret": "sec"})
-    adapter.start(lambda msg: None)
+    with caplog.at_level(logging.ERROR, logger="freehand.gateway.adapters.feishu"):
+        adapter.start(lambda msg: None)
     st = adapter.status()
     assert st["state"] == "error" and "lark-channel-sdk" in (st["error"] or "")
+    assert any(
+        rec.levelno == logging.ERROR and "lark-channel-sdk" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_adapter_and_manager_startup_failures_log_error(tmp_path, caplog):
+    import logging
+
+    from freehand.gateway.adapters.dingtalk import DingTalkAdapter
+    from freehand.gateway.adapters.discord import DiscordAdapter
+    from freehand.gateway.adapters.email import EmailAdapter
+    from freehand.gateway.adapters.slack import SlackAdapter
+    from freehand.gateway.manager import GatewayManager
+    from freehand.gateway.security import ChannelStore
+
+    secret_val = "sk-never-log-this-secret-value-12345"
+
+    # Missing credentials on Feishu / Discord / Slack / DingTalk / Telegram / Email emit ERROR logs.
+    with caplog.at_level(logging.ERROR):
+        FeishuAdapter({}).start(lambda _m: None)
+        DiscordAdapter({}).start(lambda _m: None)
+        SlackAdapter({}).start(lambda _m: None)
+        DingTalkAdapter({}).start(lambda _m: None)
+        TelegramAdapter({}).start(lambda _m: None)
+        EmailAdapter({}).start(lambda _m: None)
+    err_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    for needle in (
+        "Feishu adapter requires app_id and app_secret",
+        "Discord adapter requires bot_token",
+        "Slack adapter requires both app_token",
+        "DingTalk adapter requires client_id",
+        "Telegram adapter requires bot_token",
+        "Email adapter requires imap_host",
+    ):
+        assert any(needle in msg for msg in err_msgs), needle
+
+    # _ensure_channel() failure logs redacted ERROR.
+    caplog.clear()
+
+    def boom_factory(**_kw):
+        raise RuntimeError(f"bad init {secret_val}")
+
+    bad_feishu = FeishuAdapter({"app_id": "cli_x", "app_secret": "sec_x"}, channel_factory=boom_factory)
+    with caplog.at_level(logging.ERROR, logger="freehand.gateway.adapters.feishu"):
+        bad_feishu.start(lambda _m: None)
+    assert bad_feishu.status()["state"] == "error"
+    assert any(r.levelno == logging.ERROR and "initialization failed" in r.getMessage() for r in caplog.records)
+    assert all(secret_val not in r.getMessage() for r in caplog.records)
+
+    # GatewayManager.start() and reload() log ERROR when an adapter raises or enters error state.
+    class _RaisingAdapter:
+        platform = "feishu"
+
+        def start(self, _on_msg):
+            raise RuntimeError(f"boom {secret_val}")
+
+        def stop(self):
+            return None
+
+        def status(self):
+            return {"platform": "feishu", "state": "error", "error": "boom"}
+
+    class _ErrStateAdapter:
+        platform = "discord"
+
+        def start(self, _on_msg):
+            return None
+
+        def stop(self):
+            return None
+
+        def status(self):
+            return {"platform": "discord", "state": "error", "error": f"missing pkg {secret_val}"}
+
+    store = ChannelStore(tmp_path / "channels.json")
+    mgr = GatewayManager(SimpleNamespace(), store=store, adapters={
+        "feishu": _RaisingAdapter(),
+        "discord": _ErrStateAdapter(),
+    })
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="freehand.gateway.manager"):
+        mgr.start()
+    mgr_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("feishu failed to start" in m for m in mgr_msgs)
+    assert any("discord entered error state on startup" in m for m in mgr_msgs)
+    assert all(secret_val not in m for m in mgr_msgs)
 
 
 def test_feishu_adapter_mocked_send_chunk_react_and_unreact():
@@ -424,3 +514,213 @@ def test_telegram_adapter_poll_download_chunk_edit_and_upload():
     assert any(u.endswith("/sendDocument") for u, _ in seen_calls)
     assert adapter.edit("99", "101", "updated progress") is True
     assert any(u.endswith("/editMessageText") for u, _ in seen_calls)
+
+
+def test_telegram_and_email_wait_for_first_poll_before_connected():
+    import threading
+    from freehand.gateway.adapters.email import EmailAdapter
+
+    # Telegram: initial auth error must not set connected.
+    tg_states: list[str] = []
+    tg_stop = threading.Event()
+    tg_fail = TelegramAdapter({"bot_token": "tok"})
+
+    def fail_poll(*, timeout=None):
+        assert timeout == 0
+        raise RuntimeError("unauthorized")
+
+    tg_fail.poll_once = fail_poll
+    try:
+        tg_fail._run_poll(tg_stop, tg_states.append)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+        pass
+    assert tg_states == []
+
+    # Telegram: first poll uses timeout=0, sets connected only after returning, then uses timeout=None.
+    tg_calls: list[int | None] = []
+    tg_states.clear()
+    tg_stop.clear()
+    tg_ok = TelegramAdapter({"bot_token": "tok"})
+
+    def ok_tg_poll(*, timeout=None):
+        tg_calls.append(timeout)
+        assert ("connected" in tg_states) is (len(tg_calls) >= 2)
+        if len(tg_calls) >= 2:
+            tg_stop.set()
+        return 0
+
+    tg_ok.poll_once = ok_tg_poll
+    tg_ok._run_poll(tg_stop, tg_states.append)
+    assert tg_calls == [0, None]
+    assert tg_states == ["connected"]
+
+    # Email: initial poll failure must not set connected; success sets connected only after returning.
+    em_states: list[str] = []
+    em_stop = threading.Event()
+    em_fail = EmailAdapter({
+        "imap_host": "imap.example.test",
+        "smtp_host": "smtp.example.test",
+        "address": "a@example.test",
+        "password": "pw",
+    })
+
+    def fail_em_poll():
+        raise RuntimeError("imap auth failed")
+
+    em_fail.poll_once = fail_em_poll
+    try:
+        em_fail._run_poll(em_stop, em_states.append)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+        pass
+    assert em_states == []
+
+    em_states.clear()
+    em_stop.clear()
+    em_ok = EmailAdapter({
+        "imap_host": "imap.example.test",
+        "smtp_host": "smtp.example.test",
+        "address": "a@example.test",
+        "password": "pw",
+        "poll_interval_s": 0.0,
+    })
+
+    def ok_em_poll():
+        assert em_states == []
+        em_stop.set()
+        return 0
+
+    em_ok.poll_once = ok_em_poll
+    em_ok._run_poll(em_stop, em_states.append)
+    assert em_states == ["connected"]
+
+    # Telegram: marks connected right after getUpdates succeeds (before _on_message),
+    # and stays non-connected while retrying an initial HTTP 429.
+    import io
+
+    tg_retry_states: list[str] = []
+    tg_retry_events: list[str] = []
+    tg_retry_stop = threading.Event()
+    tg_retry_calls = [0]
+
+    def tg_retry_opener(_req, timeout=0):
+        tg_retry_calls[0] += 1
+        if tg_retry_calls[0] == 1:
+            tg_retry_events.append("429")
+            err = urllib.error.HTTPError(
+                "https://api.telegram.org/botx/getUpdates",
+                429,
+                "Too Many Requests",
+                {},
+                io.BytesIO(json.dumps({"parameters": {"retry_after": 0.01}}).encode()),
+            )
+            raise err
+        tg_retry_events.append("getUpdates_ok")
+        assert tg_retry_states == []
+        return _FakeResp(json.dumps({
+            "ok": True,
+            "result": [{"update_id": 1, "message": {
+                "message_id": 10,
+                "chat": {"id": 99, "type": "private"},
+                "from": {"id": 99},
+                "text": "hi",
+            }}],
+        }).encode())
+
+    orig_wait = tg_retry_stop.wait
+    tg_retry_stop.wait = lambda _t: False if tg_retry_calls[0] == 1 else orig_wait(0)
+    tg_retry = TelegramAdapter({"bot_token": "tok"}, opener=tg_retry_opener)
+    tg_retry._on_message = lambda _m: (
+        tg_retry_events.append(f"on_message:{tg_retry_states[-1] if tg_retry_states else 'none'}"),
+        tg_retry_stop.set(),
+    )
+    tg_retry._run_poll(tg_retry_stop, lambda st: (tg_retry_states.append(st), tg_retry_events.append(f"state:{st}")))
+    assert tg_retry_states == ["connected"]
+    assert tg_retry_events == ["429", "getUpdates_ok", "state:connected", "on_message:connected"]
+
+    # Email: marks connected right after connect/login/select/search (before fetch, _on_message, logout).
+    em_seq_events: list[str] = []
+    em_seq_states: list[str] = []
+    em_seq_stop = threading.Event()
+    raw_mail = b"From: u@example.test\r\nTo: a@example.test\r\nSubject: Hi\r\nMessage-ID: <1@example.test>\r\n\r\nhello"
+
+    class _FakeImap:
+        def login(self, _u, _p):
+            em_seq_events.append("login")
+
+        def select(self, _f):
+            em_seq_events.append("select")
+
+        def search(self, *_a):
+            em_seq_events.append("search")
+            assert em_seq_states == []
+            return "OK", [b"1"]
+
+        def fetch(self, _uid, _spec):
+            em_seq_events.append(f"fetch:{em_seq_states[-1] if em_seq_states else 'none'}")
+            return "OK", [(b"1 (RFC822)", raw_mail)]
+
+        def logout(self):
+            em_seq_events.append(f"logout:{em_seq_states[-1] if em_seq_states else 'none'}")
+
+    em_seq = EmailAdapter(
+        {
+            "imap_host": "imap.example.test",
+            "smtp_host": "smtp.example.test",
+            "address": "a@example.test",
+            "password": "pw",
+            "poll_interval_s": 0.0,
+        },
+        imap_factory=lambda _h, _p: _FakeImap(),
+    )
+    em_seq._on_message = lambda _m: (
+        em_seq_events.append(f"on_message:{em_seq_states[-1] if em_seq_states else 'none'}"),
+        em_seq_stop.set(),
+    )
+    em_seq._run_poll(em_seq_stop, lambda st: (em_seq_states.append(st), em_seq_events.append(f"state:{st}")))
+    assert em_seq_states == ["connected"]
+    assert em_seq_events == [
+        "login",
+        "select",
+        "search",
+        "state:connected",
+        "fetch:connected",
+        "on_message:connected",
+        "logout:connected",
+    ]
+
+
+def test_dingtalk_and_reconnect_loop_redact_tickets(caplog):
+    import logging
+    from freehand.gateway.adapters.dingtalk import DingTalkAdapter
+    from freehand.gateway.base import ReconnectLoop
+
+    fake_ticket = "dt_secret_ticket_never_log_8821"
+    adapter = DingTalkAdapter({"client_id": "cid", "client_secret": "csec"})
+    adapter._post_json = lambda *_a, **_kw: {"endpoint": "", "ticket": fake_ticket, "code": "err"}
+    try:
+        adapter.open_stream_endpoint()
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert fake_ticket not in str(exc)
+        assert "<redacted>" in str(exc)
+
+    def boom_worker(_stop_event, _set_state):
+        raise RuntimeError(f"failed with {{'ticket': '{fake_ticket}'}} and ?ticket={fake_ticket}&a=1")
+
+    loop = ReconnectLoop("dingtalk", boom_worker, base_delay_s=0.05)
+    orig_set_state = loop.set_state
+
+    def stop_on_reconnect(state, error=None):
+        orig_set_state(state, error)
+        if state == "reconnecting":
+            loop.stop_event.set()
+
+    loop.set_state = stop_on_reconnect
+    with caplog.at_level(logging.ERROR, logger="freehand.gateway.base"):
+        loop._run()
+    err_logs = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert err_logs and all(fake_ticket not in m for m in err_logs)
+    assert all("<redacted>" in m for m in err_logs)
+    assert err_logs[0].count("<redacted>") == 2
