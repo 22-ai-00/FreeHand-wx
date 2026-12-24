@@ -14,6 +14,7 @@ import mimetypes
 import os
 import re
 import secrets
+import stat
 import subprocess
 import threading
 import time
@@ -23,6 +24,7 @@ from typing import Any, Callable
 
 from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
+from freehand.assistant import providers as asst_providers
 from freehand.gateway.chunking import chunk_markdown
 from freehand.gateway.feishu_card import (
     CHANNEL_SECRET_FIELDS,
@@ -57,7 +59,7 @@ from freehand.gateway.feishu_card import (
     normalize_secret_kind,
     protect_markdown_urls,
 )
-from freehand.gateway.security import resolve_secret
+from freehand.gateway.security import _SECRET_KEYS, resolve_secret
 from freehand.gateway.types import Attachment, InboundMessage, OutboundMessage, PlatformAdapter
 from freehand.runtime import osutil
 
@@ -87,6 +89,95 @@ _CARDKIT_PERMISSION_TOKENS = (
     "access denied",
     "forbidden",
 )
+_CUSTOM_CARD_SENSITIVE_KEY_RE = re.compile(
+    r"(?:secret|token|password|passwd|pwd|api[_-]?key|access[_-]?key|private[_-]?key|"
+    r"authorization|auth[_-]?header|credential|cookie|passphrase|bearer|trade[_-]?pin|"
+    r"(?:^|[^a-z0-9])pin(?:$|[^a-z0-9])|signing[_-]?key|session[_-]?id)"
+)
+# Keep PEM regex without re.MULTILINE so `$` matches only end-of-string for truncated keys.
+_CUSTOM_CARD_EXTRA_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"(://)[^/\s@]+:[^/\s@]*@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])(bearer\s+)\S{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{16,}"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED]"),
+)
+
+
+def _is_sensitive_card_key(key_lower: str) -> bool:
+    return any(s in key_lower for s in _SECRET_KEYS) or bool(
+        _CUSTOM_CARD_SENSITIVE_KEY_RE.search(key_lower)
+    )
+
+
+def _is_empty_secret_value(val: Any) -> bool:
+    if val is None or val == "":
+        return True
+    return isinstance(val, (dict, list, tuple)) and len(val) == 0
+
+
+def _scrub_custom_card_text(text: str) -> str:
+    """Scrub credential-shaped substrings while preserving normal prose and newlines."""
+    cleaned = text
+    for pat, repl in _CUSTOM_CARD_EXTRA_REDACT_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    for pat, repl in asst_providers._REDACT_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    return cleaned
+
+
+def _redact_custom_card_payload(obj: Any) -> Any:
+    """Recursively redact sensitive keys and credential-shaped strings without mutating inputs."""
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).strip().lower()
+            if _is_sensitive_card_key(kl):
+                if kl.endswith("_env"):
+                    if isinstance(v, str):
+                        scrubbed = _scrub_custom_card_text(v)
+                        out[k] = "[REDACTED]" if scrubbed != v else v
+                    else:
+                        out[k] = _redact_custom_card_payload(v)
+                elif _is_empty_secret_value(v):
+                    out[k] = _redact_custom_card_payload(v)
+                else:
+                    out[k] = "[REDACTED]"
+            else:
+                out[k] = _redact_custom_card_payload(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_custom_card_payload(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_redact_custom_card_payload(item) for item in obj)
+    if isinstance(obj, str):
+        return _scrub_custom_card_text(obj)
+    return obj
+
+
+def _open_private_file(path: Path, flags: int, mode_str: str):
+    """Open a regular file on POSIX without following symlinks and enforce 0600 permissions."""
+    open_flags = flags | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, open_flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("custom card action log target is not a regular file")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            os.chmod(path, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, mode_str, encoding="utf-8")
 
 
 def is_valid_feishu_mention_id(user_id: str | None) -> bool:
@@ -1393,6 +1484,80 @@ class FeishuAdapter(PlatformAdapter):
         except Exception as exc:  # noqa: BLE001
             logger.warning("Feishu secret card post-save hook failed: %s", type(exc).__name__)
 
+    def _dispatch_custom_card_action(
+        self,
+        *,
+        action_log: str,
+        ray_action: str,
+        value: dict[str, Any],
+        form_value: Any,
+        operator_id: str,
+        chat_id: str,
+        message_id: str,
+        now: float | None,
+        t: Callable[[str, str], str],
+    ) -> dict[str, Any]:
+        """Append an owner-verified custom card action event to a configured JSONL sink."""
+        inbox_path = Path(action_log).expanduser()
+        lock_path = inbox_path.with_suffix(inbox_path.suffix + ".lock")
+        redacted_value = _redact_custom_card_payload(dict(value))
+        redacted_form_value = (
+            _redact_custom_card_payload(dict(form_value)) if isinstance(form_value, dict) else {}
+        )
+        record = {
+            "ts": time.time() if now is None else float(now),
+            "status": "pending",
+            "action": ray_action,
+            "value": redacted_value,
+            "form_value": redacted_form_value,
+            "operator_id": operator_id,
+            "chat_id": chat_id,
+            "message_id": message_id,
+        }
+        try:
+            inbox_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            line = json.dumps(record, ensure_ascii=False) + "\n"
+            if os.name != "nt":
+                try:
+                    import fcntl  # POSIX advisory lock
+                except ImportError:
+                    fcntl = None  # type: ignore[assignment]
+                if fcntl is not None:
+                    with _open_private_file(lock_path, os.O_RDWR | os.O_CREAT, "a+") as lf:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                        try:
+                            with _open_private_file(
+                                inbox_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, "a"
+                            ) as fh:
+                                fh.write(line)
+                        finally:
+                            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                else:
+                    with self._lock:
+                        with _open_private_file(
+                            inbox_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, "a"
+                        ) as fh:
+                            fh.write(line)
+            else:
+                with self._lock:
+                    with open(inbox_path, "a", encoding="utf-8") as fh:
+                        fh.write(line)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu custom card action sink failed: %s", type(exc).__name__)
+            return {
+                "toast": {
+                    "type": "error",
+                    "content": t("卡片操作记录失败，请稍后重试", "Failed to record card action."),
+                }
+            }
+        toast_type = str(redacted_value.get("toast_type") or "info").strip().lower()
+        if toast_type not in ("info", "success", "warning", "error"):
+            toast_type = "info"
+        toast_text = str(redacted_value.get("toast") or "").strip() or t(
+            "已收到卡片操作，正在处理…", "Card action received, processing…"
+        )
+        return {"toast": {"type": toast_type, "content": toast_text}}
+
     def handle_card_action_dict(self, event_dict: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
         """Handle Feishu card.action.trigger payload with owner-only gate and zero secret logging."""
         lang = i18n.resolve_language(self._home_root)
@@ -1469,6 +1634,22 @@ class FeishuAdapter(PlatformAdapter):
                                  "Only a paired owner may submit this secret card."),
                 }
             }
+
+        # Generic custom card action sink (owner-only, opt-in via env var).
+        if ray_action and ray_action not in ("secret_submit", "secret_cancel"):
+            action_log = os.environ.get("FREEHAND_FEISHU_CARD_ACTION_LOG", "").strip()
+            if action_log:
+                return self._dispatch_custom_card_action(
+                    action_log=action_log,
+                    ray_action=ray_action,
+                    value=value,
+                    form_value=action.get("form_value"),
+                    operator_id=operator_id,
+                    chat_id=open_chat_id,
+                    message_id=open_message_id,
+                    now=now,
+                    t=t,
+                )
 
         nonce = str(value.get("nonce") or "").strip()
         if ray_action not in ("secret_submit", "secret_cancel") or not nonce:
