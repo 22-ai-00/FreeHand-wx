@@ -581,3 +581,279 @@ for line in sys.stdin:
     monkeypatch.delenv("HERMES_COPILOT_ACP_COMMAND")
     monkeypatch.setenv("COPILOT_CLI_PATH", good)
     assert sub_bridge.resolve_copilot_acp_command()[0] == good
+
+
+def test_render_parked_messages_preserves_head_and_latest_tail_under_byte_budget() -> None:
+    """Regression test: large transcripts must never drop the latest user turn at the tail."""
+    msgs = [{"role": "system", "content": "You are Ray."}]
+    for i in range(60):
+        msgs.append({"role": "user", "content": f"old turn {i} " + ("x" * 4000)})
+    msgs.append({"role": "user", "content": "LATEST_USER_MESSAGE_MUST_SURVIVE"})
+
+    rendered = sub_bridge._render_parked_messages(
+        msgs,
+        directive="DIRECTIVE_HEADER",
+        max_bytes=36_000,
+    )
+    assert len(rendered.encode("utf-8")) <= 36_000
+    assert rendered.startswith("DIRECTIVE_HEADER")
+    assert "<SYSTEM_INSTRUCTIONS>" in rendered and "You are Ray." in rendered
+    assert "<HISTORICAL_CONTEXT>" in rendered and "earlier turns omitted" in rendered
+    assert "<ACTIVE_REQUEST>" in rendered
+    req_start = rendered.index("<ACTIVE_REQUEST>")
+    assert "LATEST_USER_MESSAGE_MUST_SURVIVE" in rendered[req_start:]
+    assert "old turn 0" not in rendered[req_start:]
+
+
+def test_render_parked_messages_small_payload_unchanged() -> None:
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+    ]
+    rendered = sub_bridge._render_parked_messages(msgs, directive="DIR", max_bytes=36_000)
+    assert "DIR" in rendered
+    assert "hello" in rendered
+    assert "earlier turns omitted" not in rendered
+
+
+def test_default_byte_budget_and_env_override(monkeypatch) -> None:
+    assert sub_bridge._PARKED_PROMPT_MAX_BYTES == 160_000
+    monkeypatch.delenv("FREEHAND_AGY_PROMPT_MAX_BYTES", raising=False)
+    assert sub_bridge._resolve_agy_prompt_max_bytes() == 160_000
+    monkeypatch.setenv("FREEHAND_AGY_PROMPT_MAX_BYTES", "12345")
+    assert sub_bridge._resolve_agy_prompt_max_bytes() == 12_345
+    assert sub_bridge._resolve_agy_prompt_max_bytes(4000) == 4000
+    monkeypatch.setenv("FREEHAND_AGY_PROMPT_MAX_BYTES", "not-a-number")
+    assert sub_bridge._resolve_agy_prompt_max_bytes() == 160_000
+    monkeypatch.setenv("FREEHAND_AGY_PROMPT_MAX_BYTES", "-10")
+    assert sub_bridge._resolve_agy_prompt_max_bytes() == 160_000
+
+
+def test_render_parked_messages_strict_utf8_invariant_multibyte_and_tiny_budgets() -> None:
+    multibyte_msgs = [
+        {"role": "system", "content": "系统人设🚀" * 200},
+        {"role": "user", "content": "历史消息😀中文测试" * 500},
+        {"role": "assistant", "content": "回复内容🔥" * 500},
+        {"role": "user", "content": "最新问题🎯请完整处理" * 30},
+    ]
+    for limit in (500, 200, 80, 25):
+        out = sub_bridge._render_parked_messages(
+            multibyte_msgs,
+            directive="MCP_DIR",
+            max_bytes=limit,
+        )
+        encoded = out.encode("utf-8")
+        assert len(encoded) <= limit
+        assert encoded.decode("utf-8") == out
+
+    giant_single = [
+        {"role": "system", "content": "Ray"},
+        {"role": "user", "content": "头部标识 " + ("汉😀" * 80_000) + " 尾部标识"},
+    ]
+    out_giant = sub_bridge._render_parked_messages(
+        giant_single,
+        directive="KEEP_DIRECTIVE",
+        max_bytes=160_000,
+    )
+    assert len(out_giant.encode("utf-8")) <= 160_000
+    assert out_giant.startswith("KEEP_DIRECTIVE")
+    assert "头部标识" in out_giant and "尾部标识" in out_giant
+
+    oversized_delta = [
+        {"role": "user", "content": "DELTA_OLD " + ("中" * 40_000)},
+        {"role": "user", "content": "DELTA_LATEST_REQUEST"},
+    ]
+    out_delta = sub_bridge._render_parked_messages(oversized_delta, directive="", max_bytes=2000)
+    assert len(out_delta.encode("utf-8")) <= 2000
+    assert "DELTA_LATEST_REQUEST" in out_delta
+
+
+def test_render_parked_messages_never_trims_directive_on_huge_system_prompt() -> None:
+    """Codex P2 regression: trimming a huge system prompt must never trim the MCP directive."""
+    directive = "PARKED_MCP_DIRECTIVE_MUST_SURVIVE"
+    msgs = [
+        {"role": "system", "content": "SYS_HEAD " + ("S" * 80_000) + " SYS_TAIL"},
+        {"role": "user", "content": "LATEST_QUESTION_AFTER_HUGE_SYS"},
+    ]
+    for limit in (2000, 36_000):
+        out = sub_bridge._render_parked_messages(msgs, directive=directive, max_bytes=limit)
+        assert len(out.encode("utf-8")) <= limit
+        assert out.startswith(directive)
+        assert "SYS_HEAD" in out and "SYS_TAIL" in out
+        assert "LATEST_QUESTION_AFTER_HUGE_SYS" in out
+
+
+def test_render_parked_messages_protects_assistant_context_bootstrap_in_500kb_transcript() -> None:
+    """Ray amnesia regression: leading <context><assistant-context> user block stays protected."""
+    bootstrap_standalone = (
+        "<context>\n"
+        '<assistant-context home="/home/ray">\n'
+        "SELF_MARKER\nUSER_MARKER\nMEMORY_MARKER\n"
+        "</assistant-context>\n"
+        "</context>"
+    )
+    for combined in (False, True):
+        first_user = (
+            bootstrap_standalone + ("\n\nFIRST_REAL_TURN_QUESTION" if combined else "")
+        )
+        msgs = [
+            {"role": "system", "content": "prompt.md short system prompt"},
+            {"role": "user", "content": first_user},
+        ]
+        for i in range(130):
+            msgs.append({"role": "user", "content": f"old user {i} " + ("x" * 2000)})
+            msgs.append({"role": "assistant", "content": f"old reply {i} " + ("y" * 2000)})
+        msgs.append({"role": "user", "content": "LATEST_REAL_REQUEST"})
+
+        out = sub_bridge._render_parked_messages(msgs, directive="DIR", max_bytes=160_000)
+        assert len(out.encode("utf-8")) <= 160_000
+        sys_start = out.index("<SYSTEM_INSTRUCTIONS>")
+        sys_end = out.index("</SYSTEM_INSTRUCTIONS>")
+        sys_section = out[sys_start:sys_end]
+        assert "prompt.md short system prompt" in sys_section
+        for marker in ("SELF_MARKER", "USER_MARKER", "MEMORY_MARKER"):
+            assert marker in sys_section
+        if combined:
+            assert "FIRST_REAL_TURN_QUESTION" not in sys_section
+        req_section = out[out.index("<ACTIVE_REQUEST>") : out.index("</ACTIVE_REQUEST>")]
+        assert "LATEST_REAL_REQUEST" in req_section
+
+
+def test_render_parked_messages_pins_latest_real_user_and_isolates_progress() -> None:
+    msgs = [
+        {"role": "system", "content": "Ray sys"},
+        {"role": "user", "content": "OLD_COMPLETED_TASK_ALPHA"},
+        {"role": "assistant", "content": "Done alpha."},
+        {"role": "user", "content": "CURRENT_ACTIVE_TASK_BETA"},
+        {
+            "role": "assistant",
+            "content": "Checking logs.",
+            "tool_calls": [
+                {"id": "call_prog1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"ls"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_prog1", "content": "LOG_HEAD " + ("L" * 200_000) + " LOG_TAIL"},
+        {"role": "user", "content": "[harness] turn 7 | context 12,000 tokens"},
+        {"role": "user", "content": "[status] turn 7 | ok"},
+    ]
+    out = sub_bridge._render_parked_messages(msgs, directive="DIR", max_bytes=160_000)
+    assert len(out.encode("utf-8")) <= 160_000
+
+    hist_sec = out[out.index("<HISTORICAL_CONTEXT>") : out.index("</HISTORICAL_CONTEXT>")]
+    req_sec = out[out.index("<ACTIVE_REQUEST>") : out.index("</ACTIVE_REQUEST>")]
+    prog_sec = out[out.index("<ACTIVE_REQUEST_PROGRESS>") : out.index("</ACTIVE_REQUEST_PROGRESS>")]
+
+    assert sub_bridge._HIST_DISCLAIMER in hist_sec
+    assert "OLD_COMPLETED_TASK_ALPHA" in hist_sec
+    assert "CURRENT_ACTIVE_TASK_BETA" in req_sec
+    assert "[harness]" not in req_sec and "[status]" not in req_sec
+    assert sub_bridge._PROG_DISCLAIMER in prog_sec
+    assert "[harness] turn 7" in prog_sec and "[status] turn 7" in prog_sec
+    assert "LOG_HEAD" in prog_sec and "LOG_TAIL" in prog_sec
+
+
+def test_render_parked_messages_stage1_compresses_old_tools_and_stage2_drops_orphan_tools() -> None:
+    # Stage 1: 8 historical tool turns (~120KB) under 80KB compresses oldest 4 and keeps latest 4 full.
+    msgs_s1: list[dict[str, Any]] = [{"role": "system", "content": "Ray sys"}]
+    for i in range(8):
+        cid = f"c_{i}"
+        msgs_s1.append({"role": "user", "content": f"ask {i}"})
+        msgs_s1.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": cid, "type": "function", "function": {"name": "bash", "arguments": f'{{"i":{i}}}'}}
+            ],
+        })
+        msgs_s1.append({"role": "tool", "tool_call_id": cid, "content": f"TOOL_{i}_" + ("Z" * 15_000)})
+    msgs_s1.append({"role": "user", "content": "FINAL_REQUEST"})
+
+    out_s1 = sub_bridge._render_parked_messages(msgs_s1, directive="DIR", max_bytes=80_000)
+    assert len(out_s1.encode("utf-8")) <= 80_000
+    assert "earlier turns omitted" not in out_s1
+    assert "summarized from" in out_s1
+    for i in range(4, 8):
+        assert f"TOOL_{i}_" + ("Z" * 15_000) in out_s1
+    for i in range(4):
+        assert f"TOOL_{i}_" + ("Z" * 15_000) not in out_s1
+
+    # Stage 2: aggressive drop leaves no orphan leading tool result or dangling call_id.
+    msgs_s2: list[dict[str, Any]] = [{"role": "system", "content": "Ray sys"}]
+    for i in range(25):
+        cid = f"pair_{i}"
+        msgs_s2.append({"role": "user", "content": f"user turn {i} " + ("U" * 800)})
+        msgs_s2.append({
+            "role": "assistant",
+            "content": f"asst turn {i}",
+            "tool_calls": [
+                {"id": cid, "type": "function", "function": {"name": "bash", "arguments": f'{{"i":{i}}}'}}
+            ],
+        })
+        msgs_s2.append({"role": "tool", "tool_call_id": cid, "content": f"RESULT_{i}_" + ("R" * 1800)})
+    msgs_s2.append({"role": "user", "content": "NEWEST_REQUEST"})
+
+    out_s2 = sub_bridge._render_parked_messages(msgs_s2, directive="DIR", max_bytes=12_000)
+    assert len(out_s2.encode("utf-8")) <= 12_000
+    hist_s2 = out_s2[out_s2.index("<HISTORICAL_CONTEXT>") : out_s2.index("</HISTORICAL_CONTEXT>")]
+    import re
+
+    tool_matches = list(re.finditer(r"\[Tool result \(call_id=(pair_\d+)\)\]", hist_s2))
+    assert tool_matches
+    first_tool_pos = tool_matches[0].start()
+    first_user_or_asst = min(
+        [p for p in (hist_s2.find("[User]\n"), hist_s2.find("[Assistant]\n")) if p >= 0]
+    )
+    assert first_user_or_asst < first_tool_pos
+    for m in tool_matches:
+        cid = m.group(1)
+        assert f"id={cid}]" in hist_s2[: m.start()]
+
+
+def test_render_parked_messages_small_delta_passthrough() -> None:
+    delta = [{"role": "tool", "tool_call_id": "c1", "content": "ok"}, {"role": "user", "content": "next"}]
+    out = sub_bridge._render_parked_messages(delta, directive="", max_bytes=160_000)
+    assert "<SYSTEM_INSTRUCTIONS>" not in out
+    assert "<HISTORICAL_CONTEXT>" not in out
+    assert "<ACTIVE_REQUEST>" not in out
+    assert "[Tool result (call_id=c1)]\nok" in out
+    assert "[User]\nnext" in out
+
+
+def test_agy_acp_session_aborted_sse_and_empty_complete_turn(tmp_path, monkeypatch) -> None:
+    fake_agy = _make_script(tmp_path / "agy", _FAKE_PARKED_AGY)
+    monkeypatch.setenv("FAKE_ACP_MODE", "parked")
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ.get('PATH', '')}")
+    mgr = sub_bridge.AgyACPSessionManager()
+    try:
+        gen = mgr.stream_turn(
+            "sse-abort",
+            "agy-sub/gemini-4-neon",
+            [{"role": "user", "content": "hi"}],
+            [],
+            model_id="gemini-4-neon",
+            effort="",
+            timeout_s=10.0,
+            binary=fake_agy,
+        )
+        first_chunk = next(gen)
+        assert b"chat.completion.chunk" in first_chunk
+        assert mgr.get_session("sse-abort") is not None
+        gen.close()
+        assert mgr.get_session("sse-abort") is None
+
+        sess = mgr.begin_turn(
+            "empty-turn",
+            [{"role": "user", "content": "hello"}],
+            [],
+            model_id="gemini-4-neon",
+            effort="",
+            timeout_s=10.0,
+            binary=fake_agy,
+        )
+        before_hashes = list(sess.synced_hashes)
+        sess.complete_turn("   ", {})
+        assert sess.synced_hashes == before_hashes
+        sess.complete_turn("actual reply", {})
+        assert len(sess.synced_hashes) == len(before_hashes) + 1
+    finally:
+        mgr.shutdown()
