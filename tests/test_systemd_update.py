@@ -219,6 +219,18 @@ def test_detect_active_systemd_services_respects_environment_files(tmp_path, iso
             platform="linux",
             unit_dirs={"user": [], "system": []},
         ) == []
+        with pytest.raises(RuntimeError, match="Refusing direct in-place update"):
+            gw_service.detect_active_systemd_services(
+                runner=lambda cmd, env=None, s=bad_show: (
+                    (0, s, "")
+                    if ("--user" in cmd and cmd[3] == "freehand-gateway.service")
+                    else (0, "LoadState=not-found\n", "")
+                ),
+                proc_root=proc_root,
+                platform="linux",
+                unit_dirs={"user": [], "system": []},
+                raise_on_indeterminate=True,
+            )
 
     # 3. Matching EnvironmentFiles (+ optional missing file) must be accepted.
     show_match = (
@@ -748,6 +760,20 @@ def test_cli_update_systemd_flags_and_dispatch(tmp_path, monkeypatch, capsys):
     assert "freehand-gateway.service" in out
     assert "journalctl --user -u freehand-update-xyz.service" in out
     assert seen[-1]["cmd"] == ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"]
+
+    # Indeterminate active unit (e.g. unreadable EnvironmentFile) must refuse direct update.
+    def raise_indeterminate(**kwargs):
+        assert kwargs.get("raise_on_indeterminate") is True
+        raise RuntimeError("Cannot verify home ownership for active systemd unit freehand-gateway.service")
+
+    monkeypatch.setattr(gw_service, "detect_active_systemd_services", raise_indeterminate)
+    monkeypatch.setattr(
+        cli.subprocess,
+        "call",
+        lambda cmd: (_ for _ in ()).throw(AssertionError("must not fall through to direct update")),
+    )
+    assert cli.main(["update"]) == 1
+    assert "Cannot verify home ownership" in capsys.readouterr().err
 
     # Linux with NO active systemd services falls back to direct subprocess.call.
     monkeypatch.setattr(gw_service, "detect_active_systemd_services", lambda **kwargs: [])

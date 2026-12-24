@@ -1321,47 +1321,63 @@ def _parse_systemd_environment(raw_env: str) -> dict[str, str]:
     return env_map
 
 
-def _systemd_unit_matches_home(
+def _evaluate_systemd_unit_home(
     props: dict[str, str],
     *,
     require_explicit: bool = False,
-) -> bool:
-    """Verify a systemd unit's Environment/EnvironmentFiles target the active Ray/FreeHand home."""
+) -> str:
+    """Classify a unit's Environment/EnvironmentFiles as 'match', 'mismatch', or 'indeterminate'."""
     unit_env = _parse_systemd_environment(props.get("Environment", ""))
+    indeterminate = False
     for raw_path, ignore_errors in _parse_systemd_environment_files(props.get("EnvironmentFiles", "")):
         resolved_raw = raw_path.replace("%h", str(Path.home()))
         if any(ch in resolved_raw for ch in ("%", "*", "?", "[")):
-            return False
+            indeterminate = True
+            continue
         ef_path = Path(resolved_raw).expanduser()
         try:
             exists = ef_path.exists()
         except OSError:
-            return False
+            indeterminate = True
+            continue
         if not exists:
             if ignore_errors:
                 continue
-            return False
+            indeterminate = True
+            continue
         ef_vars = _read_systemd_environment_file(ef_path)
         if ef_vars is None:
-            return False
+            indeterminate = True
+            continue
         # systemd applies EnvironmentFile= after Environment=, so file values override directive values.
         unit_env.update(ef_vars)
+    if indeterminate:
+        return "indeterminate"
     cur_fh = auth.home().expanduser().resolve()
     cur_ah = assistant_home.assistant_home().expanduser().resolve()
     unit_fh = unit_env.get("FREEHAND_HOME")
     unit_ah = unit_env.get("FREEHAND_ASSISTANT_HOME")
     if unit_fh:
         if Path(unit_fh).expanduser().resolve() != cur_fh:
-            return False
+            return "mismatch"
     if unit_ah:
         if Path(unit_ah).expanduser().resolve() != cur_ah:
-            return False
+            return "mismatch"
     if unit_fh or unit_ah:
-        return True
+        return "match"
     if require_explicit:
-        return False
+        return "mismatch"
     default_fh = (Path.home() / ".freehand").expanduser().resolve()
-    return cur_fh == default_fh
+    return "match" if cur_fh == default_fh else "mismatch"
+
+
+def _systemd_unit_matches_home(
+    props: dict[str, str],
+    *,
+    require_explicit: bool = False,
+) -> bool:
+    """Verify a systemd unit's Environment/EnvironmentFiles target the active Ray/FreeHand home."""
+    return _evaluate_systemd_unit_home(props, require_explicit=require_explicit) == "match"
 
 
 def _discover_installed_systemd_units(
@@ -1542,6 +1558,7 @@ def detect_active_systemd_services(
     platform: str = "auto",
     scopes: Sequence[str] = ("user", "system"),
     unit_dirs: dict[str, Sequence[Path]] | Sequence[Path] | None = None,
+    raise_on_indeterminate: bool = False,
 ) -> list[dict[str, Any]]:
     """Detect all active/activating FreeHand/Ray Linux systemd services across requested scopes."""
     if resolve_platform(platform) != "linux":
@@ -1617,14 +1634,32 @@ def detect_active_systemd_services(
 
         is_known_ray_unit = unit_name in _DEFAULT_UPDATE_SYSTEMD_UNITS
         if source == "pid_cgroup" and daemon_pid is not None and int(daemon_pid) > 0:
-            matched = (main_pid == int(daemon_pid)) or _systemd_unit_matches_home(
+            if main_pid != int(daemon_pid):
+                verdict = _evaluate_systemd_unit_home(
+                    props,
+                    require_explicit=not is_known_ray_unit,
+                )
+                if verdict == "indeterminate" and raise_on_indeterminate:
+                    raise RuntimeError(
+                        f"Cannot verify home ownership for active systemd unit {unit_name} ({cand_scope} scope): "
+                        "an EnvironmentFile could not be read or resolved. Refusing direct in-place update; "
+                        "re-run with sufficient permissions or stop/upgrade/start the service manually."
+                    )
+                if verdict != "match":
+                    continue
+        else:
+            verdict = _evaluate_systemd_unit_home(
                 props,
                 require_explicit=not is_known_ray_unit,
             )
-            if not matched:
+            if verdict == "indeterminate" and raise_on_indeterminate:
+                raise RuntimeError(
+                    f"Cannot verify home ownership for active systemd unit {unit_name} ({cand_scope} scope): "
+                    "an EnvironmentFile could not be read or resolved. Refusing direct in-place update; "
+                    "re-run with sufficient permissions or stop/upgrade/start the service manually."
+                )
+            if verdict != "match":
                 continue
-        elif not _systemd_unit_matches_home(props, require_explicit=not is_known_ray_unit):
-            continue
 
         active_services.append({
             "managed_by": "systemd",

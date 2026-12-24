@@ -3747,7 +3747,14 @@ def cmd_update(args: argparse.Namespace | None) -> int:
                 daemon_pid = int(st["pid"])
         except Exception:  # noqa: BLE001
             daemon_pid = None
-        active_services = gw_service.detect_active_systemd_services(daemon_pid=daemon_pid)
+        try:
+            active_services = gw_service.detect_active_systemd_services(
+                daemon_pid=daemon_pid,
+                raise_on_indeterminate=True,
+            )
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         if active_services:
             in_same_cgroup = any(bool(s.get("in_same_cgroup")) for s in active_services)
             will_wait = (not in_same_cgroup) and (not no_wait)
