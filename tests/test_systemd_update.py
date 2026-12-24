@@ -481,6 +481,80 @@ def test_run_systemd_safe_update_outside_cgroup_and_system_scope(tmp_path):
     assert not any(arg.startswith("--setenv=XDG_RUNTIME_DIR=") for arg in cmds[2])
     assert not any(arg.startswith("--setenv=DBUS_SESSION_BUS_ADDRESS=") for arg in cmds[2])
     assert res_sys["journal_cmd"].startswith("journalctl -u ")
+    assert res_sys["upgrade_user"] == ""
+
+    # System-scope service configured with a non-root User= drops privileges for the upgrade command only.
+    res_sys_user = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "system", "user": "alice", "in_same_cgroup": False}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/home/alice/ray[all]"],
+        runner=fake_runner,
+        env={"HOME": "/root", "PATH": "/usr/bin:/bin"},
+    )
+    assert res_sys_user["upgrade_user"] == "alice"
+    sep_sys = cmds[3].index("--")
+    script_sys = cmds[3][sep_sys + 3]
+    assert 'if [ "$(id -u)" -eq 0 ]; then' in script_sys
+    assert "runuser -p -u alice -- " in script_sys or "setpriv --reuid=" in script_sys
+    assert script_sys.index(" stop ") < script_sys.index("uv tool install") < script_sys.index(" start ")
+
+    # Conflicting non-root service users in system scope must refuse rather than guess.
+    with pytest.raises(RuntimeError, match="different users"):
+        gw_service.run_systemd_safe_update(
+            [
+                {"unit": "freehand-gateway.service", "scope": "system", "user": "alice", "in_same_cgroup": False},
+                {"unit": "freehand-daemon.service", "scope": "system", "user": "bob", "in_same_cgroup": False},
+            ],
+            ["uv", "tool", "upgrade", "freehand-ai"],
+            runner=fake_runner,
+        )
+
+    # Explicit non-root User= resolved via pwd uses setpriv + service user's HOME.
+    if os.name != "nt":
+        import pwd
+        import types
+
+        mp = pytest.MonkeyPatch()
+        try:
+            mp.setattr(
+                pwd,
+                "getpwnam",
+                lambda name: types.SimpleNamespace(pw_name=name, pw_uid=1001, pw_gid=1002, pw_dir="/home/alice"),
+            )
+            res_sys_pwd = gw_service.run_systemd_safe_update(
+                [{"unit": "freehand-gateway.service", "scope": "system", "user": "alice", "in_same_cgroup": False}],
+                ["uv", "tool", "install", "--force", "--reinstall", "/home/alice/ray[all]"],
+                runner=fake_runner,
+                env={"HOME": "/root", "PATH": "/usr/bin:/bin"},
+            )
+            assert res_sys_pwd["upgrade_user"] == "alice"
+            assert "--setenv=HOME=/home/alice" in cmds[-1]
+            sep_pwd = cmds[-1].index("--")
+            script_pwd = cmds[-1][sep_pwd + 3]
+            assert "setpriv --reuid=1001 --regid=1002 --init-groups -- " in script_pwd
+        finally:
+            mp.undo()
+
+    # Missing both setpriv and runuser fails closed before stopping services.
+    mp2 = pytest.MonkeyPatch()
+    try:
+        mp2.setattr(
+            gw_service,
+            "_resolve_linux_binary",
+            lambda name, env, runner=None: (
+                f"/usr/bin/{name}" if name in ("systemctl", "systemd-run") else None
+            ),
+        )
+        mp2.setattr(gw_service.shutil, "which", lambda name, path=None: None)
+        real_is_file = Path.is_file
+        mp2.setattr(
+            Path,
+            "is_file",
+            lambda self: False if self.name == "runuser" else real_is_file(self),
+        )
+        with pytest.raises(RuntimeError, match="refusing to run the upgrade as root"):
+            gw_service._resolve_privdrop_prefix("alice", 1001, 1001, {"PATH": "/nonexistent"}, runner=None)
+    finally:
+        mp2.undo()
 
 
 def test_run_systemd_safe_update_guards_mixed_scopes_and_missing_binaries(monkeypatch):

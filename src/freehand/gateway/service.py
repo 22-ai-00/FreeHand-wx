@@ -121,6 +121,7 @@ _SYSTEMD_SHOW_PROPS: tuple[str, ...] = (
     "KillMode",
     "Restart",
     "FragmentPath",
+    "User",
     "Environment",
     "EnvironmentFiles",
 )
@@ -1523,6 +1524,7 @@ def detect_managed_systemd_service(
             "kill_mode": props.get("KillMode", ""),
             "restart_policy": props.get("Restart", ""),
             "fragment_path": props.get("FragmentPath", ""),
+            "user": props.get("User", ""),
             "in_same_cgroup": is_same_systemd_cgroup(
                 unit_name,
                 scope=cand_scope,
@@ -1635,6 +1637,7 @@ def detect_active_systemd_services(
             "kill_mode": props.get("KillMode", ""),
             "restart_policy": props.get("Restart", ""),
             "fragment_path": props.get("FragmentPath", ""),
+            "user": props.get("User", ""),
             "in_same_cgroup": is_same_systemd_cgroup(
                 unit_name,
                 scope=cand_scope,
@@ -1918,6 +1921,110 @@ def _build_systemd_update_env(scope: str, sub_env: dict[str, str], resolved_upgr
     return result
 
 
+def _resolve_system_upgrade_user(
+    services: Sequence[dict[str, Any]],
+    *,
+    runner: CommandRunner | None,
+) -> tuple[str, int | None, int | None, str | None] | None:
+    """Resolve the non-root account that should execute the upgrade inside a system-scope unit."""
+    explicit_users: list[str] = []
+    saw_explicit_root = False
+    for svc in services:
+        raw_user = str(svc.get("user") or "").strip()
+        if not raw_user:
+            continue
+        if raw_user in ("root", "0"):
+            saw_explicit_root = True
+            continue
+        if raw_user not in explicit_users:
+            explicit_users.append(raw_user)
+
+    if len(explicit_users) > 1:
+        raise RuntimeError(
+            "Active system-scope Ray/FreeHand units run as different users "
+            f"({', '.join(explicit_users)}); refusing to guess which account should run the upgrade."
+        )
+
+    target: str | None = explicit_users[0] if explicit_users else None
+    if target is None and saw_explicit_root:
+        return None
+
+    try:
+        import pwd
+    except ImportError:
+        pwd = None  # type: ignore[assignment]
+
+    if target is None and runner is None:
+        try:
+            prefix_uid = int(os.stat(Path(sys.prefix).resolve()).st_uid)
+        except OSError:
+            prefix_uid = 0
+        if prefix_uid != 0:
+            if pwd is not None:
+                try:
+                    pw = pwd.getpwuid(prefix_uid)
+                    return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir
+                except KeyError:
+                    pass
+            raise RuntimeError(
+                f"Cannot determine account name for non-root tool owner UID {prefix_uid}; "
+                "refusing to run system-scope upgrade as root."
+            )
+        return None
+
+    if target is None:
+        return None
+
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(int(target)) if target.isdigit() else pwd.getpwnam(target)
+            return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir
+        except (KeyError, ValueError):
+            pass
+    if runner is None:
+        raise RuntimeError(
+            f"Configured system-scope service user {target!r} was not found; "
+            "refusing to run upgrade as root."
+        )
+    return target, None, None, None
+
+
+def _resolve_privdrop_prefix(
+    target_user: str,
+    uid: int | None,
+    gid: int | None,
+    env: dict[str, str],
+    *,
+    runner: CommandRunner | None,
+) -> list[str]:
+    """Build a privilege-drop command prefix so root-run system units upgrade as the service user."""
+    if uid is not None and gid is not None:
+        setpriv_bin = _resolve_linux_binary("setpriv", env, runner=runner)
+        if setpriv_bin:
+            return [setpriv_bin, f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--"]
+
+    runuser_bin: str | None = None
+    if runner is not None:
+        runuser_bin = "runuser"
+    else:
+        found = shutil.which("runuser", path=env.get("PATH"))
+        if found:
+            runuser_bin = found
+        else:
+            for candidate in ("/usr/sbin/runuser", "/sbin/runuser"):
+                p = Path(candidate)
+                if p.is_file() and os.access(p, os.X_OK):
+                    runuser_bin = str(p)
+                    break
+    if runuser_bin:
+        return [runuser_bin, "-p", "-u", target_user, "--"]
+
+    raise RuntimeError(
+        f"System-scope service runs as non-root user {target_user!r}, but neither `setpriv` nor "
+        "`runuser` was found; refusing to run the upgrade as root and leave root-owned files."
+    )
+
+
 def _build_systemd_update_script(
     *,
     ctl: str,
@@ -1926,6 +2033,7 @@ def _build_systemd_update_script(
     upgrade_cmd: Sequence[str],
     delay_s: float,
     health_timeout_s: int = 20,
+    upgrade_privdrop_prefix: Sequence[str] | None = None,
 ) -> str:
     ctl_prefix = shlex.quote(ctl) if scope == "system" else f"{shlex.quote(ctl)} --user"
     units_q = " ".join(shlex.quote(u) for u in units)
@@ -1940,7 +2048,19 @@ def _build_systemd_update_script(
         f"{ctl_prefix} stop {units_q} || stop_rc=$?",
         "upgrade_rc=0",
         'if [ "$stop_rc" -eq 0 ]; then',
-        f"  {upgrade_q} || upgrade_rc=$?",
+    ])
+    if upgrade_privdrop_prefix:
+        privdrop_q = " ".join(shlex.quote(str(part)) for part in upgrade_privdrop_prefix)
+        lines.extend([
+            '  if [ "$(id -u)" -eq 0 ]; then',
+            f"    {privdrop_q} {upgrade_q} || upgrade_rc=$?",
+            "  else",
+            f"    {upgrade_q} || upgrade_rc=$?",
+            "  fi",
+        ])
+    else:
+        lines.append(f"  {upgrade_q} || upgrade_rc=$?")
+    lines.extend([
         "else",
         '  upgrade_rc="$stop_rc"',
         "fi",
@@ -2048,10 +2168,29 @@ def run_systemd_safe_update(
         )
     resolved_upgrade = [resolved_bin, *(str(arg) for arg in upgrade_cmd[1:])]
 
+    system_owner: tuple[str, int | None, int | None, str | None] | None = None
+    privdrop_prefix: list[str] = []
+    if resolved_scope == "system":
+        system_owner = _resolve_system_upgrade_user(services, runner=runner)
+        if system_owner is not None:
+            owner_name, owner_uid, owner_gid, _owner_home = system_owner
+            privdrop_prefix = _resolve_privdrop_prefix(
+                owner_name,
+                owner_uid,
+                owner_gid,
+                sub_env,
+                runner=runner,
+            )
+
     ctl_prefix = shlex.quote(ctl) if resolved_scope == "system" else f"{shlex.quote(ctl)} --user"
     units_q = " ".join(shlex.quote(u) for u in units)
     upgrade_q = " ".join(shlex.quote(p) for p in resolved_upgrade)
-    manual_cmd = f"{ctl_prefix} stop {units_q} && {upgrade_q} && {ctl_prefix} start {units_q}"
+    manual_upgrade_q = (
+        f"{' '.join(shlex.quote(p) for p in privdrop_prefix)} {upgrade_q}"
+        if privdrop_prefix
+        else upgrade_q
+    )
+    manual_cmd = f"{ctl_prefix} stop {units_q} && {manual_upgrade_q} && {ctl_prefix} start {units_q}"
 
     srun = _resolve_linux_binary("systemd-run", sub_env, runner=runner)
     if not srun:
@@ -2074,6 +2213,8 @@ def run_systemd_safe_update(
         else f"journalctl --user -u {shlex.quote(transient_unit)}"
     )
     safe_setenv = _build_systemd_update_env(resolved_scope, sub_env, resolved_bin)
+    if system_owner is not None and system_owner[3]:
+        safe_setenv["HOME"] = system_owner[3]
     script = _build_systemd_update_script(
         ctl=ctl,
         scope=resolved_scope,
@@ -2081,6 +2222,7 @@ def run_systemd_safe_update(
         upgrade_cmd=resolved_upgrade,
         delay_s=effective_delay,
         health_timeout_s=health_timeout_s,
+        upgrade_privdrop_prefix=privdrop_prefix,
     )
 
     run_cmd = [srun]
@@ -2137,6 +2279,7 @@ def run_systemd_safe_update(
         "transient_unit": transient_unit,
         "delay_s": effective_delay,
         "upgrade_cmd": resolved_upgrade,
+        "upgrade_user": system_owner[0] if system_owner is not None else "",
         "returncode": int(rc),
         "stdout": out,
         "stderr": err,
