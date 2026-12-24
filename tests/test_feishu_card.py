@@ -974,3 +974,71 @@ def test_cot_card_spec_title_timeline_and_adapter_lifecycle():
     assert len(upd_card["body"]["elements"][0]["columns"]) == 1
     assert upd_card["body"]["elements"][0]["columns"][0]["elements"][0]["expanded"] is False
     assert f"done [{oauth}]({oauth})" in json.dumps(upd_card, ensure_ascii=False)
+
+
+def test_generic_custom_card_action_sink_owner_and_unauthorized(tmp_path, monkeypatch):
+    import json
+    from freehand.gateway.adapters.feishu import FeishuAdapter
+
+    inbox = tmp_path / "custom-card-actions.jsonl"
+    monkeypatch.setenv("FREEHAND_FEISHU_CARD_ACTION_LOG", str(inbox))
+
+    adapter = FeishuAdapter.__new__(FeishuAdapter)
+    adapter._lock = __import__("threading").RLock()
+    adapter._secret_nonces = {}
+    adapter._on_stop_turn = None
+    adapter._home_root = None
+    adapter._is_authorized_owner = lambda op_id: op_id == "ou_owner_1"
+
+    event = {
+        "operator": {"open_id": "ou_owner_1"},
+        "context": {"open_chat_id": "oc_chat_1", "open_message_id": "om_msg_1"},
+        "action": {
+            "value": {
+                "ray_action": "custom_approval",
+                "item_id": "item-42",
+                "decision": "approve",
+                "toast": "Approved item-42",
+                "toast_type": "success",
+            },
+            "form_value": {"note": "looks good"},
+        },
+    }
+    resp = adapter.handle_card_action_dict(event, now=1700000000.0)
+    assert resp == {"toast": {"type": "success", "content": "Approved item-42"}}
+    lines = inbox.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["status"] == "pending"
+    assert rec["action"] == "custom_approval"
+    assert rec["value"]["item_id"] == "item-42"
+    assert rec["form_value"] == {"note": "looks good"}
+    assert rec["operator_id"] == "ou_owner_1"
+    assert rec["chat_id"] == "oc_chat_1"
+    assert rec["message_id"] == "om_msg_1"
+
+    # Unauthorized operator must be rejected and must not append
+    unauth_event = {**event, "operator": {"open_id": "ou_stranger"}}
+    resp_unauth = adapter.handle_card_action_dict(unauth_event, now=1700000001.0)
+    assert resp_unauth["toast"]["type"] == "error"
+    assert len(inbox.read_text(encoding="utf-8").strip().splitlines()) == 1
+
+
+def test_generic_custom_card_action_disabled_when_env_unset(monkeypatch):
+    from freehand.gateway.adapters.feishu import FeishuAdapter
+
+    monkeypatch.delenv("FREEHAND_FEISHU_CARD_ACTION_LOG", raising=False)
+    adapter = FeishuAdapter.__new__(FeishuAdapter)
+    adapter._lock = __import__("threading").RLock()
+    adapter._secret_nonces = {}
+    adapter._on_stop_turn = None
+    adapter._home_root = None
+    adapter._is_authorized_owner = lambda op_id: True
+
+    event = {
+        "operator": {"open_id": "ou_owner_1"},
+        "context": {"open_chat_id": "oc_chat_1", "open_message_id": "om_msg_1"},
+        "action": {"value": {"ray_action": "custom_approval"}},
+    }
+    resp = adapter.handle_card_action_dict(event)
+    assert resp["toast"]["type"] == "error"

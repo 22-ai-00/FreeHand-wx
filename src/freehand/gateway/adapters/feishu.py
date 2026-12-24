@@ -1393,6 +1393,67 @@ class FeishuAdapter(PlatformAdapter):
         except Exception as exc:  # noqa: BLE001
             logger.warning("Feishu secret card post-save hook failed: %s", type(exc).__name__)
 
+    def _dispatch_custom_card_action(
+        self,
+        *,
+        action_log: str,
+        ray_action: str,
+        value: dict[str, Any],
+        form_value: Any,
+        operator_id: str,
+        chat_id: str,
+        message_id: str,
+        now: float | None,
+        t: Callable[[str, str], str],
+    ) -> dict[str, Any]:
+        """Append an owner-verified custom card action event to a configured JSONL sink."""
+        inbox_path = Path(action_log).expanduser()
+        lock_path = inbox_path.with_suffix(inbox_path.suffix + ".lock")
+        record = {
+            "ts": time.time() if now is None else float(now),
+            "status": "pending",
+            "action": ray_action,
+            "value": dict(value),
+            "form_value": dict(form_value) if isinstance(form_value, dict) else {},
+            "operator_id": operator_id,
+            "chat_id": chat_id,
+            "message_id": message_id,
+        }
+        try:
+            inbox_path.parent.mkdir(parents=True, exist_ok=True)
+            line = json.dumps(record, ensure_ascii=False) + "\n"
+            try:
+                import fcntl  # POSIX advisory lock
+            except ImportError:
+                fcntl = None  # type: ignore[assignment]
+            if fcntl is not None:
+                with open(lock_path, "a+", encoding="utf-8") as lf:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                    try:
+                        with open(inbox_path, "a", encoding="utf-8") as fh:
+                            fh.write(line)
+                    finally:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            else:
+                with self._lock:
+                    with open(inbox_path, "a", encoding="utf-8") as fh:
+                        fh.write(line)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu custom card action sink failed: %s", exc)
+            return {
+                "toast": {
+                    "type": "error",
+                    "content": t("卡片操作记录失败，请稍后重试", "Failed to record card action."),
+                }
+            }
+        toast_type = str(value.get("toast_type") or "info").strip().lower()
+        if toast_type not in ("info", "success", "warning", "error"):
+            toast_type = "info"
+        toast_text = str(value.get("toast") or "").strip() or t(
+            "已收到卡片操作，正在处理…", "Card action received, processing…"
+        )
+        return {"toast": {"type": toast_type, "content": toast_text}}
+
     def handle_card_action_dict(self, event_dict: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
         """Handle Feishu card.action.trigger payload with owner-only gate and zero secret logging."""
         lang = i18n.resolve_language(self._home_root)
@@ -1469,6 +1530,22 @@ class FeishuAdapter(PlatformAdapter):
                                  "Only a paired owner may submit this secret card."),
                 }
             }
+
+        # Generic custom card action sink (owner-only, opt-in via env var).
+        if ray_action and ray_action not in ("secret_submit", "secret_cancel"):
+            action_log = os.environ.get("FREEHAND_FEISHU_CARD_ACTION_LOG", "").strip()
+            if action_log:
+                return self._dispatch_custom_card_action(
+                    action_log=action_log,
+                    ray_action=ray_action,
+                    value=value,
+                    form_value=action.get("form_value"),
+                    operator_id=operator_id,
+                    chat_id=open_chat_id,
+                    message_id=open_message_id,
+                    now=now,
+                    t=t,
+                )
 
         nonce = str(value.get("nonce") or "").strip()
         if ray_action not in ("secret_submit", "secret_cancel") or not nonce:
