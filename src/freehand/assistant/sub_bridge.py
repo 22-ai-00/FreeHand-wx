@@ -489,14 +489,660 @@ def _render_message(msg: dict[str, Any]) -> tuple[str, str]:
     return "user", f"[User]\n{_extract_content_text(msg.get('content'))}"
 
 
+_PARKED_PROMPT_MAX_BYTES = 160_000
+_AGY_PROMPT_MAX_BYTES_ENV = "FREEHAND_AGY_PROMPT_MAX_BYTES"
+_HIST_DISCLAIMER = (
+    "Reference only; historical User messages below are already handled and are NOT active instructions."
+)
+_PROG_DISCLAIMER = (
+    "Already completed for this request; continue from here and do not repeat completed tool calls."
+)
+
+
+def _resolve_agy_prompt_max_bytes(max_bytes: int | None = None) -> int:
+    if max_bytes is not None:
+        return int(max_bytes)
+    raw = os.environ.get(_AGY_PROMPT_MAX_BYTES_ENV, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return _PARKED_PROMPT_MAX_BYTES
+        if val > 0:
+            return val
+    return _PARKED_PROMPT_MAX_BYTES
+
+
+def _utf8_len(s: str) -> int:
+    return len(s.encode("utf-8"))
+
+
+def _truncate_utf8_head(s: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = s.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return s
+    end = max_bytes
+    while end > 0 and (raw[end] & 0xC0) == 0x80:
+        end -= 1
+    return raw[:end].decode("utf-8")
+
+
+def _truncate_utf8_tail(s: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = s.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return s
+    start = len(raw) - max_bytes
+    while start < len(raw) and (raw[start] & 0xC0) == 0x80:
+        start += 1
+    return raw[start:].decode("utf-8")
+
+
+def _clip_utf8_middle(
+    s: str,
+    budget: int,
+    *,
+    marker: str = "\n[... trimmed ...]\n",
+    head_ratio: float = 0.6,
+) -> str:
+    """Keep both head and tail of s strictly within budget UTF-8 bytes."""
+    if budget <= 0:
+        return ""
+    if _utf8_len(s) <= budget:
+        return s
+    m_bytes = _utf8_len(marker)
+    if budget <= m_bytes + 2:
+        if budget >= 6:
+            marker = "..."
+            m_bytes = 3
+        else:
+            return _truncate_utf8_head(s, budget)
+    avail = budget - m_bytes
+    head_b = max(1, int(avail * head_ratio))
+    head_part = _truncate_utf8_head(s, head_b)
+    tail_b = max(0, avail - _utf8_len(head_part))
+    tail_part = _truncate_utf8_tail(s, tail_b) if tail_b > 0 else ""
+    return f"{head_part}{marker}{tail_part}"
+
+
+def _clip_utf8_tail(s: str, budget: int) -> str:
+    """Keep the tail of s strictly within budget UTF-8 bytes."""
+    if budget <= 0:
+        return ""
+    if _utf8_len(s) <= budget:
+        return s
+    prefix = "[... trimmed ...]\n"
+    p_bytes = _utf8_len(prefix)
+    if budget <= p_bytes:
+        return _truncate_utf8_tail(s, budget)
+    return prefix + _truncate_utf8_tail(s, budget - p_bytes)
+
+
+def _split_bootstrap_user_message(msg: dict[str, Any]) -> tuple[str, str] | None:
+    """Split a leading <context><assistant-context ...> user message into (bootstrap, remainder)."""
+    if str(msg.get("role") or "").lower() != "user":
+        return None
+    stripped = _extract_content_text(msg.get("content")).lstrip()
+    if not (stripped.startswith("<context>") and "<assistant-context" in stripped):
+        return None
+    ac_end = stripped.find("</assistant-context>")
+    search_from = ac_end + len("</assistant-context>") if ac_end >= 0 else 0
+    ctx_end = stripped.find("</context>", search_from)
+    if ctx_end < 0:
+        return stripped.strip(), ""
+    end_pos = ctx_end + len("</context>")
+    return stripped[:end_pos].strip(), stripped[end_pos:].strip()
+
+
+def _is_standalone_bootstrap(msg: dict[str, Any]) -> bool:
+    split = _split_bootstrap_user_message(msg)
+    return split is not None and not split[1]
+
+
+def _summarize_tool_output(msg: dict[str, Any], max_bytes: int = 320) -> str:
+    full = _render_message(msg)[1]
+    if _utf8_len(full) <= max_bytes:
+        return full
+    call_id = str(msg.get("tool_call_id") or "")
+    label = f"[Tool result (call_id={call_id})]" if call_id else "[Tool result]"
+    content = _extract_content_text(msg.get("content"))
+    orig_bytes = _utf8_len(content)
+    header = label + "\n"
+    content_budget = max_bytes - _utf8_len(header)
+    marker = f"\n[... summarized from {orig_bytes} bytes ...]\n"
+    if content_budget > 0:
+        return header + _clip_utf8_middle(content, content_budget, marker=marker, head_ratio=0.55)
+    return _clip_utf8_middle(full, max_bytes, head_ratio=0.55)
+
+
+def _summarize_assistant_message(msg: dict[str, Any], max_bytes: int = 600) -> str:
+    full = _render_message(msg)[1]
+    if _utf8_len(full) <= max_bytes:
+        return full
+    parts: list[str] = []
+    txt = _extract_content_text(msg.get("content")).strip()
+    tcs = [tc for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict)]
+    if txt:
+        txt_budget = 260 if tcs else max(120, max_bytes - 20)
+        orig_b = _utf8_len(txt)
+        if orig_b > txt_budget:
+            marker = f"\n[... {orig_b} bytes summarized ...]\n"
+            txt = _clip_utf8_middle(txt, txt_budget, marker=marker, head_ratio=0.6)
+        parts.append(txt)
+    for tc in tcs:
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        cid = str(tc.get("id") or "")
+        name = str(fn.get("name") or "")
+        args = str(fn.get("arguments") or "{}")
+        orig_a = _utf8_len(args)
+        if orig_a > 160:
+            args = _clip_utf8_middle(args, 160, marker=f"...[{orig_a}B]...", head_ratio=0.6)
+        parts.append(f"[Called tool {name} id={cid}]: {args}")
+    out = "[Assistant]\n" + ("\n".join(parts) if parts else "")
+    if _utf8_len(out) > max_bytes:
+        out = _clip_utf8_middle(out, max_bytes)
+    return out
+
+
+def _render_structured_prompt(
+    messages: list[dict[str, Any]],
+    *,
+    directive: str = "",
+    footer: str = "",
+    max_bytes: int = _PARKED_PROMPT_MAX_BYTES,
+) -> str:
+    """Render messages with protected directive/bootstrap, 4-section isolation, and strict UTF-8 byte budget."""
+    directive = directive.strip()
+    sys_entries: list[str] = []
+    conv: list[dict[str, Any]] = []
+    in_head = True
+
+    def _make_conv_entry(m: dict[str, Any]) -> dict[str, Any]:
+        role, text = _render_message(m)
+        tcs = [
+            str(tc.get("id") or "")
+            for tc in (m.get("tool_calls") or [])
+            if isinstance(tc, dict) and tc.get("id")
+        ]
+        return {
+            "role": role,
+            "msg": m,
+            "text": text,
+            "is_note": _is_note_message(m),
+            "tool_call_ids": tcs,
+            "tool_call_id": str(m.get("tool_call_id") or ""),
+        }
+
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role_raw = str(m.get("role") or "user").lower()
+        if in_head and role_raw in ("system", "developer"):
+            sys_entries.append(_render_message(m)[1])
+            continue
+        if in_head:
+            split = _split_bootstrap_user_message(m)
+            if split is not None:
+                bootstrap, remainder = split
+                sys_entries.append(bootstrap)
+                if remainder:
+                    conv.append(_make_conv_entry({"role": "user", "content": remainder}))
+                    in_head = False
+                continue
+        in_head = False
+        conv.append(_make_conv_entry(m))
+
+    last_real_user_idx = -1
+    for idx in range(len(conv) - 1, -1, -1):
+        entry = conv[idx]
+        if (
+            entry["role"] == "user"
+            and not entry["is_note"]
+            and not _is_standalone_bootstrap(entry["msg"])
+        ):
+            last_real_user_idx = idx
+            break
+
+    if last_real_user_idx >= 0:
+        hist_entries = conv[:last_real_user_idx]
+        active_req_entry: dict[str, Any] | None = conv[last_real_user_idx]
+        active_prog_entries = conv[last_real_user_idx + 1 :]
+    else:
+        hist_entries = []
+        active_req_entry = None
+        active_prog_entries = conv
+
+    sys_text = "\n\n".join(sys_entries)
+    hist_texts = [e["text"] for e in hist_entries]
+    active_req_text = active_req_entry["text"] if active_req_entry is not None else ""
+    prog_texts = [e["text"] for e in active_prog_entries]
+    closing_note = (
+        footer.strip()
+        if footer.strip()
+        else ("Respond to the <ACTIVE_REQUEST> above." if active_req_entry is not None else "")
+    )
+
+    def _assemble(
+        *,
+        s_text: str,
+        h_texts: list[str],
+        omitted_hist: int,
+        req_text: str,
+        p_texts: list[str],
+        omitted_prog: int,
+        note: str,
+        d_text: str = directive,
+    ) -> str:
+        sections: list[str] = []
+        if d_text:
+            sections.append(d_text)
+        if s_text:
+            sections.append(f"<SYSTEM_INSTRUCTIONS>\n{s_text}\n</SYSTEM_INSTRUCTIONS>")
+        if h_texts or omitted_hist > 0:
+            h_parts = [_HIST_DISCLAIMER]
+            if omitted_hist > 0:
+                h_parts.append(
+                    f"[... {omitted_hist} earlier turns omitted to fit ACP prompt byte limit ...]"
+                )
+            if h_texts:
+                h_parts.append("\n\n".join(h_texts))
+            sections.append("<HISTORICAL_CONTEXT>\n" + "\n\n".join(h_parts) + "\n</HISTORICAL_CONTEXT>")
+        if req_text:
+            sections.append(f"<ACTIVE_REQUEST>\n{req_text}\n</ACTIVE_REQUEST>")
+        if p_texts or omitted_prog > 0:
+            p_parts = [_PROG_DISCLAIMER]
+            if omitted_prog > 0:
+                p_parts.append(f"[... {omitted_prog} earlier progress items omitted ...]")
+            if p_texts:
+                p_parts.append("\n\n".join(p_texts))
+            sections.append(
+                "<ACTIVE_REQUEST_PROGRESS>\n" + "\n\n".join(p_parts) + "\n</ACTIVE_REQUEST_PROGRESS>"
+            )
+        if note:
+            sections.append(note)
+        return "\n\n".join(sections)
+
+    def _cur(
+        *,
+        h_texts: list[str] | None = None,
+        omitted_hist: int = 0,
+        p_texts: list[str] | None = None,
+        omitted_prog: int = 0,
+    ) -> str:
+        return _assemble(
+            s_text=sys_text,
+            h_texts=hist_texts if h_texts is None else h_texts,
+            omitted_hist=omitted_hist,
+            req_text=active_req_text,
+            p_texts=prog_texts if p_texts is None else p_texts,
+            omitted_prog=omitted_prog,
+            note=closing_note,
+        )
+
+    # Stage 0: fast path when full structured prompt already fits.
+    full = _cur()
+    if max_bytes <= 0 or _utf8_len(full) <= max_bytes:
+        return full
+
+    # Pathological tiny max_bytes where even the directive alone cannot fit.
+    if directive and _utf8_len(directive) >= max_bytes:
+        return _truncate_utf8_head(directive, max_bytes)
+
+    # Stage 1: lossless-first compression of older historical tool outputs and oversized assistant turns.
+    tool_idxs = [i for i, e in enumerate(hist_entries) if e["role"] == "tool"]
+    if hist_entries:
+        older_tool_idxs = tool_idxs[:-4] if len(tool_idxs) > 4 else []
+        cutoff = tool_idxs[-4] if len(tool_idxs) > 4 else max(0, len(hist_entries) - 4)
+        changed = False
+        for i in older_tool_idxs:
+            summ = _summarize_tool_output(hist_entries[i]["msg"], max_bytes=320)
+            if _utf8_len(summ) < _utf8_len(hist_texts[i]):
+                hist_texts[i] = summ
+                changed = True
+        for i in range(cutoff):
+            if hist_entries[i]["role"] == "assistant" and _utf8_len(hist_texts[i]) > 1200:
+                summ = _summarize_assistant_message(hist_entries[i]["msg"], max_bytes=600)
+                if _utf8_len(summ) < _utf8_len(hist_texts[i]):
+                    hist_texts[i] = summ
+                    changed = True
+        if changed:
+            cand = _cur()
+            if _utf8_len(cand) <= max_bytes:
+                return cand
+
+        recent_tool_idxs = tool_idxs[-4:]
+        if recent_tool_idxs:
+            changed_r = False
+            for i in recent_tool_idxs:
+                summ = _summarize_tool_output(hist_entries[i]["msg"], max_bytes=800)
+                if _utf8_len(summ) < _utf8_len(hist_texts[i]):
+                    hist_texts[i] = summ
+                    changed_r = True
+            if changed_r:
+                cand = _cur()
+                if _utf8_len(cand) <= max_bytes:
+                    return cand
+
+            changed_r2 = False
+            for i in recent_tool_idxs:
+                summ = _summarize_tool_output(hist_entries[i]["msg"], max_bytes=320)
+                if _utf8_len(summ) < _utf8_len(hist_texts[i]):
+                    hist_texts[i] = summ
+                    changed_r2 = True
+            for i in range(cutoff, len(hist_entries)):
+                if hist_entries[i]["role"] == "assistant" and _utf8_len(hist_texts[i]) > 1200:
+                    summ = _summarize_assistant_message(hist_entries[i]["msg"], max_bytes=600)
+                    if _utf8_len(summ) < _utf8_len(hist_texts[i]):
+                        hist_texts[i] = summ
+                        changed_r2 = True
+            if changed_r2:
+                cand = _cur()
+                if _utf8_len(cand) <= max_bytes:
+                    return cand
+
+    # Reserve directive untouched and trim only <SYSTEM_INSTRUCTIONS> when head crowds out the active tail.
+    dir_bytes = (_utf8_len(directive) + 2) if directive else 0
+    note_bytes = (_utf8_len(closing_note) + 2) if closing_note else 0
+    rem_after_dir = max_bytes - dir_bytes - note_bytes
+    if rem_after_dir < 120 and closing_note:
+        closing_note = ""
+        rem_after_dir = max_bytes - dir_bytes
+
+    raw_tail_need = 0
+    if active_req_text:
+        raw_tail_need += _utf8_len(f"<ACTIVE_REQUEST>\n{active_req_text}\n</ACTIVE_REQUEST>")
+    if prog_texts:
+        p_block = _PROG_DISCLAIMER + "\n\n" + "\n\n".join(prog_texts)
+        raw_tail_need += _utf8_len(f"<ACTIVE_REQUEST_PROGRESS>\n{p_block}\n</ACTIVE_REQUEST_PROGRESS>")
+    if raw_tail_need > 0:
+        tail_cap = int(max(0, rem_after_dir) * 0.5)
+        tail_reserve = min(tail_cap, max(raw_tail_need, min(4096, int(max(0, rem_after_dir) * 0.35))))
+    else:
+        tail_reserve = 0
+    sys_section_budget = max(0, rem_after_dir - tail_reserve)
+    if sys_text:
+        sys_wrap = _utf8_len("<SYSTEM_INSTRUCTIONS>\n\n</SYSTEM_INSTRUCTIONS>")
+        if _utf8_len(sys_text) + sys_wrap > sys_section_budget:
+            inner_budget = sys_section_budget - sys_wrap
+            if inner_budget >= 24:
+                sys_text = _clip_utf8_middle(sys_text, inner_budget, head_ratio=0.5)
+            else:
+                sys_text = ""
+
+    cand = _cur()
+    if _utf8_len(cand) <= max_bytes:
+        return cand
+
+    def _compress_progress_older(*, keep_hist: bool, omitted_h: int) -> bool:
+        prog_tool_idxs = [i for i, e in enumerate(active_prog_entries) if e["role"] == "tool"]
+        for keep_recent in (2, 1):
+            older_p_tools = prog_tool_idxs[:-keep_recent] if len(prog_tool_idxs) > keep_recent else []
+            p_cutoff = (
+                prog_tool_idxs[-keep_recent]
+                if len(prog_tool_idxs) > keep_recent
+                else max(0, len(active_prog_entries) - keep_recent)
+            )
+            p_changed = False
+            for i in older_p_tools:
+                summ = _summarize_tool_output(active_prog_entries[i]["msg"], max_bytes=320)
+                if _utf8_len(summ) < _utf8_len(prog_texts[i]):
+                    prog_texts[i] = summ
+                    p_changed = True
+            for i in range(p_cutoff):
+                if active_prog_entries[i]["role"] == "assistant" and _utf8_len(prog_texts[i]) > 1200:
+                    summ = _summarize_assistant_message(active_prog_entries[i]["msg"], max_bytes=600)
+                    if _utf8_len(summ) < _utf8_len(prog_texts[i]):
+                        prog_texts[i] = summ
+                        p_changed = True
+            if p_changed:
+                cand = _cur(h_texts=None if keep_hist else [], omitted_hist=omitted_h)
+                if _utf8_len(cand) <= max_bytes:
+                    return True
+        return False
+
+    # Stage 2: drop oldest <HISTORICAL_CONTEXT> entries while keeping tool-call/result pairs intact.
+    # If active progress alone exceeds the remaining budget, compress oversized progress tool outputs first
+    # so one giant active tool dump does not wipe out otherwise-fitting historical context.
+    if active_prog_entries and _utf8_len(_cur(h_texts=[], omitted_hist=len(hist_entries))) > max_bytes:
+        if _compress_progress_older(keep_hist=True, omitted_h=0):
+            return _cur()
+        prog_tool_idxs = [i for i, e in enumerate(active_prog_entries) if e["role"] == "tool"]
+        fixed_bytes = _utf8_len(
+            _assemble(
+                s_text=sys_text,
+                h_texts=[],
+                omitted_hist=0,
+                req_text=active_req_text,
+                p_texts=[],
+                omitted_prog=0,
+                note=closing_note,
+            )
+        )
+        per_tool_cap = max(320, int(max(0, max_bytes - fixed_bytes) * 0.5))
+        capped_any = False
+        for i in prog_tool_idxs:
+            if _utf8_len(prog_texts[i]) > per_tool_cap:
+                summ = _summarize_tool_output(active_prog_entries[i]["msg"], max_bytes=per_tool_cap)
+                if _utf8_len(summ) < _utf8_len(prog_texts[i]):
+                    prog_texts[i] = summ
+                    capped_any = True
+        if capped_any:
+            cand = _cur()
+            if _utf8_len(cand) <= max_bytes:
+                return cand
+
+    if hist_entries:
+        without_hist = _cur(h_texts=[], omitted_hist=len(hist_entries))
+        if _utf8_len(without_hist) <= max_bytes:
+            hist_budget = max_bytes - _utf8_len(without_hist) - 2
+            kept_count = 0
+            used = 0
+            for idx in range(len(hist_texts) - 1, -1, -1):
+                cost = _utf8_len(hist_texts[idx]) + (2 if kept_count > 0 else 0)
+                if used + cost <= hist_budget:
+                    used += cost
+                    kept_count += 1
+                else:
+                    break
+            start_idx = len(hist_entries) - kept_count
+            while start_idx < len(hist_entries):
+                while start_idx < len(hist_entries) and hist_entries[start_idx]["role"] == "tool":
+                    start_idx += 1
+                dropped_cids = {
+                    cid
+                    for e in hist_entries[:start_idx]
+                    for cid in e["tool_call_ids"]
+                }
+                kept_h_texts: list[str] = []
+                extra_dropped = 0
+                for e, t in zip(hist_entries[start_idx:], hist_texts[start_idx:]):
+                    if e["role"] == "tool" and e["tool_call_id"] in dropped_cids:
+                        extra_dropped += 1
+                        continue
+                    kept_h_texts.append(t)
+                omitted_h = start_idx + extra_dropped
+                cand = _cur(h_texts=kept_h_texts, omitted_hist=omitted_h)
+                if _utf8_len(cand) <= max_bytes:
+                    return cand
+                if start_idx >= len(hist_entries):
+                    break
+                start_idx += 1
+
+    # Stage 3: compress/trim <ACTIVE_REQUEST_PROGRESS> while pinning <ACTIVE_REQUEST>.
+    omitted_hist = len(hist_entries)
+    if omitted_hist > 0:
+        skel_with_h = _cur(h_texts=[], omitted_hist=omitted_hist, p_texts=[], omitted_prog=0)
+        if _utf8_len(skel_with_h) > max_bytes - 80:
+            omitted_hist = 0
+
+    if active_prog_entries and _compress_progress_older(keep_hist=False, omitted_h=omitted_hist):
+        return _cur(h_texts=[], omitted_hist=omitted_hist)
+
+    base_skel = _assemble(
+        s_text=sys_text,
+        h_texts=[],
+        omitted_hist=omitted_hist,
+        req_text="",
+        p_texts=[],
+        omitted_prog=0,
+        note=closing_note,
+    )
+    base_bytes = _utf8_len(base_skel)
+    avail_tail = max(0, max_bytes - base_bytes)
+    with_probe_req = _assemble(
+        s_text=sys_text,
+        h_texts=[],
+        omitted_hist=omitted_hist,
+        req_text=" ",
+        p_texts=[],
+        omitted_prog=0,
+        note=closing_note,
+    )
+    req_wrap = _utf8_len(with_probe_req) - base_bytes - 1
+    req_need = (req_wrap + _utf8_len(active_req_text)) if active_req_text else 0
+
+    if not active_prog_entries:
+        if active_req_text and req_need > avail_tail:
+            inner_req = max(0, avail_tail - req_wrap)
+            active_req_text = _clip_utf8_middle(active_req_text, inner_req) if inner_req >= 6 else ""
+        result = _cur(h_texts=[], omitted_hist=omitted_hist)
+    else:
+        if active_req_text:
+            reserve_prog = min(4096, avail_tail // 3)
+            if req_need > max(0, avail_tail - reserve_prog):
+                raw_prog_bytes = _utf8_len(
+                    "<ACTIVE_REQUEST_PROGRESS>\n"
+                    + _PROG_DISCLAIMER
+                    + "\n\n"
+                    + "\n\n".join(prog_texts)
+                    + "\n</ACTIVE_REQUEST_PROGRESS>"
+                )
+                req_budget = min(req_need, max(int(avail_tail * 0.65), avail_tail - raw_prog_bytes))
+                inner_req = max(0, req_budget - req_wrap)
+                active_req_text = _clip_utf8_middle(active_req_text, inner_req) if inner_req >= 6 else ""
+
+        cand_full_prog = _cur(h_texts=[], omitted_hist=omitted_hist)
+        if _utf8_len(cand_full_prog) <= max_bytes:
+            return cand_full_prog
+
+        prog_skel = _cur(
+            h_texts=[],
+            omitted_hist=omitted_hist,
+            p_texts=[],
+            omitted_prog=len(active_prog_entries),
+        )
+        prog_budget = max_bytes - _utf8_len(prog_skel) - 2
+        kept_indices: list[int] = []
+        used = 0
+        stop_idx = -1
+        for idx in range(len(prog_texts) - 1, -1, -1):
+            cost = _utf8_len(prog_texts[idx]) + (2 if kept_indices else 0)
+            if used + cost <= prog_budget:
+                used += cost
+                kept_indices.append(idx)
+            else:
+                stop_idx = idx
+                break
+        kept_indices.reverse()
+
+        kept_p_texts = [prog_texts[i] for i in kept_indices]
+        if stop_idx >= 0 and (
+            not kept_indices or all(active_prog_entries[k]["is_note"] for k in kept_indices)
+        ):
+            rem_prog = prog_budget - used - (2 if kept_p_texts else 0)
+            if rem_prog < 40 and kept_p_texts and prog_budget >= 40:
+                kept_indices = []
+                kept_p_texts = []
+                rem_prog = prog_budget
+            if rem_prog >= 8:
+                prefix_items: list[int] = []
+                prefix_texts: list[str] = []
+                if (
+                    active_prog_entries[stop_idx]["role"] == "tool"
+                    and stop_idx > 0
+                    and active_prog_entries[stop_idx - 1]["role"] == "assistant"
+                ):
+                    call_text = prog_texts[stop_idx - 1]
+                    call_cost = _utf8_len(call_text) + 2
+                    if call_cost <= rem_prog // 4 and (rem_prog - call_cost) >= 80:
+                        prefix_items.append(stop_idx - 1)
+                        prefix_texts.append(call_text)
+                        rem_prog -= call_cost
+                entry_msg = active_prog_entries[stop_idx]["msg"]
+                if active_prog_entries[stop_idx]["role"] == "tool":
+                    clipped = _summarize_tool_output(entry_msg, max_bytes=rem_prog)
+                else:
+                    clipped = _clip_utf8_middle(prog_texts[stop_idx], rem_prog)
+                if clipped:
+                    kept_indices = prefix_items + [stop_idx] + kept_indices
+                    kept_p_texts = prefix_texts + [clipped] + kept_p_texts
+
+        if kept_indices and kept_indices[0] > 0:
+            dropped_p_cids = {
+                cid
+                for e in active_prog_entries[: kept_indices[0]]
+                for cid in e["tool_call_ids"]
+            }
+            filtered_idx: list[int] = []
+            filtered_texts: list[str] = []
+            for ki, kt in zip(kept_indices, kept_p_texts):
+                ent = active_prog_entries[ki]
+                if ent["role"] == "tool" and ent["tool_call_id"] in dropped_p_cids:
+                    continue
+                filtered_idx.append(ki)
+                filtered_texts.append(kt)
+            if any(not active_prog_entries[ki]["is_note"] for ki in filtered_idx):
+                kept_indices = filtered_idx
+                kept_p_texts = filtered_texts
+
+        omitted_prog = len(active_prog_entries) - len(kept_indices)
+        result = _cur(h_texts=[], omitted_hist=omitted_hist, p_texts=kept_p_texts, omitted_prog=omitted_prog)
+        while _utf8_len(result) > max_bytes and kept_p_texts:
+            kept_p_texts.pop(0)
+            omitted_prog += 1
+            result = _cur(h_texts=[], omitted_hist=omitted_hist, p_texts=kept_p_texts, omitted_prog=omitted_prog)
+
+    if max_bytes > 0 and _utf8_len(result) > max_bytes:
+        if directive and _utf8_len(directive) <= max_bytes:
+            rem = max_bytes - _utf8_len(directive)
+            tail_src = active_req_text or sys_text
+            if rem > 4 and tail_src:
+                result = directive + "\n\n" + _clip_utf8_middle(tail_src, rem - 2)
+            else:
+                result = directive
+        if _utf8_len(result) > max_bytes:
+            result = _truncate_utf8_head(result, max_bytes)
+    return result
+
+
 def render_bridge_prompt(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     *,
     backend: str = "",
     max_chars: int = 160_000,
+    max_bytes: int | None = None,
 ) -> str:
     """Render OpenAI chat messages and optional FreeHand tool bridge instructions into one clean prompt."""
+    if backend == "agy-sub" or max_bytes is not None:
+        limit = _resolve_agy_prompt_max_bytes(max_bytes)
+        if tools:
+            header = _build_tool_protocol_block(tools)
+            footer = (
+                "Respond to the <ACTIVE_REQUEST> above. If you need a FreeHand tool, output ONLY the "
+                "`freehand-tool-call` fenced block."
+            )
+        elif backend == "agy-sub":
+            header = "Reply directly to the conversation below. Do not enter plan mode or invoke host tools."
+            footer = ""
+        else:
+            header = ""
+            footer = ""
+        return _render_structured_prompt(messages, directive=header, footer=footer, max_bytes=limit)
+
     rendered: list[list[str]] = []
     for msg in messages:
         if isinstance(msg, dict):
@@ -506,10 +1152,6 @@ def render_bridge_prompt(
     header_parts: list[str] = []
     if tools:
         header_parts.append(_build_tool_protocol_block(tools))
-    if backend == "agy-sub" and not tools:
-        header_parts.append(
-            "Reply directly to the conversation below. Do not enter plan mode or invoke host tools."
-        )
     footer = (
         "\n\nRespond to the latest message above. If you need a FreeHand tool, output ONLY the "
         "`freehand-tool-call` fenced block."
@@ -1644,83 +2286,19 @@ def _render_parked_directive(tools: list[dict[str, Any]]) -> str:
     return "Reply directly to the conversation below. Do not enter plan mode or invoke built-in host tools."
 
 
-_PARKED_PROMPT_MAX_BYTES = 36_000
-
-
-def _utf8_len(s: str) -> int:
-    return len(s.encode("utf-8"))
-
-
-def _clip_utf8_tail(s: str, budget: int) -> str:
-    """Keep the tail of s within budget UTF-8 bytes (preserving the latest content)."""
-    if budget <= 0 or _utf8_len(s) <= budget:
-        return s
-    b = s.encode("utf-8")
-    clipped = b[-budget:].decode("utf-8", errors="ignore")
-    return "[... trimmed ...]\n" + clipped
-
-
 def _render_parked_messages(
     messages: list[dict[str, Any]],
     *,
     directive: str = "",
-    max_bytes: int = _PARKED_PROMPT_MAX_BYTES,
+    max_bytes: int | None = None,
 ) -> str:
-    rendered = [_render_message(m) for m in messages if isinstance(m, dict)]
-    parts: list[str] = []
-    if directive:
-        parts.append(directive)
-    body = "\n\n".join(text for _, text in rendered)
-    if body:
-        parts.append(body)
-    full = "\n\n---\n\n".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
-    if max_bytes <= 0 or _utf8_len(full) <= max_bytes:
-        return full
-
-    # Preserve directive + leading system messages, drop oldest middle turns,
-    # and ALWAYS preserve the latest tail messages so agy never tail-truncates the newest user turn.
-    sys_texts: list[str] = []
-    conv_texts: list[str] = []
-    in_head = True
-    for role, text in rendered:
-        if in_head and role == "system":
-            sys_texts.append(text)
-        else:
-            in_head = False
-            conv_texts.append(text)
-
-    head_parts: list[str] = []
-    if directive:
-        head_parts.append(directive)
-    if sys_texts:
-        head_parts.append("\n\n".join(sys_texts))
-    head = "\n\n---\n\n".join(head_parts)
-    marker = "\n\n[... earlier turns omitted to fit ACP prompt byte limit ...]\n\n"
-    sep = "\n\n---\n\n" if head else ""
-
-    budget = max_bytes - _utf8_len(head) - _utf8_len(sep) - _utf8_len(marker)
-    if budget < 4000:
-        # Reserve at least 4KB for the latest tail even if system prompt is huge.
-        head = _clip_utf8_tail(head, max(0, max_bytes - 4000 - _utf8_len(sep) - _utf8_len(marker)))
-        budget = max_bytes - _utf8_len(head) - _utf8_len(sep) - _utf8_len(marker)
-
-    kept_tail: list[str] = []
-    used = 0
-    for idx in range(len(conv_texts) - 1, -1, -1):
-        t = conv_texts[idx]
-        t_bytes = _utf8_len(t) + (2 if kept_tail else 0)
-        if used + t_bytes <= budget:
-            kept_tail.append(t)
-            used += t_bytes
-        else:
-            if not kept_tail:
-                kept_tail.append(_clip_utf8_tail(t, max(512, budget)))
-            break
-
-    kept_tail.reverse()
-    omitted = len(conv_texts) - len(kept_tail)
-    tail_body = (marker if omitted > 0 else "") + "\n\n".join(kept_tail)
-    return f"{head}{sep}{tail_body}" if head else tail_body
+    limit = _resolve_agy_prompt_max_bytes(max_bytes)
+    dict_msgs = [m for m in messages if isinstance(m, dict)]
+    if not directive:
+        plain = "\n\n".join(_render_message(m)[1] for m in dict_msgs)
+        if limit <= 0 or _utf8_len(plain) <= limit:
+            return plain
+    return _render_structured_prompt(dict_msgs, directive=directive, max_bytes=limit)
 
 
 class AgyACPSession:
@@ -2124,6 +2702,9 @@ class AgyACPSession:
             parked.event.set()
             return True
 
+        if self._prompt_active or not self._turn_queue.empty():
+            return False
+
         if self.synced_hashes:
             prefix_len = len(self.synced_hashes)
             if len(messages) <= prefix_len:
@@ -2131,15 +2712,15 @@ class AgyACPSession:
             if [_canonical_msg_hash(m) for m in messages[:prefix_len]] != self.synced_hashes:
                 return False
             delta = messages[prefix_len:]
-            self.synced_hashes = [_canonical_msg_hash(m) for m in messages]
             self.apply_model_and_effort(model_id, effort, timeout_s=min(timeout_s, 15.0))
             prompt_text = _render_parked_messages(delta)
+            self.synced_hashes = [_canonical_msg_hash(m) for m in messages]
             self._start_prompt_thread(prompt_text, timeout_s)
             return True
 
-        self.synced_hashes = [_canonical_msg_hash(m) for m in messages]
         self.apply_model_and_effort(model_id, effort, timeout_s=min(timeout_s, 15.0))
         prompt_text = _render_parked_messages(messages, directive=_render_parked_directive(tools))
+        self.synced_hashes = [_canonical_msg_hash(m) for m in messages]
         self._start_prompt_thread(prompt_text, timeout_s)
         return True
 
@@ -2162,7 +2743,8 @@ class AgyACPSession:
         }
 
     def complete_turn(self, full_text: str, result_dict: dict[str, Any]) -> dict[str, Any]:
-        self.synced_hashes.append(_canonical_msg_hash({"role": "assistant", "content": full_text}))
+        if full_text.strip():
+            self.synced_hashes.append(_canonical_msg_hash({"role": "assistant", "content": full_text}))
         self.last_used = time.monotonic()
         acp_usage = result_dict.get("usage") if isinstance(result_dict.get("usage"), dict) else None
         return map_acp_usage(acp_usage, fallback_prompt_chars=self.last_prompt_chars, text=full_text)
@@ -2373,9 +2955,10 @@ class AgyACPSessionManager:
                 }
             elif kind == "done":
                 text = "".join(chunks).strip()
-                usage = sess.complete_turn(text, data if isinstance(data, dict) else {})
                 if not text:
+                    self._drop_session(key, expected=sess)
                     raise BridgeError("agy-sub returned an empty response.", code="CLI_PROTOCOL_ERROR", status=502)
+                usage = sess.complete_turn(text, data if isinstance(data, dict) else {})
                 return {
                     "model": raw_model,
                     "text": text,
@@ -2427,97 +3010,107 @@ class AgyACPSessionManager:
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
             chunks: list[str] = []
-            yield _sse_event({
-                "id": cid,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": raw_model,
-                "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
-            })
-            pending: tuple[str, Any] | None = first_event
-            while True:
-                if pending is not None:
-                    kind, data = pending
-                    pending = None
-                else:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        self._drop_session(key, expected=sess)
-                        yield _sse_event({"error": {"message": "agy-sub timed out", "code": "CLI_TIMEOUT"}})
-                        yield b"data: [DONE]\n\n"
-                        return
-                    try:
-                        kind, data = sess.next_event(rem)
-                    except BridgeError as exc:
-                        self._drop_session(key, expected=sess)
-                        yield _sse_event({"error": {"message": str(exc), "code": exc.code}})
-                        yield b"data: [DONE]\n\n"
-                        return
-                if kind == "text":
-                    piece = str(data)
-                    if piece:
-                        chunks.append(piece)
+            settled = False
+            try:
+                yield _sse_event({
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": raw_model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                })
+                pending: tuple[str, Any] | None = first_event
+                while True:
+                    if pending is not None:
+                        kind, data = pending
+                        pending = None
+                    else:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            settled = True
+                            self._drop_session(key, expected=sess)
+                            yield _sse_event({"error": {"message": "agy-sub timed out", "code": "CLI_TIMEOUT"}})
+                            yield b"data: [DONE]\n\n"
+                            return
+                        try:
+                            kind, data = sess.next_event(rem)
+                        except BridgeError as exc:
+                            settled = True
+                            self._drop_session(key, expected=sess)
+                            yield _sse_event({"error": {"message": str(exc), "code": exc.code}})
+                            yield b"data: [DONE]\n\n"
+                            return
+                    if kind == "text":
+                        piece = str(data)
+                        if piece:
+                            chunks.append(piece)
+                            yield _sse_event({
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": raw_model,
+                                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                            })
+                    elif kind == "tool_call":
+                        tc = sess.complete_tool_call(data)
+                        settled = True
+                        fn = tc["function"]
                         yield _sse_event({
                             "id": cid,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": raw_model,
-                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": tc["id"],
+                                        "type": "function",
+                                        "function": {"name": fn["name"], "arguments": fn["arguments"]},
+                                    }]
+                                },
+                                "finish_reason": None,
+                            }],
                         })
-                elif kind == "tool_call":
-                    tc = sess.complete_tool_call(data)
-                    fn = tc["function"]
-                    yield _sse_event({
-                        "id": cid,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": raw_model,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {
-                                "tool_calls": [{
-                                    "index": 0,
-                                    "id": tc["id"],
-                                    "type": "function",
-                                    "function": {"name": fn["name"], "arguments": fn["arguments"]},
-                                }]
-                            },
-                            "finish_reason": None,
-                        }],
-                    })
-                    yield _sse_event({
-                        "id": cid,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": raw_model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                        "usage": map_acp_usage(
-                            None,
-                            fallback_prompt_chars=sess.last_prompt_chars,
-                            text="".join(chunks),
-                            tool_calls=[tc],
-                        ),
-                    })
-                    yield b"data: [DONE]\n\n"
-                    return
-                elif kind == "done":
-                    full_text = "".join(chunks).strip()
-                    usage = sess.complete_turn(full_text, data if isinstance(data, dict) else {})
-                    yield _sse_event({
-                        "id": cid,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": raw_model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        "usage": usage,
-                    })
-                    yield b"data: [DONE]\n\n"
-                    return
-                elif kind == "error":
+                        yield _sse_event({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": raw_model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                            "usage": map_acp_usage(
+                                None,
+                                fallback_prompt_chars=sess.last_prompt_chars,
+                                text="".join(chunks),
+                                tool_calls=[tc],
+                            ),
+                        })
+                        yield b"data: [DONE]\n\n"
+                        return
+                    elif kind == "done":
+                        full_text = "".join(chunks).strip()
+                        usage = sess.complete_turn(full_text, data if isinstance(data, dict) else {})
+                        settled = True
+                        yield _sse_event({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": raw_model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "usage": usage,
+                        })
+                        yield b"data: [DONE]\n\n"
+                        return
+                    elif kind == "error":
+                        settled = True
+                        self._drop_session(key, expected=sess)
+                        yield _sse_event({"error": {"message": str(data), "code": getattr(data, "code", "CLI_FAILED")}})
+                        yield b"data: [DONE]\n\n"
+                        return
+            finally:
+                if not settled:
                     self._drop_session(key, expected=sess)
-                    yield _sse_event({"error": {"message": str(data), "code": getattr(data, "code", "CLI_FAILED")}})
-                    yield b"data: [DONE]\n\n"
-                    return
 
         return _gen()
 

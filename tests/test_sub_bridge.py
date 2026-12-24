@@ -360,3 +360,70 @@ def test_hub_bridge_endpoints_sse_and_end_to_end_bash_tool_execution(tmp_path, m
         httpd.server_close()
         thread.join(timeout=5)
         os.environ.pop(sub_bridge.BRIDGE_TOKEN_ENV, None)
+
+
+def test_render_bridge_prompt_agy_sub_replay_byte_budget_and_isolation() -> None:
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run shell command",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+        },
+    }]
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "Short prompt.md instructions"},
+        {
+            "role": "user",
+            "content": (
+                "<context>\n"
+                '<assistant-context home="/home/ray">\n'
+                "RAY_SELF_IDENTITY\nBOSS_PROFILE\nLONG_TERM_MEMORY\n"
+                "</assistant-context>\n"
+                "</context>"
+            ),
+        },
+        {"role": "user", "content": "OLD_TASK_DO_NOT_REPEAT"},
+    ]
+    for i in range(40):
+        cid = f"hist_{i}"
+        msgs.append({
+            "role": "assistant",
+            "content": f"分析第 {i} 轮",
+            "tool_calls": [
+                {"id": cid, "type": "function", "function": {"name": "bash", "arguments": '{"command":"echo hi"}'}}
+            ],
+        })
+        msgs.append({"role": "tool", "tool_call_id": cid, "content": f"历史输出{i}:" + ("中" * 2600)})
+    msgs.extend([
+        {"role": "user", "content": "LATEST_BOSS_REQUEST_MUST_WIN"},
+        {
+            "role": "assistant",
+            "content": "执行中",
+            "tool_calls": [
+                {"id": "cur_1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"pwd"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "cur_1", "content": "/home/ray"},
+        {"role": "user", "content": "[harness] turn 42 | context 15,000 tokens"},
+    ])
+
+    prompt = sub_bridge.render_bridge_prompt(msgs, tools=tools, backend="agy-sub")
+    assert len(prompt.encode("utf-8")) <= 160_000
+    assert prompt.startswith("## FreeHand Tool Bridge Protocol")
+    sys_sec = prompt[prompt.index("<SYSTEM_INSTRUCTIONS>") : prompt.index("</SYSTEM_INSTRUCTIONS>")]
+    assert "<assistant-context" in sys_sec
+    assert "RAY_SELF_IDENTITY" in sys_sec and "BOSS_PROFILE" in sys_sec and "LONG_TERM_MEMORY" in sys_sec
+
+    hist_sec = prompt[prompt.index("<HISTORICAL_CONTEXT>") : prompt.index("</HISTORICAL_CONTEXT>")]
+    req_sec = prompt[prompt.index("<ACTIVE_REQUEST>") : prompt.index("</ACTIVE_REQUEST>")]
+    prog_sec = prompt[prompt.index("<ACTIVE_REQUEST_PROGRESS>") : prompt.index("</ACTIVE_REQUEST_PROGRESS>")]
+    assert "OLD_TASK_DO_NOT_REPEAT" in hist_sec
+    assert "LATEST_BOSS_REQUEST_MUST_WIN" in req_sec
+    assert "/home/ray" in prog_sec and "[harness] turn 42" in prog_sec
+
+    # Explicit max_bytes also engages strict UTF-8 structured rendering for non-agy backends.
+    other = sub_bridge.render_bridge_prompt(msgs, tools=tools, backend="codex-sub", max_bytes=20_000)
+    assert len(other.encode("utf-8")) <= 20_000
+    assert other.startswith("## FreeHand Tool Bridge Protocol")
+    assert "LATEST_BOSS_REQUEST_MUST_WIN" in other
