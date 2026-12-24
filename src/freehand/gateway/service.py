@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import getpass
 import inspect
+import math
 import ntpath
 import os
 import plistlib
@@ -23,6 +24,15 @@ from freehand.runtime import auth, osutil, pylaunch
 DEFAULT_LAUNCHD_LABEL = "com.freehand.gateway"
 DEFAULT_SYSTEMD_NAME = "freehand-gateway"
 DEFAULT_WINDOWS_TASK_NAME = "RayGateway"
+_DEFAULT_UPDATE_SYSTEMD_UNITS: tuple[str, ...] = (
+    "freehand-gateway.service",
+    "freehand-daemon.service",
+)
+_ACTIVE_SYSTEMD_STATES: frozenset[str] = frozenset({"active", "activating", "reloading"})
+_TRANSIENT_FREEHAND_UNIT_PREFIXES: tuple[str, ...] = (
+    "freehand-update-",
+    "freehand-daemon-restart-",
+)
 _SYSTEMD_RUN_DIR = Path("/run/systemd/system")
 _SYSTEMD_SYSTEM_DIR = Path("/etc/systemd/system")
 _RUN_USER_DIR = Path("/run/user")
@@ -111,7 +121,36 @@ _SYSTEMD_SHOW_PROPS: tuple[str, ...] = (
     "KillMode",
     "Restart",
     "FragmentPath",
+    "User",
     "Environment",
+    "EnvironmentFiles",
+)
+_SYSTEMD_ENV_FILE_MAX_BYTES = 64 * 1024
+_SYSTEMD_ENV_FILE_LINE_RE = re.compile(r"^(.*?)\s+\(ignore_errors=(yes|no)\)\s*$")
+_SYSTEMD_UPDATE_XDG_ENV_KEYS: tuple[str, ...] = (
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_BIN_HOME",
+)
+_SYSTEMD_UPDATE_INSTALLER_ENV_KEYS: tuple[str, ...] = (
+    "UV_TOOL_DIR",
+    "UV_TOOL_BIN_DIR",
+    "UV_CACHE_DIR",
+    "UV_PYTHON_INSTALL_DIR",
+    "UV_PYTHON_BIN_DIR",
+    "UV_PYTHON",
+    "UV_CONFIG_FILE",
+    "UV_NO_CONFIG",
+    "UV_LINK_MODE",
+    "UV_OFFLINE",
+    "UV_SYSTEM_CERTS",
+    "PIPX_HOME",
+    "PIPX_BIN_DIR",
+    "PIPX_MAN_DIR",
+    "PIPX_SHARED_LIBS",
+    "PIPX_DEFAULT_PYTHON",
+    "PIP_CACHE_DIR",
 )
 _SYSTEMD_IDLE_RESTART_SCRIPT = (
     "import json, os, subprocess, sys, time, urllib.request\n"
@@ -1217,8 +1256,76 @@ def _parse_systemd_show(stdout: str) -> dict[str, str]:
         if "=" not in line:
             continue
         key, val = line.split("=", 1)
-        props[key.strip()] = val.strip()
+        clean_key = key.strip()
+        clean_val = val.strip()
+        # systemd emits one EnvironmentFiles= line per configured file.
+        if clean_key == "EnvironmentFiles" and props.get(clean_key):
+            props[clean_key] = f"{props[clean_key]}\n{clean_val}"
+        else:
+            props[clean_key] = clean_val
     return props
+
+
+def _parse_systemd_environment_files(raw_env_files: str) -> list[tuple[str, bool]]:
+    entries: list[tuple[str, bool]] = []
+    for raw_line in str(raw_env_files or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _SYSTEMD_ENV_FILE_LINE_RE.match(line)
+        if match is not None:
+            raw_path = match.group(1).strip()
+            ignore_errors = match.group(2) == "yes"
+        else:
+            raw_path = line
+            ignore_errors = False
+        if raw_path.startswith("-"):
+            ignore_errors = True
+            raw_path = raw_path[1:]
+        if len(raw_path) >= 2 and raw_path[0] == raw_path[-1] and raw_path[0] in ("'", '"'):
+            raw_path = raw_path[1:-1]
+        if raw_path:
+            entries.append((raw_path, ignore_errors))
+    return entries
+
+
+def _read_systemd_environment_file(path: Path) -> dict[str, str] | None:
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _SYSTEMD_ENV_FILE_MAX_BYTES:
+            return None
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    env_map: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        clean_key = key.strip()
+        if not clean_key:
+            continue
+        clean_val = val.strip()
+        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ("'", '"'):
+            if clean_val[0] == "'":
+                clean_val = clean_val[1:-1]
+            else:
+                clean_val = (
+                    clean_val[1:-1]
+                    .replace(r"\\", "\x00")
+                    .replace(r'\"', '"')
+                    .replace(r"\n", "\n")
+                    .replace(r"\r", "\r")
+                    .replace(r"\t", "\t")
+                    .replace("\x00", "\\")
+                )
+        env_map[clean_key] = clean_val
+    return env_map
 
 
 def _parse_systemd_environment(raw_env: str) -> dict[str, str]:
@@ -1239,29 +1346,63 @@ def _parse_systemd_environment(raw_env: str) -> dict[str, str]:
     return env_map
 
 
-def _systemd_unit_matches_home(
+def _evaluate_systemd_unit_home(
     props: dict[str, str],
     *,
     require_explicit: bool = False,
-) -> bool:
-    """Verify a systemd unit's Environment targets the active FREEHAND_HOME / FREEHAND_ASSISTANT_HOME."""
+) -> str:
+    """Classify a unit's Environment/EnvironmentFiles as 'match', 'mismatch', or 'indeterminate'."""
     unit_env = _parse_systemd_environment(props.get("Environment", ""))
+    indeterminate = False
+    for raw_path, ignore_errors in _parse_systemd_environment_files(props.get("EnvironmentFiles", "")):
+        resolved_raw = raw_path.replace("%h", str(Path.home()))
+        if any(ch in resolved_raw for ch in ("%", "*", "?", "[")):
+            indeterminate = True
+            continue
+        ef_path = Path(resolved_raw).expanduser()
+        try:
+            exists = ef_path.exists()
+        except OSError:
+            indeterminate = True
+            continue
+        if not exists:
+            if ignore_errors:
+                continue
+            indeterminate = True
+            continue
+        ef_vars = _read_systemd_environment_file(ef_path)
+        if ef_vars is None:
+            indeterminate = True
+            continue
+        # systemd applies EnvironmentFile= after Environment=, so file values override directive values.
+        unit_env.update(ef_vars)
+    if indeterminate:
+        return "indeterminate"
     cur_fh = auth.home().expanduser().resolve()
     cur_ah = assistant_home.assistant_home().expanduser().resolve()
     unit_fh = unit_env.get("FREEHAND_HOME")
     unit_ah = unit_env.get("FREEHAND_ASSISTANT_HOME")
     if unit_fh:
         if Path(unit_fh).expanduser().resolve() != cur_fh:
-            return False
+            return "mismatch"
     if unit_ah:
         if Path(unit_ah).expanduser().resolve() != cur_ah:
-            return False
+            return "mismatch"
     if unit_fh or unit_ah:
-        return True
+        return "match"
     if require_explicit:
-        return False
+        return "mismatch"
     default_fh = (Path.home() / ".freehand").expanduser().resolve()
-    return cur_fh == default_fh
+    return "match" if cur_fh == default_fh else "mismatch"
+
+
+def _systemd_unit_matches_home(
+    props: dict[str, str],
+    *,
+    require_explicit: bool = False,
+) -> bool:
+    """Verify a systemd unit's Environment/EnvironmentFiles target the active Ray/FreeHand home."""
+    return _evaluate_systemd_unit_home(props, require_explicit=require_explicit) == "match"
 
 
 def _discover_installed_systemd_units(
@@ -1424,6 +1565,7 @@ def detect_managed_systemd_service(
             "kill_mode": props.get("KillMode", ""),
             "restart_policy": props.get("Restart", ""),
             "fragment_path": props.get("FragmentPath", ""),
+            "user": props.get("User", ""),
             "in_same_cgroup": is_same_systemd_cgroup(
                 unit_name,
                 scope=cand_scope,
@@ -1431,6 +1573,139 @@ def detect_managed_systemd_service(
             ),
         }
     return None
+
+
+def detect_active_systemd_services(
+    *,
+    daemon_pid: int | None = None,
+    runner: CommandRunner | None = None,
+    proc_root: Path = Path("/proc"),
+    platform: str = "auto",
+    scopes: Sequence[str] = ("user", "system"),
+    unit_dirs: dict[str, Sequence[Path]] | Sequence[Path] | None = None,
+    raise_on_indeterminate: bool = False,
+) -> list[dict[str, Any]]:
+    """Detect all active/activating FreeHand/Ray Linux systemd services across requested scopes."""
+    if resolve_platform(platform) != "linux":
+        return []
+    if runner is None and not _has_system_systemd():
+        return []
+
+    resolved_scopes: list[str] = []
+    for raw_scope in scopes:
+        cand = resolve_linux_scope(raw_scope)
+        if cand not in resolved_scopes:
+            resolved_scopes.append(cand)
+    if not resolved_scopes:
+        return []
+
+    self_cgroup = read_proc_cgroup("self", proc_root=proc_root)
+    candidates: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    if daemon_pid is not None and int(daemon_pid) > 0:
+        pid_cg = parse_systemd_cgroup(read_proc_cgroup(int(daemon_pid), proc_root=proc_root))
+        if pid_cg is not None:
+            cg_unit, cg_scope = pid_cg
+            if (
+                cg_scope in resolved_scopes
+                and not cg_unit.startswith(_TRANSIENT_FREEHAND_UNIT_PREFIXES)
+                and (cg_unit, cg_scope) not in seen
+            ):
+                seen.add((cg_unit, cg_scope))
+                candidates.append((cg_unit, cg_scope, "pid_cgroup"))
+
+    for cand_scope in resolved_scopes:
+        for unit_name in _DEFAULT_UPDATE_SYSTEMD_UNITS:
+            if (unit_name, cand_scope) not in seen:
+                seen.add((unit_name, cand_scope))
+                candidates.append((unit_name, cand_scope, "default_unit"))
+
+    for cand_scope in resolved_scopes:
+        dirs = unit_dirs.get(cand_scope, ()) if isinstance(unit_dirs, dict) else unit_dirs
+        for scanned_unit in _discover_installed_systemd_units(cand_scope, unit_dirs=dirs):
+            if scanned_unit.startswith(_TRANSIENT_FREEHAND_UNIT_PREFIXES):
+                continue
+            if (scanned_unit, cand_scope) not in seen:
+                seen.add((scanned_unit, cand_scope))
+                candidates.append((scanned_unit, cand_scope, "unit_file_scan"))
+
+    active_services: list[dict[str, Any]] = []
+    for unit_name, cand_scope, source in candidates:
+        sub_env = _build_systemd_env(cand_scope)
+        ctl = _resolve_linux_binary("systemctl", sub_env, runner=runner)
+        if not ctl:
+            continue
+        prefix = [ctl] if cand_scope == "system" else [ctl, "--user"]
+        show_cmd = [
+            *prefix,
+            "show",
+            unit_name,
+            *(f"--property={prop}" for prop in _SYSTEMD_SHOW_PROPS),
+        ]
+        rc, out, _err = _invoke_runner(runner, show_cmd, env=sub_env)
+        if rc != 0:
+            continue
+        props = _parse_systemd_show(out)
+        if props.get("LoadState") != "loaded":
+            continue
+        active_state = props.get("ActiveState", "").strip().lower()
+        if active_state not in _ACTIVE_SYSTEMD_STATES:
+            continue
+        try:
+            main_pid = int(props.get("MainPID") or 0)
+        except ValueError:
+            main_pid = 0
+
+        is_known_ray_unit = unit_name in _DEFAULT_UPDATE_SYSTEMD_UNITS
+        if source == "pid_cgroup" and daemon_pid is not None and int(daemon_pid) > 0:
+            if main_pid != int(daemon_pid):
+                verdict = _evaluate_systemd_unit_home(
+                    props,
+                    require_explicit=not is_known_ray_unit,
+                )
+                if verdict == "indeterminate" and raise_on_indeterminate:
+                    raise RuntimeError(
+                        f"Cannot verify home ownership for active systemd unit {unit_name} ({cand_scope} scope): "
+                        "an EnvironmentFile could not be read or resolved. Refusing direct in-place update; "
+                        "re-run with sufficient permissions or stop/upgrade/start the service manually."
+                    )
+                if verdict != "match":
+                    continue
+        else:
+            verdict = _evaluate_systemd_unit_home(
+                props,
+                require_explicit=not is_known_ray_unit,
+            )
+            if verdict == "indeterminate" and raise_on_indeterminate:
+                raise RuntimeError(
+                    f"Cannot verify home ownership for active systemd unit {unit_name} ({cand_scope} scope): "
+                    "an EnvironmentFile could not be read or resolved. Refusing direct in-place update; "
+                    "re-run with sufficient permissions or stop/upgrade/start the service manually."
+                )
+            if verdict != "match":
+                continue
+
+        active_services.append({
+            "managed_by": "systemd",
+            "unit": unit_name,
+            "scope": cand_scope,
+            "load_state": props.get("LoadState", ""),
+            "active_state": props.get("ActiveState", ""),
+            "sub_state": props.get("SubState", ""),
+            "main_pid": main_pid,
+            "kill_mode": props.get("KillMode", ""),
+            "restart_policy": props.get("Restart", ""),
+            "fragment_path": props.get("FragmentPath", ""),
+            "user": props.get("User", ""),
+            "in_same_cgroup": is_same_systemd_cgroup(
+                unit_name,
+                scope=cand_scope,
+                cgroup_text=self_cgroup,
+                proc_root=proc_root,
+            ),
+        })
+    return active_services
 
 
 def restart_systemd_service(
@@ -1600,6 +1875,511 @@ def restart_systemd_service(
                 f"within {float(timeout_s):.0f}s; check `{journal_hint}`."
             )
         time.sleep(0.25)
+
+
+def _resolve_installer_binary(name: str, env: dict[str, str], *, runner: CommandRunner | None) -> str | None:
+    raw = str(name or "").strip()
+    if not raw:
+        return None
+    cand_path = Path(raw)
+    if cand_path.is_absolute():
+        if runner is not None or (cand_path.is_file() and os.access(raw, os.X_OK)):
+            return raw
+        return None
+    found = shutil.which(raw, path=env.get("PATH"))
+    if found:
+        return found
+    home = Path.home()
+    for directory in (
+        home / ".local" / "bin",
+        home / ".cargo" / "bin",
+        Path("/usr/local/bin"),
+        Path("/usr/bin"),
+        Path("/bin"),
+    ):
+        probe = directory / raw
+        if probe.is_file() and os.access(probe, os.X_OK):
+            return str(probe)
+    if runner is not None:
+        return raw
+    return None
+
+
+def _resolve_sh_binary(env: dict[str, str], *, runner: CommandRunner | None) -> str:
+    if runner is not None or (Path("/bin/sh").is_file() and os.access("/bin/sh", os.X_OK)):
+        return "/bin/sh"
+    found = shutil.which("sh", path=env.get("PATH"))
+    if found:
+        return found
+    if Path("/usr/bin/sh").is_file() and os.access("/usr/bin/sh", os.X_OK):
+        return "/usr/bin/sh"
+    raise RuntimeError("POSIX shell /bin/sh not found; cannot run systemd-safe update.")
+
+
+def _build_systemd_update_env(
+    scope: str,
+    sub_env: dict[str, str],
+    resolved_upgrade_bin: str,
+    *,
+    preserve_xdg: bool = True,
+) -> dict[str, str]:
+    prefix_resolved = Path(sys.prefix).resolve()
+    bin_inside_prefix = False
+    installer_dir = ""
+    if os.path.isabs(resolved_upgrade_bin):
+        bin_parent = Path(resolved_upgrade_bin).parent
+        try:
+            parent_resolved = bin_parent.resolve()
+            bin_inside_prefix = parent_resolved == prefix_resolved or prefix_resolved in parent_resolved.parents
+        except OSError:
+            bin_inside_prefix = False
+        if not bin_inside_prefix and not _is_ephemeral_path(str(bin_parent), windows=False):
+            installer_dir = str(bin_parent)
+
+    # Pass a non-None tool_bin_dir so build_service_path does not infer the soon-to-be-replaced venv bin dir.
+    raw_path = build_service_path(
+        base_path=sub_env.get("PATH", ""),
+        tool_bin_dir=installer_dir,
+        platform="linux",
+    )
+    path_entries: list[str] = []
+    seen_entries: set[str] = set()
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        if not bin_inside_prefix:
+            try:
+                entry_resolved = Path(entry).resolve()
+                if entry_resolved == prefix_resolved or prefix_resolved in entry_resolved.parents:
+                    continue
+            except OSError:
+                pass
+        if entry not in seen_entries:
+            seen_entries.add(entry)
+            path_entries.append(entry)
+
+    cargo_bin = os.path.normpath(str(Path.home() / ".cargo" / "bin"))
+    if (
+        (Path(cargo_bin).is_dir() or installer_dir == cargo_bin)
+        and not _is_ephemeral_path(cargo_bin, windows=False)
+        and cargo_bin not in seen_entries
+    ):
+        path_entries.append(cargo_bin)
+
+    safe_keys: list[tuple[str, str]] = [
+        ("PATH", os.pathsep.join(path_entries)),
+        ("HOME", str(sub_env.get("HOME") or Path.home())),
+    ]
+    if scope == "user":
+        safe_keys.extend([
+            ("XDG_RUNTIME_DIR", str(sub_env.get("XDG_RUNTIME_DIR") or "")),
+            ("DBUS_SESSION_BUS_ADDRESS", str(sub_env.get("DBUS_SESSION_BUS_ADDRESS") or "")),
+        ])
+    safe_keys.extend([
+        ("FREEHAND_HOME", str(sub_env.get("FREEHAND_HOME") or auth.home())),
+        ("FREEHAND_ASSISTANT_HOME", str(sub_env.get("FREEHAND_ASSISTANT_HOME") or assistant_home.assistant_home())),
+    ])
+    if scope == "user" or preserve_xdg:
+        for key in _SYSTEMD_UPDATE_XDG_ENV_KEYS:
+            safe_keys.append((key, str(sub_env.get(key) or "")))
+    for key in _SYSTEMD_UPDATE_INSTALLER_ENV_KEYS:
+        safe_keys.append((key, str(sub_env.get(key) or "")))
+
+    result: dict[str, str] = {}
+    for key, val in safe_keys:
+        if val and not any(ch in val for ch in ("\r", "\n", "\x00")) and not re.search(r"://[^/\s]*@", val):
+            result[key] = val
+    return result
+
+
+def _default_install_target() -> Path:
+    """Return the installed `freehand` package directory (falling back to `sys.prefix`)."""
+    try:
+        import freehand
+        pkg_file = getattr(freehand, "__file__", None)
+        if pkg_file:
+            return Path(pkg_file).resolve().parent
+    except Exception:  # noqa: BLE001
+        pass
+    return Path(sys.prefix)
+
+
+def _resolve_system_upgrade_user(
+    services: Sequence[dict[str, Any]],
+    *,
+    runner: CommandRunner | None,
+    install_prefix: Path | None = None,
+) -> tuple[str, int | None, int | None, str | None] | None:
+    """Resolve the account that should execute the upgrade inside a system-scope unit.
+
+    Prefers the owner of the actual installed package directory (covering ``pip --user``,
+    ``uv tool``, ``pipx``, and root-owned system installs) so a root-owned site-packages
+    is upgraded as root even when the unit sets ``User=``, while a user-owned package
+    (even under a root-owned interpreter ``sys.prefix``) is upgraded as its owning account.
+    """
+    try:
+        import pwd
+    except ImportError:
+        pwd = None  # type: ignore[assignment]
+
+    target_path = (
+        install_prefix
+        if install_prefix is not None
+        else (_default_install_target() if runner is None else None)
+    )
+    if target_path is not None:
+        try:
+            owner_uid: int | None = int(os.stat(target_path.resolve()).st_uid)
+        except OSError:
+            owner_uid = None
+        if owner_uid == 0:
+            return None
+        if owner_uid is not None:
+            if pwd is not None:
+                try:
+                    pw = pwd.getpwuid(owner_uid)
+                    return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir
+                except KeyError:
+                    pass
+            raise RuntimeError(
+                f"Cannot determine account name for non-root package owner UID {owner_uid}; "
+                "refusing to run system-scope upgrade as root."
+            )
+
+    explicit_users: list[str] = []
+    for svc in services:
+        raw_user = str(svc.get("user") or "").strip()
+        if not raw_user or raw_user in ("root", "0"):
+            continue
+        if raw_user not in explicit_users:
+            explicit_users.append(raw_user)
+
+    if len(explicit_users) > 1:
+        raise RuntimeError(
+            "Active system-scope Ray/FreeHand units run as different users "
+            f"({', '.join(explicit_users)}); refusing to guess which account should run the upgrade."
+        )
+
+    target: str | None = explicit_users[0] if explicit_users else None
+    if target is None:
+        return None
+
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(int(target)) if target.isdigit() else pwd.getpwnam(target)
+            return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir
+        except (KeyError, ValueError):
+            pass
+    if runner is None:
+        raise RuntimeError(
+            f"Configured system-scope service user {target!r} was not found; "
+            "refusing to run upgrade as root."
+        )
+    return target, None, None, None
+
+
+def _resolve_privdrop_prefix(
+    target_user: str,
+    uid: int | None,
+    gid: int | None,
+    env: dict[str, str],
+    *,
+    runner: CommandRunner | None,
+) -> list[str]:
+    """Build a privilege-drop command prefix so root-run system units upgrade as the service user."""
+    if uid is not None and gid is not None:
+        setpriv_bin = _resolve_linux_binary("setpriv", env, runner=runner)
+        if setpriv_bin:
+            return [setpriv_bin, f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--"]
+
+    runuser_bin: str | None = None
+    if runner is not None:
+        runuser_bin = "runuser"
+    else:
+        found = shutil.which("runuser", path=env.get("PATH"))
+        if found:
+            runuser_bin = found
+        else:
+            for candidate in ("/usr/sbin/runuser", "/sbin/runuser"):
+                p = Path(candidate)
+                if p.is_file() and os.access(p, os.X_OK):
+                    runuser_bin = str(p)
+                    break
+    if runuser_bin:
+        return [runuser_bin, "-p", "-u", target_user, "--"]
+
+    raise RuntimeError(
+        f"System-scope service runs as non-root user {target_user!r}, but neither `setpriv` nor "
+        "`runuser` was found; refusing to run the upgrade as root and leave root-owned files."
+    )
+
+
+def _build_systemd_update_script(
+    *,
+    ctl: str,
+    scope: str,
+    units: Sequence[str],
+    upgrade_cmd: Sequence[str],
+    delay_s: float,
+    health_timeout_s: int = 20,
+    upgrade_privdrop_prefix: Sequence[str] | None = None,
+) -> str:
+    ctl_prefix = shlex.quote(ctl) if scope == "system" else f"{shlex.quote(ctl)} --user"
+    units_q = " ".join(shlex.quote(u) for u in units)
+    upgrade_q = " ".join(shlex.quote(str(part)) for part in upgrade_cmd)
+    max_checks = max(1, int(health_timeout_s))
+
+    lines: list[str] = []
+    if delay_s > 0.0:
+        lines.append(f"sleep {delay_s:.3f}")
+    lines.extend([
+        "stop_rc=0",
+        f"{ctl_prefix} stop {units_q} || stop_rc=$?",
+        "upgrade_rc=0",
+        'if [ "$stop_rc" -eq 0 ]; then',
+    ])
+    if upgrade_privdrop_prefix:
+        privdrop_q = " ".join(shlex.quote(str(part)) for part in upgrade_privdrop_prefix)
+        lines.extend([
+            '  if [ "$(id -u)" -eq 0 ]; then',
+            f"    {privdrop_q} {upgrade_q} || upgrade_rc=$?",
+            "  else",
+            f"    {upgrade_q} || upgrade_rc=$?",
+            "  fi",
+        ])
+    else:
+        lines.append(f"  {upgrade_q} || upgrade_rc=$?")
+    lines.extend([
+        "else",
+        '  upgrade_rc="$stop_rc"',
+        "fi",
+        "start_rc=0",
+        f"{ctl_prefix} start {units_q} || start_rc=$?",
+        "active_rc=0",
+        f"for u in {units_q}; do",
+        "  ok=0",
+        "  i=0",
+        f'  while [ "$i" -lt {max_checks} ]; do',
+        f'    if {ctl_prefix} is-active --quiet "$u"; then',
+        "      ok=1",
+        "      break",
+        "    fi",
+        "    i=$((i + 1))",
+        f'    [ "$i" -lt {max_checks} ] && sleep 1',
+        "  done",
+        '  if [ "$ok" -ne 1 ]; then',
+        "    active_rc=1",
+        "  fi",
+        "done",
+        'if [ "$upgrade_rc" -ne 0 ]; then',
+        '  exit "$upgrade_rc"',
+        "fi",
+        'if [ "$start_rc" -ne 0 ]; then',
+        '  exit "$start_rc"',
+        "fi",
+        'exit "$active_rc"',
+    ])
+    return "\n".join(lines)
+
+
+def run_systemd_safe_update(
+    services: Sequence[dict[str, Any]],
+    upgrade_cmd: Sequence[str],
+    *,
+    delay_s: float | None = None,
+    wait: bool | None = None,
+    health_timeout_s: int = 20,
+    wait_timeout_s: float = 600.0,
+    runner: CommandRunner | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run an atomic stop -> upgrade -> start -> is-active update in a transient systemd unit."""
+    if not services:
+        raise ValueError("services must contain at least one active systemd service.")
+    if not upgrade_cmd:
+        raise ValueError("upgrade_cmd must not be empty.")
+
+    normalized: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    scopes: list[str] = []
+    in_same_cgroup = False
+    for svc in services:
+        _base, unit_name = _normalize_systemd_unit_name(str(svc.get("unit") or ""))
+        svc_scope = resolve_linux_scope(str(svc.get("scope") or "user"))
+        if svc.get("in_same_cgroup"):
+            in_same_cgroup = True
+        if (unit_name, svc_scope) not in seen:
+            seen.add((unit_name, svc_scope))
+            normalized.append((unit_name, svc_scope))
+        if svc_scope not in scopes:
+            scopes.append(svc_scope)
+
+    if len(scopes) > 1:
+        grouped_lines: list[str] = []
+        stop_parts: list[str] = []
+        start_parts: list[str] = []
+        for sc in scopes:
+            sc_units = [u for u, s in normalized if s == sc]
+            sc_units_q = " ".join(shlex.quote(u) for u in sc_units)
+            sc_prefix = "systemctl" if sc == "system" else "systemctl --user"
+            grouped_lines.append(f"  - {sc}: {', '.join(sc_units)}")
+            stop_parts.append(f"{sc_prefix} stop {sc_units_q}")
+            start_parts.insert(0, f"{sc_prefix} start {sc_units_q}")
+        upgrade_q = " ".join(shlex.quote(str(part)) for part in upgrade_cmd)
+        manual_mixed = " && ".join([*stop_parts, upgrade_q, *start_parts])
+        raise RuntimeError(
+            "Detected active Ray/FreeHand services in multiple systemd scopes; refusing to run an "
+            "update inside a single systemd-run scope because doing so would miss services:\n"
+            + "\n".join(grouped_lines)
+            + f"\nRun manually from outside the service cgroups:\n  {manual_mixed}"
+        )
+
+    resolved_scope = scopes[0]
+    units = [unit_name for unit_name, _sc in normalized]
+
+    if delay_s is not None:
+        effective_delay = float(delay_s)
+        if not math.isfinite(effective_delay) or effective_delay < 0.0:
+            raise ValueError(f"delay_s must be a non-negative finite number, got {delay_s!r}.")
+    else:
+        effective_delay = 3.0 if in_same_cgroup else 0.0
+    effective_wait = False if in_same_cgroup else (True if wait is None else bool(wait))
+
+    sub_env = _build_systemd_env(resolved_scope, env=env)
+    ctl = _resolve_linux_binary("systemctl", sub_env, runner=runner)
+    if not ctl:
+        raise RuntimeError("Cannot run systemd-safe update: systemctl not found on PATH.")
+    resolved_bin = _resolve_installer_binary(str(upgrade_cmd[0]), sub_env, runner=runner)
+    if not resolved_bin:
+        raise RuntimeError(
+            f"Cannot run systemd-safe update: installer executable {upgrade_cmd[0]!r} not found. "
+            "Refusing to stop active services."
+        )
+    resolved_upgrade = [resolved_bin, *(str(arg) for arg in upgrade_cmd[1:])]
+
+    system_owner: tuple[str, int | None, int | None, str | None] | None = None
+    privdrop_prefix: list[str] = []
+    if resolved_scope == "system":
+        system_owner = _resolve_system_upgrade_user(services, runner=runner)
+        if system_owner is not None:
+            owner_name, owner_uid, owner_gid, _owner_home = system_owner
+            privdrop_prefix = _resolve_privdrop_prefix(
+                owner_name,
+                owner_uid,
+                owner_gid,
+                sub_env,
+                runner=runner,
+            )
+
+    ctl_prefix = shlex.quote(ctl) if resolved_scope == "system" else f"{shlex.quote(ctl)} --user"
+    units_q = " ".join(shlex.quote(u) for u in units)
+    upgrade_q = " ".join(shlex.quote(p) for p in resolved_upgrade)
+    manual_upgrade_q = (
+        f"{' '.join(shlex.quote(p) for p in privdrop_prefix)} {upgrade_q}"
+        if privdrop_prefix
+        else upgrade_q
+    )
+    manual_cmd = f"{ctl_prefix} stop {units_q} && {manual_upgrade_q} && {ctl_prefix} start {units_q}"
+
+    srun = _resolve_linux_binary("systemd-run", sub_env, runner=runner)
+    if not srun:
+        if in_same_cgroup:
+            raise RuntimeError(
+                f"Caller is inside {', '.join(units)}'s cgroup and `systemd-run` was not found; "
+                "refusing in-cgroup stop/start because systemd KillMode=control-group would terminate "
+                f"the update mid-flight. Run from outside the service cgroup:\n  {manual_cmd}"
+            )
+        raise RuntimeError(
+            "`systemd-run` was not found; cannot run an isolated systemd-safe update. "
+            f"Run manually:\n  {manual_cmd}"
+        )
+
+    sh_bin = _resolve_sh_binary(sub_env, runner=runner)
+    transient_unit = f"freehand-update-{int(time.time())}-{os.getpid()}-{secrets.token_hex(3)}.service"
+    journal_cmd = (
+        f"journalctl -u {shlex.quote(transient_unit)}"
+        if resolved_scope == "system"
+        else f"journalctl --user -u {shlex.quote(transient_unit)}"
+    )
+    safe_setenv = _build_systemd_update_env(
+        resolved_scope,
+        sub_env,
+        resolved_bin,
+        preserve_xdg=(system_owner is None or not system_owner[3]),
+    )
+    if system_owner is not None and system_owner[3]:
+        safe_setenv["HOME"] = system_owner[3]
+    script = _build_systemd_update_script(
+        ctl=ctl,
+        scope=resolved_scope,
+        units=units,
+        upgrade_cmd=resolved_upgrade,
+        delay_s=effective_delay,
+        health_timeout_s=health_timeout_s,
+        upgrade_privdrop_prefix=privdrop_prefix,
+    )
+
+    run_cmd = [srun]
+    if resolved_scope == "user":
+        run_cmd.append("--user")
+    run_cmd.append("--collect")
+    if effective_wait:
+        run_cmd.append("--wait")
+    run_cmd.extend([
+        f"--unit={transient_unit}",
+        f"--description=FreeHand/Ray safe self-update ({', '.join(units)})",
+    ])
+    for env_key, env_val in safe_setenv.items():
+        run_cmd.append(f"--setenv={env_key}={env_val}")
+    run_cmd.extend(["--", sh_bin, "-c", script])
+
+    if runner is not None:
+        rc, out, err = _invoke_runner(runner, run_cmd, env=sub_env)
+    else:
+        run_timeout = float(wait_timeout_s) if effective_wait else 30.0
+        try:
+            proc = subprocess.run(
+                run_cmd,
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=run_timeout,
+                check=False,
+            )
+            rc, out, err = int(proc.returncode), proc.stdout or "", proc.stderr or ""
+        except subprocess.TimeoutExpired:
+            rc = 124
+            out = ""
+            err = f"Timed out waiting for {transient_unit}; check `{journal_cmd}`."
+        except (OSError, subprocess.SubprocessError) as exc:
+            rc, out, err = 1, "", str(exc)
+
+    if not effective_wait and rc != 0:
+        detail = (err or out or f"exit {rc}").strip()
+        raise RuntimeError(
+            f"Failed to schedule systemd-safe update for {', '.join(units)} via systemd-run ({detail}); "
+            "refusing unsafe direct update while managed services are running. "
+            f"Run from outside the service cgroup:\n  {manual_cmd}"
+        )
+
+    return {
+        "managed_by": "systemd",
+        "scope": resolved_scope,
+        "units": units,
+        "in_same_cgroup": in_same_cgroup,
+        "detached": not effective_wait,
+        "waited": effective_wait,
+        "scheduled": (rc == 0) if not effective_wait else True,
+        "transient_unit": transient_unit,
+        "delay_s": effective_delay,
+        "upgrade_cmd": resolved_upgrade,
+        "upgrade_user": system_owner[0] if system_owner is not None else "",
+        "returncode": int(rc),
+        "stdout": out,
+        "stderr": err,
+        "journal_cmd": journal_cmd,
+        "commands": [run_cmd],
+    }
 
 
 def _launchd_domain() -> str:

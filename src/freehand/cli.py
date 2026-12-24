@@ -4,7 +4,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3374,11 +3377,321 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _normalize_dist_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", str(name or "").strip()).lower()
+
+
+def _strip_toml_comment(line: str) -> str:
+    quote = ""
+    escaped = False
+    for idx, ch in enumerate(line):
+        if quote:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _parse_toml_string(raw: str) -> str | None:
+    text = raw.strip()
+    if len(text) < 2:
+        return None
+    if text[0] == "'" and text[-1] == "'":
+        return text[1:-1]
+    if text[0] != '"' or text[-1] != '"':
+        return None
+    out: list[str] = []
+    idx = 1
+    end = len(text) - 1
+    escapes = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+    while idx < end:
+        ch = text[idx]
+        if ch == "\\":
+            idx += 1
+            if idx >= end:
+                return None
+            esc = text[idx]
+            if esc in escapes:
+                out.append(escapes[esc])
+                idx += 1
+            elif esc in ("u", "U"):
+                width = 4 if esc == "u" else 8
+                hex_part = text[idx + 1:idx + 1 + width]
+                if len(hex_part) != width:
+                    return None
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                except ValueError:
+                    return None
+                idx += 1 + width
+            else:
+                return None
+        else:
+            out.append(ch)
+            idx += 1
+    return "".join(out)
+
+
+def _split_toml_top_level(text: str, sep: str = ",") -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    escaped = False
+    depth = 0
+    for ch in text:
+        if quote:
+            buf.append(ch)
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch in ("[", "{"):
+            depth += 1
+            buf.append(ch)
+        elif ch in ("]", "}"):
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == sep and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_toml_string_list(raw: str) -> list[str]:
+    text = raw.strip()
+    if len(text) < 2 or text[0] != "[" or text[-1] != "]":
+        return []
+    out: list[str] = []
+    for item in _split_toml_top_level(text[1:-1]):
+        parsed = _parse_toml_string(item)
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
+def _parse_toml_value(raw: str) -> Any:
+    text = raw.strip()
+    if not text:
+        return None
+    if text[0] in ("'", '"'):
+        return _parse_toml_string(text)
+    if text[0] == "[" and text[-1] == "]":
+        return _parse_toml_string_list(text)
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    return None
+
+
+def _parse_toml_inline_table(body: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for entry in _split_toml_top_level(body):
+        if "=" not in entry:
+            continue
+        key, val = entry.split("=", 1)
+        clean_key = key.strip().strip('"').strip("'")
+        parsed = _parse_toml_value(val)
+        if clean_key and parsed is not None:
+            out[clean_key] = parsed
+    return out
+
+
+def _extract_inline_tables(array_body: str) -> list[dict[str, Any]]:
+    tables: list[dict[str, Any]] = []
+    for item in _split_toml_top_level(array_body):
+        if item.startswith("{") and item.endswith("}"):
+            tables.append(_parse_toml_inline_table(item[1:-1]))
+    return tables
+
+
+def _parse_uv_receipt_fallback(text: str) -> list[dict[str, Any]]:
+    requirements: list[dict[str, Any]] = []
+    section = ""
+    current_req: dict[str, Any] | None = None
+    in_reqs_array = False
+    reqs_buf: list[str] = []
+    bracket_depth = 0
+
+    for raw_line in text.splitlines():
+        line = _strip_toml_comment(raw_line).strip()
+        if not line:
+            continue
+        if in_reqs_array:
+            reqs_buf.append(line)
+            quote = ""
+            escaped = False
+            for ch in line:
+                if quote:
+                    if quote == '"' and escaped:
+                        escaped = False
+                    elif quote == '"' and ch == "\\":
+                        escaped = True
+                    elif ch == quote:
+                        quote = ""
+                elif ch in ("'", '"'):
+                    quote = ch
+                elif ch == "[":
+                    bracket_depth += 1
+                elif ch == "]":
+                    bracket_depth -= 1
+            if bracket_depth <= 0:
+                joined = " ".join(reqs_buf)
+                start = joined.find("[")
+                end = joined.rfind("]")
+                if start != -1 and end > start:
+                    requirements.extend(_extract_inline_tables(joined[start + 1:end]))
+                in_reqs_array = False
+                reqs_buf = []
+                bracket_depth = 0
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            if current_req is not None:
+                requirements.append(current_req)
+                current_req = None
+            section = line[2:-2].strip()
+            if section == "tool.requirements":
+                current_req = {}
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if current_req is not None:
+                requirements.append(current_req)
+                current_req = None
+            section = line[1:-1].strip()
+            continue
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        clean_key = key.strip()
+        clean_val = val.strip()
+        if section == "tool" and clean_key == "requirements" and clean_val.startswith("["):
+            quote = ""
+            escaped = False
+            depth = 0
+            for ch in clean_val:
+                if quote:
+                    if quote == '"' and escaped:
+                        escaped = False
+                    elif quote == '"' and ch == "\\":
+                        escaped = True
+                    elif ch == quote:
+                        quote = ""
+                elif ch in ("'", '"'):
+                    quote = ch
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+            if depth == 0 and clean_val.endswith("]"):
+                requirements.extend(_extract_inline_tables(clean_val[1:-1]))
+            else:
+                in_reqs_array = True
+                reqs_buf = [clean_val]
+                bracket_depth = depth
+        elif section == "tool.requirements" and current_req is not None:
+            parsed = _parse_toml_value(clean_val)
+            if parsed is not None:
+                current_req[clean_key.strip('"').strip("'")] = parsed
+
+    if current_req is not None:
+        requirements.append(current_req)
+    return requirements
+
+
+def _read_uv_receipt_requirements(receipt_path: Path) -> list[dict[str, Any]]:
+    try:
+        text = receipt_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    if not text.strip():
+        return []
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        tomllib = None  # type: ignore[assignment]
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except ValueError:
+            return []
+        tool_sec = data.get("tool") if isinstance(data, dict) else None
+        raw_reqs = tool_sec.get("requirements") if isinstance(tool_sec, dict) else None
+        if isinstance(raw_reqs, list):
+            return [dict(item) for item in raw_reqs if isinstance(item, dict)]
+        return []
+    return _parse_uv_receipt_fallback(text)
+
+
 def update_command(prefix: Path, package_file: Path) -> list[str] | None:
     """How to upgrade this installation, judged by what installed it; None for a source checkout."""
     if "site-packages" not in package_file.resolve().parts:
         return None
-    if (prefix / "uv-receipt.toml").exists():
+    receipt_path = prefix / "uv-receipt.toml"
+    if receipt_path.exists():
+        accepted = {_normalize_dist_name(DIST), "freehand"}
+        for req in _read_uv_receipt_requirements(receipt_path):
+            if _normalize_dist_name(str(req.get("name") or "")) not in accepted:
+                continue
+            raw_extras = req.get("extras")
+            extras: list[str] = []
+            if isinstance(raw_extras, list):
+                for item in raw_extras:
+                    ext = str(item or "").strip()
+                    if ext and ext not in extras:
+                        extras.append(ext)
+            extras_suffix = f"[{','.join(extras)}]" if extras else ""
+
+            editable_val = req.get("editable")
+            if isinstance(editable_val, str) and editable_val.strip():
+                src_dir = editable_val.strip()
+                clean_dir = src_dir.rstrip("/\\") or src_dir
+                return ["uv", "tool", "install", "--force", "--reinstall", "--editable", f"{clean_dir}{extras_suffix}"]
+
+            dir_val = req.get("directory")
+            if isinstance(dir_val, str) and dir_val.strip():
+                src_dir = dir_val.strip()
+                clean_dir = src_dir.rstrip("/\\") or src_dir
+                cmd = ["uv", "tool", "install", "--force", "--reinstall"]
+                if editable_val is True:
+                    cmd.append("--editable")
+                cmd.append(f"{clean_dir}{extras_suffix}")
+                return cmd
+
+            raw_git = str(req.get("git") or "").strip()
+            if not raw_git:
+                raw_url = str(req.get("url") or "").strip()
+                if raw_url.startswith("git+"):
+                    raw_git = raw_url
+            if raw_git:
+                clean_git = raw_git
+                while clean_git.startswith("git+"):
+                    clean_git = clean_git[4:]
+                if clean_git:
+                    git_spec = f"git+{clean_git}"
+                    target = f"{DIST}{extras_suffix} @ {git_spec}" if extras else git_spec
+                    return ["uv", "tool", "install", "--force", "--reinstall", target]
+
+            return ["uv", "tool", "upgrade", DIST]
         return ["uv", "tool", "upgrade", DIST]
     if (prefix / "pipx_metadata.json").exists():
         return ["pipx", "upgrade", DIST]
@@ -3386,10 +3699,19 @@ def update_command(prefix: Path, package_file: Path) -> list[str] | None:
     return [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", SOURCE]
 
 
-def cmd_update(args: argparse.Namespace) -> int:
+def cmd_update(args: argparse.Namespace | None) -> int:
     if sys.platform == "win32" and getattr(sys, "frozen", False):
         print("This CLI ships with Freehand Desktop. Check for updates in Desktop or rebuild your local Beta.")
         return 0
+    delay_opt = getattr(args, "delay", None)
+    no_wait = bool(getattr(args, "no_wait", False))
+    if delay_opt is not None:
+        delay_val = float(delay_opt)
+        if not math.isfinite(delay_val) or delay_val < 0.0:
+            print(f"Invalid --delay value {delay_opt!r}: expected a non-negative finite number.", file=sys.stderr)
+            return 2
+    else:
+        delay_val = None
     import freehand
     cmd = update_command(Path(sys.prefix), Path(freehand.__file__))
     if cmd is None:
@@ -3409,9 +3731,78 @@ def cmd_update(args: argparse.Namespace) -> int:
             python = sys.executable.replace("'", "''")
             command = f"& '{python}' -m pip install --upgrade {DIST}"
         else:
-            command = " ".join(cmd)
+            command = " ".join(
+                f"'{part.replace(chr(39), chr(39) * 2)}'" if any(ch.isspace() for ch in part) else part
+                for part in cmd
+            )
         print(f"Close running Freehand sessions, then run in PowerShell:\n  {command}")
         return 0
+    if sys.platform.startswith("linux"):
+        from freehand.gateway import service as gw_service
+        daemon_pid: int | None = None
+        try:
+            from freehand import daemon
+            st = daemon.status()
+            if isinstance(st, dict) and st.get("running") and st.get("pid"):
+                daemon_pid = int(st["pid"])
+        except Exception:  # noqa: BLE001
+            daemon_pid = None
+        try:
+            active_services = gw_service.detect_active_systemd_services(
+                daemon_pid=daemon_pid,
+                raise_on_indeterminate=True,
+            )
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if active_services:
+            in_same_cgroup = any(bool(s.get("in_same_cgroup")) for s in active_services)
+            will_wait = (not in_same_cgroup) and (not no_wait)
+            unit_names = ", ".join(s["unit"] for s in active_services)
+            if will_wait:
+                print(
+                    f"Ray {RAY_VERSION} (Freehand {__version__}): running systemd-safe update for "
+                    f"{unit_names} via isolated transient unit...",
+                    flush=True,
+                )
+            try:
+                res = gw_service.run_systemd_safe_update(
+                    active_services,
+                    cmd,
+                    delay_s=delay_val,
+                    wait=(not no_wait),
+                )
+            except (RuntimeError, ValueError) as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            if res["detached"]:
+                upgrade_display = " ".join(shlex.quote(p) for p in res["upgrade_cmd"])
+                print(
+                    f"Scheduled systemd-safe update ({res['scope']} scope) via {res['transient_unit']}:\n"
+                    f"  delay:   {res['delay_s']:.1f}s\n"
+                    f"  units:   {', '.join(res['units'])}\n"
+                    f"  command: {upgrade_display}\n"
+                    f"  logs:    {res['journal_cmd']}"
+                )
+                return 0
+            if res["returncode"] == 0:
+                print(
+                    f"Updated successfully via {res['transient_unit']}; verified active: "
+                    f"{', '.join(res['units'])}\n"
+                    f"  logs: {res['journal_cmd']}"
+                )
+                return 0
+            detail = (res.get("stderr") or res.get("stdout") or "").strip()
+            msg = (
+                f"Systemd-safe update failed (exit {res['returncode']}) via {res['transient_unit']}; "
+                f"attempted restart of {', '.join(res['units'])}.\n"
+                f"  logs: {res['journal_cmd']}"
+            )
+            if detail:
+                excerpt = "\n".join(detail.splitlines()[-10:])
+                msg = f"{msg}\n{excerpt}"
+            print(msg, file=sys.stderr)
+            return int(res["returncode"]) or 1
     if not shutil.which(cmd[0]) and not Path(cmd[0]).is_absolute():
         print(f"Freehand was installed with {cmd[0]}, which is not on PATH. Run: {' '.join(cmd)}", file=sys.stderr)
         return 1
@@ -4365,9 +4756,31 @@ def main(argv: list[str] | None = None) -> int:
                    help="clean trash and outputs older than this many days (default 30)")
     p.add_argument("--dry-run", action="store_true", help="show what would be removed without deleting anything")
     p.set_defaults(func=cmd_gc)
-    sub.add_parser("update", help=t("使用原安装工具（uv/pipx/pip）升级",
-                                    "upgrade Freehand with the tool that installed it (uv, pipx or pip)")).set_defaults(
-        func=cmd_update)
+    p = sub.add_parser(
+        "update",
+        help=t(
+            "使用原安装工具（uv/pipx/pip）升级；Linux systemd 托管服务自动走独立单元原子升级",
+            "upgrade Freehand with the tool that installed it (systemd-safe transient unit on Linux)",
+        ),
+    )
+    p.add_argument(
+        "--delay",
+        type=float,
+        default=None,
+        help=t(
+            "停服前延迟秒数（默认：同 cgroup 内为 3.0，cgroup 外为 0.0）",
+            "seconds to wait before stopping services (default: 3.0 inside service cgroup, 0.0 outside)",
+        ),
+    )
+    p.add_argument(
+        "--no-wait",
+        action="store_true",
+        help=t(
+            "调度独立升级单元后立即返回（同 cgroup 内始终非阻塞）",
+            "return immediately after scheduling the transient update unit (always non-blocking in-cgroup)",
+        ),
+    )
+    p.set_defaults(func=cmd_update)
     p = sub.add_parser("check", help=t("通过一次极简运行验证服务商或登录态连通性",
                                        "live check of a provider or sign-in with a tiny agent run"))
     p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. gemini, deepseek)")
