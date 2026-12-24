@@ -1290,3 +1290,32 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
     assert res_unit_direct["verified_channels"] == ["feishu"]
     assert "sec_unit_file_never_expose" not in " ".join(cmds[-1])
     assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
+
+    # 7. Email channel automatically widens default health timeout to 40s (covering 30s IMAP connect timeout).
+    email_ch = tmp_path / "email-channels.json"
+    email_ch.write_text(json.dumps({"adapters": {"email": {"enabled": True}}}), encoding="utf-8")
+    res_email = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=email_ch,
+        runner=fake_runner,
+        env=base_env,
+    )
+    assert res_email["verified_channels"] == ["email"]
+    assert " 40 email" in cmds[-1][cmds[-1].index("--") + 3]
+
+    # 8. Missing both non-venv python and non-venv ray fails closed before stopping services.
+    mp_no_checker = pytest.MonkeyPatch()
+    try:
+        mp_no_checker.setattr(gw_service, "_resolve_system_python", lambda env, runner=None: None)
+        mp_no_checker.setattr(gw_service, "_resolve_non_venv_binary", lambda name, env: None)
+        with pytest.raises(RuntimeError, match="Cannot verify enabled gateway channels"):
+            gw_service.run_systemd_safe_update(
+                [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+                ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+                channels_path=ch_path,
+                runner=lambda cmd, env=None: (_ for _ in ()).throw(AssertionError("must not execute")),
+                env=base_env,
+            )
+    finally:
+        mp_no_checker.undo()

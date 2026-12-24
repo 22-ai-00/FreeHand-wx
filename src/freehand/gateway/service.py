@@ -2550,7 +2550,7 @@ def run_systemd_safe_update(
     delay_s: float | None = None,
     wait: bool | None = None,
     health_timeout_s: int = 20,
-    channel_health_timeout_s: int = 20,
+    channel_health_timeout_s: int | None = None,
     channels_path: Path | None = None,
     verify_channels: bool = True,
     wait_timeout_s: float = 600.0,
@@ -2694,6 +2694,11 @@ def run_systemd_safe_update(
                 merged_env = {**sub_env, **unit_env}
                 expected_set.update(enabled_external_channels(channels_path=channels_path, env=merged_env))
     expected_channels = sorted(expected_set)
+    effective_channel_timeout_s = (
+        int(channel_health_timeout_s)
+        if channel_health_timeout_s is not None
+        else (40 if "email" in expected_channels else 20)
+    )
     channel_check_cmd: list[str] | None = None
     if expected_channels:
         sys_py = _resolve_system_python(safe_setenv, runner=runner)
@@ -2702,10 +2707,16 @@ def run_systemd_safe_update(
             sys_py,
             safe_setenv.get("FREEHAND_HOME") or auth.home(),
             expected_channels,
-            timeout_s=channel_health_timeout_s,
+            timeout_s=effective_channel_timeout_s,
             sh_bin=sh_bin,
             ray_bin=ray_bin,
         )
+        if channel_check_cmd is None:
+            raise RuntimeError(
+                f"Cannot verify enabled gateway channels ({', '.join(expected_channels)}) after restart "
+                "because neither a non-venv python3/python nor a non-venv `ray` binary was found. "
+                f"Refusing to skip channel verification; run manually:\n  {manual_cmd}"
+            )
     script = _build_systemd_update_script(
         ctl=ctl,
         scope=resolved_scope,
