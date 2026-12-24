@@ -14,7 +14,7 @@ from typing import Any, Iterable
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
-from freehand import attachments
+from freehand import attachments, session
 from freehand.runtime import osutil
 from freehand.runtime.agent import truncate_middle
 from freehand.session import GIT
@@ -80,35 +80,54 @@ def _image_file(raw: str, cwd: Path, *, shell_escaped: bool) -> Path | None:
 
 class FileIndex:
     """The project's files for @ completion: `git ls-files` (tracked and untracked, not ignored) in a repository,
-    otherwise a walk that skips hidden and dependency directories. Refreshed at most every 15 seconds."""
+    otherwise a walk that skips hidden and dependency directories. Refreshed on folder changes or after 15 seconds."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, project: Path | None = None) -> None:
         self.root = root
+        self.project = project
+        self.roots: list[Path] = []
         self.files: list[str] = []
         self.dirs: list[str] = []
+        self.search_names: dict[str, str] = {}
         self.loaded = 0.0
 
     def list(self) -> list[str]:
-        if time.time() - self.loaded > 15:
-            self.files, self.loaded = self._scan(), time.time()
-            # the folders the files are in, as "src/" ("look at @src/" is asked as often as about one file)
-            self.dirs = sorted({f.rsplit("/", i)[0] + "/" for f in self.files
-                                for i in range(1, f.count("/") + 1)})
+        roots = session.file_search_roots(self.root, self.project)
+        if roots != self.roots or time.time() - self.loaded > 15:
+            files, dirs = {}, {}
+            for root in roots:
+                prefix = "" if root == self.root else root.name + "/"
+                for name in self._scan(root):
+                    path = root / name
+                    files.setdefault(path, (name if root == self.root else path.as_posix(), prefix + name))
+                    # Only offer parents within this search root, even for an absolute path in an added folder.
+                    for i in range(1, name.count("/") + 1):
+                        parent = name.rsplit("/", i)[0]
+                        folder = root / parent
+                        shown = (parent if root == self.root else folder.as_posix()) + "/"
+                        dirs.setdefault(folder, (shown, prefix + parent + "/"))
+                if root != self.root:
+                    dirs.setdefault(root, (root.as_posix().rstrip("/") + "/", prefix))
+            self.files = [path for path, _ in files.values()]
+            self.dirs = sorted(path for path, _ in dirs.values())
+            self.search_names = dict([*files.values(), *dirs.values()])
+            self.roots, self.loaded = roots, time.time()
         return self.files
 
-    def _scan(self) -> list[str]:
+    @staticmethod
+    def _scan(root: Path) -> list[str]:
         try:
             # NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
             out = subprocess.run([*GIT, "ls-files", "-z", "-co", "--exclude-standard"],
-                                 cwd=self.root, capture_output=True, text=True, encoding="utf-8", timeout=5)
+                                 cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=5)
             if out.returncode == 0:
                 return [f for f in out.stdout.split("\0") if f and not GENERATED.search(f)][:MAX_FILES]
         except (OSError, subprocess.SubprocessError):
             pass
         found: list[str] = []
-        for dirpath, dirnames, filenames in os.walk(self.root):
+        for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-            rel = os.path.relpath(dirpath, self.root).replace(os.sep, "/")      # as git lists them, on Windows too
+            rel = os.path.relpath(dirpath, root).replace(os.sep, "/")      # as git lists them, on Windows too
             found += [p for p in (f if rel == "." else f"{rel}/{f}" for f in filenames) if not GENERATED.search(p)]
             if len(found) >= MAX_FILES:
                 break
@@ -116,6 +135,7 @@ class FileIndex:
 
     def matches(self, query: str, limit: int = 30) -> list[str]:
         q = query.lower()
+        absolute = Path(query).is_absolute()
 
         def rank(path: str) -> int | None:
             p, base = path.lower(), path.rsplit("/", 1)[-1].lower()
@@ -131,7 +151,12 @@ class FileIndex:
             return 4 if all(ch in it for ch in q) else None     # the letters in order: a loose fuzzy match
 
         files = self.list()
-        scored = [(r, len(p), p) for p in files + self.dirs for r in [rank(p.rstrip("/"))] if r is not None]
+        scored = []
+        for path in files + self.dirs:
+            name = path if absolute else self.search_names[path]
+            r = rank(name.rstrip("/"))
+            if r is not None:
+                scored.append((r, len(name), path))
         return [p for _, _, p in sorted(scored)[:limit]]
 
 

@@ -721,9 +721,8 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:                                    # the transcript is in the session's provider format
             print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
-        for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
-            if key not in bound:
-                app.agent.cfg[key] = value
+        # model and effort apply to it, without becoming defaults
+        session.apply_run_overrides(app.agent.cfg, {k: v for k, v in overrides.items() if k not in bound})
     try:
         return app.run()
     except Exception as exc:                         # the class exists on Windows only, so it is known by its name

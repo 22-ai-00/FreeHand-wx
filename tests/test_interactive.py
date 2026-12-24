@@ -494,6 +494,28 @@ def test_instruction_fallbacks_setting_turns_claude_md_off(tmp_path):
     assert [f.name for f in session.project_files(tmp_path)] == ["AGENTS.md"]
 
 
+@pytest.mark.parametrize("with_agents", [False, True])
+def test_a_config_file_broken_mid_session_still_sends_the_first_message(tmp_path, with_agents):
+    srv = FakeResponses([[say("Hello back.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        session.save_setting("instruction_fallbacks", [])
+        if with_agents:
+            (tmp_path / "AGENTS.md").write_text("project rules")
+        (tmp_path / "CLAUDE.md").write_text("claude rules")
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        session.settings_path().write_text('{"model": ', encoding="utf-8")     # being edited by hand
+        drv.turn("hello there")
+        drv.quit()
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1 and "Hello back." in drv.out
+    first = srv.requests[0]["input"][0]["content"][0]["text"]
+    assert "claude rules" not in first and first.endswith("hello there")
+    assert ("project rules" in first) == with_agents
+
+
 def test_instruction_fallbacks_ignores_paths_hidden_names_and_duplicates(tmp_path):
     sub = tmp_path / "sub"
     sub.mkdir()

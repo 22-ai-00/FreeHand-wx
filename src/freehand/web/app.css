@@ -404,8 +404,10 @@ main:has(#log > .welcome) #dock { margin-bottom: auto; }
 .file-more:hover, .file-more:focus-visible { background: var(--hover); color: var(--ink); }
 .say .table { overflow-x: auto; margin: 12px 0; }
 .say table { border-collapse: collapse; font-size: 13.5px; overflow-wrap: normal; }
-.say th, .say td { border-bottom: 1px solid var(--hair); padding: 6px 16px 6px 0; text-align: left;
-                   vertical-align: top; }
+/* Split the gap so dragging just past a word's start doesn't select wrapped text in the previous cell. */
+.say th, .say td { border-bottom: 1px solid var(--hair); padding: 6px 8px; text-align: left; vertical-align: top; }
+.say th:first-child, .say td:first-child { padding-left: 0; }
+.say th:last-child, .say td:last-child { padding-right: 16px; }
 .say th { font-weight: 600; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
 .say hr { border: 0; border-top: 1px solid var(--hair); margin: 18px 0; }
 .say.finish { border-left: 2px solid var(--ok); padding-left: 14px; }
@@ -1782,7 +1784,72 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
 .turn.live > summary > .shimmer { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 
-/* Pending input is not part of the transcript, so streaming and work folds cannot bury it. */
+/* Pending questions sit with the outbox. The composer remains available for ordinary messages. */
+#questions { margin-bottom: 8px; max-height: 46vh; overflow-y: auto; overscroll-behavior: contain;
+  container-type: inline-size; }
+.question-card { --sheet: color-mix(in srgb, var(--raised) 65%, var(--bg)); background: var(--sheet);
+  padding: 10px 8px 0; border: 1px solid var(--hair); border-radius: 12px; }
+.question-card + .question-card { margin-top: 6px; }
+.question-card.collapsed { padding-block: 0; border-color: transparent; background: none; }
+.question-head, .question-pager, .question-actions .btn span { display: flex; align-items: center; }
+.question-pager { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; gap: 3px; }
+.question-pager .icon { width: 28px; height: 28px; }
+.question-pager .icon:disabled { opacity: .28; }
+.question-actions .btn .i { width: 14px; height: 14px; margin-left: 5px; }
+.question-toggle, .answer-choice { display: flex; min-height: 32px; padding: 0 8px; gap: 8px; align-items: center;
+  border-radius: 8px; width: 100%; text-align: left; line-height: 20px; cursor: pointer; }
+.question-toggle { min-width: 0; min-height: 28px; color: var(--muted); font-size: 13px; }
+.question-toggle > .i { color: var(--muted); margin-left: auto; }
+.question-toggle[aria-expanded=false] > .i { transform: rotate(-90deg); }
+.question-head:has(.question-pager:not([hidden])) .question-toggle > .i { display: none; }
+.question-toggle[aria-expanded=true] { color: var(--ink); font-size: 14px; font-weight: 600; }
+.answer-mark, .answer-number { display: grid; place-items: center; flex: 0 0 14px; }
+.answer-mark::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--spectrum); }
+.question-title, .answer-preview, .answer-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[aria-expanded=true] .question-title { white-space: normal; overflow-wrap: anywhere; }
+.answer-preview { color: var(--soft); }
+.answer-preview::before { content: "·  "; color: var(--faint); }
+.answer-preview:empty { display: none; }
+.question-body { display: grid; grid-template-columns: minmax(0, 1fr); border: 0; padding: 0; margin: 4px 0 0;
+  min-width: 0; }
+.answer-choice { color: var(--soft); min-width: 0; }
+.answer-choice:hover, .question-toggle:hover { background: var(--hover); }
+.answer-number { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+.answer-choice .i { margin-left: auto; width: 14px; visibility: hidden; }
+.answer-choice:has(:checked, .custom-answer:not(:placeholder-shown)) {
+  color: var(--ink); background: var(--fill-strong); font-weight: 500; }
+.answer-choice:has(:checked, .custom-answer:not(:placeholder-shown)) .i { visibility: visible; }
+.answer-choice:has(:checked, .custom-answer:not(:placeholder-shown)) .answer-number { color: var(--muted); }
+.answer-choice:has(:focus-visible) .answer-number { color: var(--ink); text-decoration: underline; }
+.answer-choice:has(:focus-visible):not(:has(:checked)) { background: var(--hover); }
+.answer-choice.custom { grid-column: 1 / -1; cursor: text; }
+.custom-answer { min-width: 0; flex: 1; padding: 0; border: none; background: none; outline: none; }
+.custom-answer::placeholder { color: var(--faint); }
+.question-actions { display: flex; align-items: center; gap: 6px; padding: 6px 4px 8px 8px;
+  position: sticky; bottom: 0; background: var(--sheet); border-radius: 0 0 12px 12px; }
+.question-actions .btn { padding: 5px 12px; }
+.question-actions .btn:disabled { opacity: .32; pointer-events: none; }
+.question-card .question-label { color: var(--muted); font-size: 12.5px; margin-right: auto; }
+@container (min-width: 600px) {
+  .question-body:is(.four, .many) { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: column; }
+  .question-body.four { grid-template-rows: repeat(2, auto); }
+  .question-body.many { grid-template-rows: repeat(3, auto); }
+  .question-body:is(.four, .many) .custom { grid-row: -1; }
+}
+@container (max-width: 599px) {
+  .answer-choice, .question-toggle { min-height: 44px; }
+  .question-pager .icon { width: 34px; height: 44px; }
+  .answer-text { white-space: normal; overflow-wrap: anywhere; }
+  .custom-answer { font-size: 16px; }
+  .question-actions { flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+  .question-card .question-label:not(:empty) { flex-basis: 100%; }
+  .question-actions .quiet, .question-actions .btn { flex: none; min-height: 36px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .question-card { animation: question-in 160ms ease-out; }
+  @keyframes question-in { from { opacity: 0; transform: translateY(4px); } }
+}
+
 #outbox { max-height: 30vh; overflow-y: auto; margin-bottom: 8px; padding: 0; }
 /* One fixed line box for the chevron, the text and the button: baseline alignment would follow the larger chevron. */
 #outbox .queued { display: flex; flex-wrap: nowrap; align-items: flex-start; gap: 12px; color: var(--muted);

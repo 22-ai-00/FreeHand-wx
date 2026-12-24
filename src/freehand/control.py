@@ -22,7 +22,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
 
-from freehand import attachments, export, hooks, inputs, session, ui
+from freehand import attachments, export, hooks, inputs, questions, session, ui
 from freehand.assistant import episodes as assistant_episodes
 from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
@@ -326,7 +326,7 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
-        elif k in ("bash", "apply_patch", "view_image"):
+        elif k in ("bash", "apply_patch", "view_image", "request_user_input"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
@@ -337,6 +337,8 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
                 entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
                              status=(f"killed after {took}" if r.get("killed") else took if ok
                                      else f"exit {r.get('exit_code')} · {took}"))
+            elif k == "request_user_input" and r:
+                entry["status"], entry["output"] = questions.receipt(r["result"])
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
             out.append(entry)
@@ -393,6 +395,7 @@ class Controller:
         session_dir: Path,
         cwd: Path,
         *,
+        user_input: bool = False,
         fallback_state: asst_providers.FallbackState | None = None,
         provider_store: asst_providers.ProviderStore | None = None,
         bridge_info_fn: Callable[[], tuple[str, str]] | None = None,
@@ -403,7 +406,11 @@ class Controller:
         self._bridge_info_fn = bridge_info_fn
         self._pre_turn_failover_notice: str = ""
         self.history_index = HistoryIndex()
+        self.lock = threading.RLock()
         self.agent = Agent(session_dir)
+        self.questions = questions.Questions(self.lock, self.questions_changed, self.send)
+        if user_input:
+            self.agent.user_input = self.questions
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -412,7 +419,6 @@ class Controller:
         self.fresh = not resumed or not self.agent.items
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
-        self.lock = threading.RLock()
         self.busy = False
         self.stopping = False
         self._interrupted_event: dict[str, Any] | None = None
@@ -582,7 +588,20 @@ class Controller:
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
+                "questions": self.questions.snapshot(),
                 "queued_messages": waiting, "pending": dict(self.pending)}
+
+    def questions_changed(self) -> None:
+        self.emit({"type": "questions_changed", "state": self.state()})
+
+    def answer(self, key: str, answers: list[str] | None) -> None:
+        with self.lock:
+            if self.stopping:
+                raise ControlError("This turn is stopping.")
+            try:
+                self.questions.answer(key, answers)
+            except ValueError as exc:
+                raise ControlError(str(exc)) from None
 
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
@@ -716,6 +735,9 @@ class Controller:
             output, ok, status = str(data["result"]), True, ""
             if data["name"] == "bash":
                 output, ok, status = ui.bash_parts(output)
+            elif data["name"] == "request_user_input":
+                status, output = questions.receipt(output)
+                ok = bool(status)
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
         elif kind == "compaction_start":
             self.emit({"type": kind})
@@ -1126,6 +1148,7 @@ class Controller:
         return export.asked_count(self.dir)
 
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
+        finished = False
         try:
             message: str | None = text
             while message:
@@ -1159,39 +1182,48 @@ class Controller:
                                    **({"source": self._turn_source} if self._turn_source else {}),
                                    **({"origin": cur_origin} if cur_origin else {})})
                     else:
-                        break
+                        # No gap for a reply to queue after the last drain but before becoming idle.
+                        finished = True
+                        self._finish_work()
+                        return
         finally:
-            self._flush_pending_side_notes()
-            if self.tail:
-                self.tail.set()
-            with self.lock:
-                self.mine()
-                self.busy = False
-                self.stopping = False
-                self.active_turn_text = ""
-                self.active_tool_count = 0
-                self.active_recent_steps.clear()
-                if self.deferred:
-                    # A failed turn must not silently discard the follow-ups it never started.
-                    self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
-                               "images": [{"name": name, "data": base64.b64encode(data).decode("ascii"),
-                                           "url": (image_part(data) or {}).get("image_url")}
-                                          for _, images in self.deferred for name, data in images]})
-                self.queued.clear()
-                self.waiting.clear()
-                self.deferred.clear()
-                self._deferred_sources.clear()
-                self._deferred_origins.clear()
-                self._steer_meta.clear()
-                self._turn_source = ""
-                self._turn_origin = None
-                problem = self.apply_pending()
-                state = self.state()
-                # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
-                stopped, self._interrupted_event = self._interrupted_event, None
-                if stopped is not None:
-                    self.emit({**stopped, "state": state})
-                self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
+            if not finished:
+                with self.lock:
+                    self._finish_work()
+
+    def _finish_work(self) -> None:
+        self._flush_pending_side_notes()
+        if self.tail:
+            self.tail.set()
+        if self.stopping:
+            self.questions.clear()
+        self.mine()
+        self.busy = False
+        self.stopping = False
+        self.active_turn_text = ""
+        self.active_tool_count = 0
+        self.active_recent_steps.clear()
+        if self.deferred:
+            # A failed turn must not silently discard the follow-ups it never started.
+            self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
+                       "images": [{"name": name, "data": base64.b64encode(data).decode("ascii"),
+                                   "url": (image_part(data) or {}).get("image_url")}
+                                  for _, images in self.deferred for name, data in images]})
+        self.queued.clear()
+        self.waiting.clear()
+        self.deferred.clear()
+        self._deferred_sources.clear()
+        self._deferred_origins.clear()
+        self._steer_meta.clear()
+        self._turn_source = ""
+        self._turn_origin = None
+        problem = self.apply_pending()
+        state = self.state()
+        # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
+        stopped, self._interrupted_event = self._interrupted_event, None
+        if stopped is not None:
+            self.emit({**stopped, "state": state})
+        self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
 
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
@@ -1511,6 +1543,7 @@ class Controller:
                 return
             first = not self.stopping
             self.stopping = True
+            self.questions.clear()
         if first:
             self.emit({"type": "stopping"})
         self.agent.cancel()
@@ -1703,6 +1736,7 @@ class Controller:
             with self.lock:
                 self.agent.items = self.agent.items[:cut]
                 self.agent.save_transcript()
+                self.questions.clear()
                 self.agent.journal("rewind", users=n)
                 self.agent.save_meta()
                 self.mine()

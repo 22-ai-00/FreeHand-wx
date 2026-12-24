@@ -273,8 +273,11 @@ class Responses:
             elif t == "message" and it.get("role") == "user":     # steered in mid-turn: the person's words
                 kept.append(it)
             elif t == "message":
-                kept.append({"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
-                             "content": it.get("content", [])})
+                msg = {"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
+                       "content": it.get("content", [])}
+                if isinstance(it.get("phase"), str) and it["phase"]:
+                    msg["phase"] = it["phase"]
+                kept.append(msg)
                 text += _text(it.get("content"))
             elif t == "function_call":
                 kept.append({k: it[k] for k in ("type", "id", "call_id", "name", "arguments") if k in it})

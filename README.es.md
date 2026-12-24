@@ -241,7 +241,7 @@ Consulta [Ejecución de benchmarks](docs/benchmarks.md) para obtener instruccion
 |---|---|
 | OpenAI (predeterminado) | `freehand login`, con un plan ChatGPT Plus o Pro, o `freehand login openai` con una clave de API |
 | Anthropic | `freehand login anthropic` y después `freehand --provider anthropic` |
-| Cualquier API de Chat Completions compatible con OpenAI | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
+| Cualquier API de Chat Completions compatible con OpenAI | `freehand --provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` |
 | Una puerta de enlace como LiteLLM, para usar GPT, Claude y Gemini con una sola clave | [docs/gateway.md](docs/gateway.md) |
 
 En una sesión en curso, `/model` cambia el modelo y, con él, el proveedor.

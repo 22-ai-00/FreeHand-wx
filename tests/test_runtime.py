@@ -402,19 +402,55 @@ def test_bash_timeout_kills_process_group(tmp_path):
 
 
 def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):
-    """No view_image tool: the model adds the image to transcript.json and the next request carries it."""
-    srv = FakeResponses([[call("bash", 1, command=IMAGE_INTO_TRANSCRIPT)], [say("seen")]])
+    """Reappending the same screenshot keeps the reasoning prefix from each tool round."""
+    srv = FakeResponses([[call("bash", 1, command=IMAGE_INTO_TRANSCRIPT)],
+                         [call("bash", 2, command=IMAGE_INTO_TRANSCRIPT)],
+                         [say("seen")]])
     try:
         h = make_session(tmp_path, srv.url)
         (tmp_path / "work" / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
-    parts = [c for i in srv.requests[1]["input"] if isinstance(i.get("content"), list) for c in i["content"]]
-    assert any(c.get("type") == "input_image" and c["image_url"].startswith("data:image/png;base64,") for c in parts)
-    assert meta(h)["transcript_edits"] == 1 and meta(h)["status"] == "done"
+    inputs = [request["input"] for request in srv.requests]
+    assert len(inputs) == 3
+    images = []
+    for i, (previous, sent) in enumerate(zip(inputs, inputs[1:])):
+        assert sent[:len(previous)] == previous
+        reasoning, tool_call, tool_result, image = sent[len(previous):len(previous) + 4]
+        assert reasoning["type"] == "reasoning" and reasoning["encrypted_content"] == f"enc{i}"
+        assert tool_call["type"] == "function_call" and tool_call["call_id"] == f"call_bash_{i + 1}"
+        assert tool_result["type"] == "function_call_output" and tool_result["call_id"] == tool_call["call_id"]
+        assert image["role"] == "user" and image["content"][0]["type"] == "input_image"
+        images.append(image["content"][0]["image_url"])
+    assert images[0] == images[1] and images[0].startswith("data:image/png;base64,")
+    assert meta(h)["transcript_edits"] == 2 and meta(h)["status"] == "done"
     edits = [json.loads(ln) for ln in (h / "log" / "journal.jsonl").read_text().splitlines() if '"transcript_edit"' in ln]
-    assert [e["viewed"] for e in edits] == [[{"kb": 0, "w": 0, "h": 0}]]     # an image viewed, not a context edit
+    assert [e["viewed"] for e in edits] == [[{"kb": 0, "w": 0, "h": 0}], None]
+
+
+@pytest.mark.parametrize("length, edit", [(400, "append"), (401, "append"), (10, "mixed"), (10, "rewrite")])
+def test_image_order_depends_on_the_edit_not_the_caption_limit(tmp_path, length, edit):
+    h = tmp_path / "session"
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    first = {"role": "user", "content": "check the screenshot"}
+    agent.items = [first]
+    agent.save_transcript()
+    tail = {"type": "reasoning", "id": "rs_1"}
+    agent.items.append(tail)
+    image = {"role": "user", "content": [{"type": "input_text", "text": "x" * length},
+                                        {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}
+    note = {"role": "user", "content": "separate message"}
+    edited = {"append": [first, image], "mixed": [first, note, image], "rewrite": [note, image]}[edit]
+    (h / "transcript.json").write_text(json.dumps({"items": edited}))
+    agent.load_transcript_if_edited(when="mid-turn")
+    if edit == "append":
+        assert agent.items == [first, tail, image]
+        event = json.loads((h / "log" / "journal.jsonl").read_text().splitlines()[-1])
+        assert (event["viewed"] is not None) == (length == 400)
+    else:
+        assert agent.items == edited + [tail]
 
 
 def test_a_tool_that_raises_answers_the_model_instead_of_crashing(tmp_path):
