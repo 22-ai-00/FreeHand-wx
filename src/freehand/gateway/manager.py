@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -13,14 +14,15 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from freehand import session
 from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
 from freehand.assistant import providers as asst_providers
+from freehand.assistant import recall
 from freehand.control import IMAGES_MAX, ControlError, Controller
-from freehand.gateway import commands
+from freehand.gateway import commands, triage
 from freehand.gateway.adapters.dingtalk import DingTalkAdapter
 from freehand.gateway.adapters.discord import DiscordAdapter
 from freehand.gateway.adapters.email import EmailAdapter
@@ -60,6 +62,11 @@ LIVE_INITIAL_DELAY_S = 1.5
 _RETRY_NOTICE_MIN_INTERVAL_S = 15.0
 _QUEUED_NOTICE_BUSY_S = 20.0
 _QUEUED_NOTICE_INTERVAL_S = 15.0
+_DEBOUNCE_PLATFORMS = frozenset({"feishu", "telegram", "slack", "discord", "dingtalk"})
+_DEFAULT_DEBOUNCE_S = 1.2
+_DEBOUNCE_MAX_TEXT_LEN = 200
+_TRIAGE_MIN_BUSY_S = 4.0
+_TRIAGE_STEER_ACK_MIN_S = 8.0
 _GENERIC_URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+:[^/@\s]+@")
 _PROACTIVE_SOURCES = ("worker-handback:", "schedule:", "reflection:", "secret-card:")
 FEISHU_INBOUND_TAG = "[channel: feishu | secret-card: ray gateway secret-card]"
@@ -225,6 +232,9 @@ class _DeliveryStream:
         clean_mid = str(message_id or "").strip()
         if not clean_mid:
             return
+        with self._notice_lock:
+            if any(mid == clean_mid for mid, _rid in self._thinking_reactions):
+                return
         try:
             ok = self.adapter.react(self.chat_id, clean_mid, self._thinking_emoji)
             if ok:
@@ -312,6 +322,7 @@ class _DeliveryStream:
         last_progress_at = 0.0
         reacted_thinking = False
         in_handback = False
+        foreign_turn = False
         turn_card_handle: dict[str, Any] | None = None
         turn_card_create_failed = False
         tool_steps: list[dict[str, Any]] = []
@@ -327,6 +338,27 @@ class _DeliveryStream:
         last_live_update_at = 0.0
         live_dirty = False
         model_call_seen_at = 0.0
+
+        def _is_foreign_origin(ev: dict[str, Any]) -> bool:
+            origin = ev.get("origin")
+            if not isinstance(origin, dict):
+                return False
+            plat = str(origin.get("platform") or "").strip()
+            cid = str(origin.get("chat_id") or "").strip()
+            if not plat and not cid:
+                return False
+            if plat and plat != self.adapter.platform:
+                return True
+            if cid and cid != self.chat_id:
+                return True
+            return False
+
+        if getattr(self.controller, "busy", False):
+            active_orig_fn = getattr(self.controller, "active_origin", None)
+            if callable(active_orig_fn):
+                cur_orig = active_orig_fn()
+                if isinstance(cur_orig, dict) and _is_foreign_origin({"origin": cur_orig}):
+                    foreign_turn = True
 
         def _turn_mode() -> str:
             nonlocal turn_display_mode
@@ -501,7 +533,7 @@ class _DeliveryStream:
                 try:
                     ev = self.inbox.get(timeout=wait_s)
                 except queue.Empty:
-                    if live_card and not in_handback:
+                    if live_card and not in_handback and not foreign_turn:
                         now_idle = time.monotonic()
                         if turn_card_handle is not None and live_dirty:
                             _flush_live_card()
@@ -520,21 +552,39 @@ class _DeliveryStream:
                     break
                 kind = ev.get("type")
                 ev_source = str(ev.get("source") or "")
+                is_foreign = _is_foreign_origin(ev)
                 if kind == "user":
+                    if is_foreign:
+                        if not ev.get("queued"):
+                            foreign_turn = True
+                        continue
                     if ev_source.startswith(_PROACTIVE_SOURCES):
+                        foreign_turn = False
                         in_handback = True
                         self._progress_id = None
                         self._progress_ids.clear()
                         _reset_turn_state()
                     elif not ev.get("queued"):
+                        foreign_turn = False
                         in_handback = False
                         self.started_at = time.monotonic()
                         self._retrying = False
                         self._last_retry_notice_at = 0.0
                         if live_card:
                             _reset_turn_state()
+                elif kind == "steered_note":
+                    if is_foreign or foreign_turn or in_handback or not live_card:
+                        continue
+                    raw_note = str(ev.get("text") or "").strip()
+                    if raw_note:
+                        note_txt = sanitize_process_text(triage.format_steered_note(raw_note), limit=240)
+                        if note_txt:
+                            timeline_blocks.append({"kind": "note", "text": note_txt})
+                            live_dirty = True
+                            if _turn_mode() == "cot" or turn_card_handle is not None:
+                                _flush_live_card(force=True)
                 elif kind == "model_call":
-                    if in_handback:
+                    if is_foreign or foreign_turn or in_handback:
                         continue
                     if step_text.strip():
                         last_text = step_text
@@ -548,7 +598,7 @@ class _DeliveryStream:
                         reacted_thinking = True
                         self._react_thinking(self.reply_to)
                 elif kind in ("reasoning", "thinking", "thinking_delta", "thought"):
-                    if in_handback or not live_card:
+                    if is_foreign or foreign_turn or in_handback or not live_card:
                         continue
                     self._retrying = False
                     active_retry_text = ""
@@ -568,6 +618,8 @@ class _DeliveryStream:
                         live_dirty = True
                         _flush_live_card(force=(turn_card_handle is None))
                 elif kind in ("text", "text_delta"):
+                    if is_foreign or foreign_turn:
+                        continue
                     self._retrying = False
                     if not in_handback:
                         delta = str(ev.get("delta") if ev.get("delta") is not None else (ev.get("text") or ""))
@@ -580,7 +632,7 @@ class _DeliveryStream:
                             live_dirty = True
                             _flush_live_card(force=(turn_card_handle is None))
                 elif kind == "retry":
-                    if in_handback:
+                    if is_foreign or foreign_turn or in_handback:
                         continue
                     self._retrying = True
                     try:
@@ -627,7 +679,7 @@ class _DeliveryStream:
                             )
                             self._update_progress(progress_text)
                 elif kind == "transport_fallback":
-                    if in_handback:
+                    if is_foreign or foreign_turn or in_handback:
                         continue
                     now = time.monotonic()
                     fb_interval = max(self.progress_interval_s, _RETRY_NOTICE_MIN_INTERVAL_S)
@@ -648,11 +700,15 @@ class _DeliveryStream:
                         else:
                             self._update_progress(fb_text)
                 elif kind == "retry_end":
+                    if is_foreign or foreign_turn:
+                        continue
                     self._retrying = False
                     if live_card:
                         active_retry_text = ""
                         live_dirty = True
                 elif kind in ("tool_start", "tool_end"):
+                    if is_foreign or foreign_turn:
+                        continue
                     if kind == "tool_start":
                         self._retrying = False
                     if in_handback:
@@ -733,6 +789,9 @@ class _DeliveryStream:
                                 progress_text = f"{label} `{name}`: {desc.splitlines()[0][:100]}"
                         self._update_progress(progress_text)
                 elif kind == "turn_end":
+                    if is_foreign or foreign_turn:
+                        foreign_turn = False
+                        continue
                     self._retrying = False
                     if in_handback or ev_source.startswith(_PROACTIVE_SOURCES):
                         # Proactive sources deliver their own replies to avoid duplicate messages.
@@ -885,6 +944,8 @@ class _DeliveryStream:
                     _reset_turn_state()
                 elif kind == "idle":
                     self._retrying = False
+                    if self.controller.busy or not self.inbox.empty():
+                        continue
                     break
         finally:
             self._retrying = False
@@ -908,18 +969,97 @@ class GatewayManager:
         dedup: DedupCache | None = None,
         adapters: dict[str, PlatformAdapter] | None = None,
         progress_interval_s: float = PROGRESS_INTERVAL_S,
+        debounce_s: float | None = None,
+        busy_triage: bool | None = None,
+        triage_fn: Callable[..., dict[str, str] | None] | None = None,
     ) -> None:
         self.hub = hub
         self.store = store or ChannelStore()
         self.dedup = dedup or DedupCache()
         self.progress_interval_s = progress_interval_s
+        self._explicit_debounce_s = debounce_s
+        self._explicit_busy_triage = busy_triage
+        self._triage_fn = triage_fn
         self.adapters: dict[str, PlatformAdapter] = dict(adapters) if adapters is not None else {}
         self._explicit_adapters = adapters is not None
         self._lock = threading.RLock()
+        self._burst_lock = threading.RLock()
+        self._burst_pending: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._burst_gen = 0
         self._deliveries: dict[tuple[str, str, str], _DeliveryStream] = {}
         self._managed_specs: dict[str, str] = {}
         self.started = False
         self._closed = False
+
+    @property
+    def _running(self) -> bool:
+        return self.started
+
+    @staticmethod
+    def _read_gateway_prefs() -> dict[str, Any]:
+        try:
+            data = assistant_home._read_json(assistant_home._resolve_home_path() / "assistant.json")
+        except Exception:  # noqa: BLE001
+            return {}
+        gw = data.get("gateway")
+        return gw if isinstance(gw, dict) else {}
+
+    def _resolve_debounce_s(self, platform: str) -> float:
+        if platform not in _DEBOUNCE_PLATFORMS:
+            return 0.0
+        if self._explicit_debounce_s is not None:
+            try:
+                val = float(self._explicit_debounce_s)
+                return max(0.0, val) if math.isfinite(val) else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+        env_raw = os.environ.get("FREEHAND_GATEWAY_DEBOUNCE_S")
+        if env_raw is not None and env_raw.strip():
+            try:
+                val = float(env_raw.strip())
+                if math.isfinite(val):
+                    return max(0.0, val)
+            except ValueError:
+                pass
+        prefs = self._read_gateway_prefs()
+        if "debounce_s" in prefs and prefs["debounce_s"] is not None:
+            try:
+                val = float(prefs["debounce_s"])
+                if math.isfinite(val):
+                    return max(0.0, val)
+            except (TypeError, ValueError):
+                pass
+        return _DEFAULT_DEBOUNCE_S if (self._running and not self._explicit_adapters) else 0.0
+
+    def _resolve_busy_triage(self) -> bool:
+        if self._explicit_busy_triage is not None:
+            return bool(self._explicit_busy_triage)
+        env_raw = os.environ.get("FREEHAND_GATEWAY_BUSY_TRIAGE")
+        if env_raw is not None and env_raw.strip():
+            low = env_raw.strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off"):
+                return False
+        prefs = self._read_gateway_prefs()
+        if isinstance(prefs.get("busy_triage"), bool):
+            return prefs["busy_triage"]
+        if isinstance(prefs.get("busy_triage"), str):
+            low = prefs["busy_triage"].strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off"):
+                return False
+        return True
+
+    def _cancel_burst(self, burst_key: tuple[str, str, str]) -> dict[str, Any] | None:
+        with self._burst_lock:
+            entry = self._burst_pending.pop(burst_key, None)
+            if entry is not None:
+                timer = entry.get("timer")
+                if timer is not None:
+                    timer.cancel()
+            return entry
 
     def _effective_adapter_specs(self) -> dict[str, tuple[dict[str, Any], str]]:
         """Return {platform: (effective_config, sha256_fingerprint)} for enabled channels."""
@@ -1033,7 +1173,9 @@ class GatewayManager:
             return
         try:
             bridge_url = f"{hub.url}/api/bridge/v1" if getattr(hub, "url", "") else ""
-            bridge_token = str(getattr(hub, "token", "") or "") if bridge_url else ""
+            bridge_token = str(getattr(hub, "bridge_token", "") or getattr(hub, "token", "") or "") if (
+                bridge_url
+            ) else ""
             overrides = store.profile_overrides_by_name(
                 name,
                 bridge_url=bridge_url,
@@ -1350,6 +1492,13 @@ class GatewayManager:
             adapters = list(self.adapters.values())
             deliveries = list(self._deliveries.values())
             self._deliveries.clear()
+        with self._burst_lock:
+            pending = list(self._burst_pending.values())
+            self._burst_pending.clear()
+        for entry in pending:
+            timer = entry.get("timer")
+            if timer is not None:
+                timer.cancel()
         for stream in deliveries:
             stream.stop()
         for adapter in adapters:
@@ -1500,6 +1649,7 @@ class GatewayManager:
 
         cmd_reply = commands.handle_command(self, msg)
         if cmd_reply is not None:
+            self._cancel_burst((msg.platform, msg.chat_id, msg.sender_id))
             self._send_reply(adapter, msg, cmd_reply)
             return {"status": "command", "reply": cmd_reply, "async": False}
 
@@ -1521,38 +1671,391 @@ class GatewayManager:
             return {"status": "unbound", "async": False}
 
         images, file_notes = self._prepare_attachments(msg.attachments, session_dir=controller.dir)
-        text = msg.text.strip()
-        if text and _QUIET_PHRASE_RE.search(text):
+        raw_text = msg.text.strip()
+        if raw_text and _QUIET_PHRASE_RE.search(raw_text):
             try:
                 assistant_home.set_quiet_mode(hours=12.0, widen_factor=1.5)
             except OSError:
                 pass
+        text = raw_text
         if file_notes:
             text = (text + "\n\n" if text else "") + "\n".join(file_notes)
         if not text and not images:
             return {"status": "empty", "async": False}
 
-        created_stream: _DeliveryStream | None = None
-        active_stream: _DeliveryStream | None = None
+        burst_key = (msg.platform, msg.chat_id, msg.sender_id)
+        eff_debounce = self._resolve_debounce_s(msg.platform)
+        can_coalesce = (
+            eff_debounce > 0.0
+            and not images
+            and not file_notes
+            and len(raw_text) < _DEBOUNCE_MAX_TEXT_LEN
+            and not bool(getattr(controller, "busy", False))
+            and not self._closed
+        )
+        if can_coalesce:
+            with self._burst_lock:
+                if self._closed:
+                    can_coalesce = False
+                else:
+                    entry = self._burst_pending.get(burst_key)
+                    if entry is not None:
+                        old_timer = entry.get("timer")
+                        if old_timer is not None:
+                            old_timer.cancel()
+                        entry["texts"].append(raw_text)
+                        entry["latest_msg"] = msg
+                        entry["controller"] = controller
+                        entry["adapter"] = adapter
+                    else:
+                        entry = {
+                            "texts": [raw_text],
+                            "latest_msg": msg,
+                            "controller": controller,
+                            "adapter": adapter,
+                            "timer": None,
+                            "gen": 0,
+                        }
+                        self._burst_pending[burst_key] = entry
+                    self._burst_gen += 1
+                    gen = self._burst_gen
+                    entry["gen"] = gen
+                    timer = threading.Timer(eff_debounce, self._flush_burst, args=(burst_key, gen))
+                    timer.daemon = True
+                    entry["timer"] = timer
+                    timer.start()
+                    return {"status": "coalescing", "session_id": controller.dir.name, "async": True}
+
+        prev = self._cancel_burst(burst_key)
+        if prev and prev.get("texts"):
+            prefix = "\n".join(prev["texts"])
+            raw_text = f"{prefix}\n{raw_text}" if raw_text else prefix
+            text = f"{prefix}\n\n{text}" if file_notes else raw_text
+
+        return self._dispatch_inbound(
+            controller,
+            adapter,
+            msg,
+            text,
+            raw_text=raw_text,
+            images=images,
+            file_notes=file_notes,
+        )
+
+    def _flush_burst(self, burst_key: tuple[str, str, str], expected_gen: int) -> None:
+        with self._burst_lock:
+            if self._closed:
+                return
+            entry = self._burst_pending.get(burst_key)
+            if entry is None or entry.get("gen") != expected_gen:
+                return
+            self._burst_pending.pop(burst_key, None)
+        merged_text = "\n".join(entry["texts"])
+        self._dispatch_inbound(
+            entry["controller"],
+            entry["adapter"],
+            entry["latest_msg"],
+            merged_text,
+            raw_text=merged_text,
+            images=[],
+            file_notes=[],
+        )
+
+    def _ensure_delivery_stream(
+        self,
+        key: tuple[str, str, str],
+        controller: Controller,
+        adapter: PlatformAdapter,
+        chat_id: str,
+        reply_to: str | None,
+        *,
+        force_new: bool = False,
+    ) -> tuple[_DeliveryStream, bool]:
+        created = False
+        with self._lock:
+            existing = self._deliveries.get(key)
+            alive = (
+                existing is not None
+                and not existing._closed
+                and (existing.thread is None or existing.thread.is_alive())
+            )
+            if force_new or not alive:
+                stream = _DeliveryStream(
+                    self,
+                    key,
+                    controller,
+                    adapter,
+                    chat_id,
+                    reply_to,
+                    progress_interval_s=self.progress_interval_s,
+                )
+                self._deliveries[key] = stream
+                created = True
+            else:
+                stream = existing  # type: ignore[assignment]
+        if created:
+            stream.start()
+        return stream, created
+
+    def _add_thinking_reaction(
+        self,
+        adapter: PlatformAdapter | None,
+        chat_id: str,
+        message_id: str,
+    ) -> tuple[bool, str, str]:
+        if adapter is None or not message_id:
+            return False, "THINKING", ""
+        thinking_emoji = str(getattr(adapter, "thinking_emoji", "THINKING") or "THINKING")
+        try:
+            ok = bool(adapter.react(chat_id, message_id, thinking_emoji))
+            if ok:
+                rid_fn = getattr(adapter, "last_reaction_id", None)
+                rid = str(rid_fn(message_id, thinking_emoji) or "") if callable(rid_fn) else ""
+                return True, thinking_emoji, rid
+        except Exception:  # noqa: BLE001
+            pass
+        return False, thinking_emoji, ""
+
+    def _remove_thinking_reaction(
+        self,
+        adapter: PlatformAdapter | None,
+        chat_id: str,
+        message_id: str,
+        thinking_emoji: str,
+        reaction_id: str,
+    ) -> None:
+        if adapter is None or not message_id:
+            return
+        try:
+            adapter.unreact(chat_id, message_id, thinking_emoji, reaction_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _run_busy_triage(
+        self,
+        controller: Controller,
+        adapter: PlatformAdapter | None,
+        msg: InboundMessage,
+        raw_text: str,
+        *,
+        key: tuple[str, str, str],
+        snap_turn_text: str,
+        snap_tool_count: int,
+        snap_recent_steps: list[str],
+        reacted_ok: bool,
+        thinking_emoji: str,
+        thinking_rid: str,
+    ) -> None:
+        recalled_ctx = ""
+        try:
+            recalled_ctx = recall.build_recall_context(
+                raw_text,
+                session_id=controller.dir.name,
+                max_items=2,
+                max_chars=600,
+                consume_mention=False,
+            )
+        except Exception:  # noqa: BLE001
+            recalled_ctx = ""
+
+        fn = self._triage_fn or triage.classify_and_maybe_reply
+        try:
+            decision = fn(
+                controller,
+                raw_text,
+                active_turn_text=snap_turn_text,
+                active_tool_count=snap_tool_count,
+                active_recent_steps=snap_recent_steps,
+                recalled_context=recalled_ctx,
+            )
+        except Exception:  # noqa: BLE001
+            decision = None
+
+        route = "steer"
+        ack_text = ""
+        reply_text = ""
+        if isinstance(decision, dict):
+            cand_route = str(decision.get("route") or "").strip().lower()
+            cand_ack = decision.get("ack").strip() if isinstance(decision.get("ack"), str) else ""
+            cand_reply = decision.get("reply").strip() if isinstance(decision.get("reply"), str) else ""
+            if cand_route == "quick_reply" and cand_reply:
+                route, reply_text = "quick_reply", cand_reply
+            elif cand_route == "defer":
+                route, ack_text = "defer", cand_ack
+            elif cand_route == "steer":
+                route, ack_text = "steer", cand_ack
+
+        if self._closed:
+            if reacted_ok:
+                self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
+            return
+
+        if route == "quick_reply":
+            self._send_reply(adapter, msg, reply_text)
+            if reacted_ok:
+                self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
+            rec_fn = getattr(controller, "record_side_exchange", None)
+            if callable(rec_fn):
+                try:
+                    rec_fn(raw_text, reply_text, source=f"gateway:{msg.platform}")
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+
+        still_busy = bool(getattr(controller, "busy", False))
+        stream: _DeliveryStream | None = None
+        created = False
         if adapter is not None:
-            key = (controller.dir.name, msg.platform, msg.chat_id)
-            with self._lock:
-                stream = self._deliveries.get(key)
-                if stream is None:
-                    stream = _DeliveryStream(
-                        self,
+            stream, created = self._ensure_delivery_stream(
+                key,
+                controller,
+                adapter,
+                msg.chat_id,
+                msg.message_id or None,
+                force_new=(not still_busy),
+            )
+
+        send_mode = "queue" if (route == "defer" and still_busy) else "steer"
+        try:
+            expanded = self.hub.expand(controller, raw_text)
+            framed = self._frame_inbound_text(msg, expanded)
+            outcome = controller.send(
+                framed,
+                images=[],
+                mode=send_mode,
+                source=f"gateway:{msg.platform}",
+                origin={
+                    "platform": msg.platform,
+                    "chat_id": msg.chat_id,
+                    "reply_to": msg.message_id or "",
+                },
+            )
+        except ControlError as exc:
+            if created and stream is not None:
+                stream.stop()
+                self._drop_delivery(key, stream)
+            if reacted_ok:
+                self._remove_thinking_reaction(adapter, msg.chat_id, msg.message_id, thinking_emoji, thinking_rid)
+            self._send_reply(adapter, msg, i18n.tr(f"已拒绝：{exc}", f"Refused: {exc}"))
+            return
+
+        if outcome == "started":
+            if adapter is not None and not created:
+                with self._lock:
+                    cur = self._deliveries.get(key)
+                    alive = cur is not None and not cur._closed and (cur.thread is None or cur.thread.is_alive())
+                if not alive:
+                    stream, created = self._ensure_delivery_stream(
                         key,
                         controller,
                         adapter,
                         msg.chat_id,
                         msg.message_id or None,
-                        progress_interval_s=self.progress_interval_s,
+                        force_new=True,
                     )
-                    self._deliveries[key] = stream
-                    created_stream = stream
-                active_stream = stream
-            if created_stream is not None:
-                created_stream.start()
+            if reacted_ok and stream is not None and msg.message_id:
+                stream.track_thinking_reaction(msg.message_id, thinking_rid)
+            return
+
+        if outcome == "queued" and adapter is not None:
+            if reacted_ok and stream is not None and msg.message_id:
+                stream.track_thinking_reaction(msg.message_id, thinking_rid)
+            if route == "defer":
+                self._send_reply(adapter, msg, ack_text or triage.default_defer_ack(raw_text))
+                return
+            if stream is not None:
+                stream.inbox.put({"type": "steered_note", "text": raw_text})
+                now_ack = time.monotonic()
+                asked_at = float(getattr(controller, "asked_at", 0.0) or 0.0)
+                elapsed = max(
+                    now_ack - stream.started_at,
+                    (time.time() - asked_at) if asked_at > 0 else 0.0,
+                )
+                if elapsed >= _TRIAGE_STEER_ACK_MIN_S and stream.claim_queued_notice(
+                    now_ack, interval_s=_QUEUED_NOTICE_INTERVAL_S
+                ):
+                    self._send_reply(adapter, msg, ack_text or triage.default_steer_ack(raw_text))
+
+    def _dispatch_inbound(
+        self,
+        controller: Controller,
+        adapter: PlatformAdapter | None,
+        msg: InboundMessage,
+        text: str,
+        *,
+        raw_text: str,
+        images: list[tuple[str, bytes]],
+        file_notes: list[str],
+    ) -> dict[str, Any]:
+        key = (controller.dir.name, msg.platform, msg.chat_id)
+        with self._lock:
+            existing_stream = self._deliveries.get(key)
+        is_busy = bool(getattr(controller, "busy", False))
+        retrying = bool(
+            (existing_stream is not None and existing_stream.is_retrying)
+            or getattr(controller, "retry", None)
+        )
+        now = time.monotonic()
+        asked_at = float(getattr(controller, "asked_at", 0.0) or 0.0)
+        running_for = max(
+            (now - existing_stream.started_at) if existing_stream is not None else 0.0,
+            (time.time() - asked_at) if asked_at > 0 else 0.0,
+        )
+        ctrl_lock = getattr(controller, "lock", None)
+        if ctrl_lock is not None:
+            with ctrl_lock:
+                snap_turn_text = str(getattr(controller, "active_turn_text", "") or "")
+                snap_tool_count = int(getattr(controller, "active_tool_count", 0) or 0)
+                snap_recent_steps = list(getattr(controller, "active_recent_steps", None) or ())
+        else:
+            snap_turn_text = str(getattr(controller, "active_turn_text", "") or "")
+            snap_tool_count = int(getattr(controller, "active_tool_count", 0) or 0)
+            snap_recent_steps = list(getattr(controller, "active_recent_steps", None) or ())
+
+        has_triage_backend = (getattr(controller, "agent", None) is not None or self._triage_fn is not None)
+        should_triage = (
+            is_busy
+            and self._resolve_busy_triage()
+            and not retrying
+            and not images
+            and not file_notes
+            and bool(raw_text)
+            and has_triage_backend
+            and (running_for >= _TRIAGE_MIN_BUSY_S or snap_tool_count >= 1)
+        )
+        if should_triage:
+            reacted_ok, thinking_emoji, thinking_rid = self._add_thinking_reaction(
+                adapter, msg.chat_id, msg.message_id
+            )
+            t = threading.Thread(
+                target=self._run_busy_triage,
+                args=(controller, adapter, msg, raw_text),
+                kwargs={
+                    "key": key,
+                    "snap_turn_text": snap_turn_text,
+                    "snap_tool_count": snap_tool_count,
+                    "snap_recent_steps": snap_recent_steps,
+                    "reacted_ok": reacted_ok,
+                    "thinking_emoji": thinking_emoji,
+                    "thinking_rid": thinking_rid,
+                },
+                name="ray-triage",
+                daemon=True,
+            )
+            t.start()
+            return {"status": "triaging", "session_id": controller.dir.name, "async": True}
+
+        created_stream: _DeliveryStream | None = None
+        active_stream: _DeliveryStream | None = None
+        if adapter is not None:
+            active_stream, created = self._ensure_delivery_stream(
+                key,
+                controller,
+                adapter,
+                msg.chat_id,
+                msg.message_id or None,
+            )
+            created_stream = active_stream if created else None
 
         try:
             expanded = self.hub.expand(controller, text)
@@ -1570,21 +2073,15 @@ class GatewayManager:
         except ControlError as exc:
             if created_stream is not None:
                 created_stream.stop()
-                self._drop_delivery((controller.dir.name, msg.platform, msg.chat_id), created_stream)
+                self._drop_delivery(key, created_stream)
             self._send_reply(adapter, msg, i18n.tr(f"已拒绝：{exc}", f"Refused: {exc}"))
             return {"status": "error", "error": str(exc), "async": False}
 
         if outcome == "queued" and adapter is not None:
             if msg.message_id:
-                thinking_emoji = str(getattr(adapter, "thinking_emoji", "THINKING") or "THINKING")
-                try:
-                    ok = adapter.react(msg.chat_id, msg.message_id, thinking_emoji)
-                    if ok and active_stream is not None:
-                        rid_fn = getattr(adapter, "last_reaction_id", None)
-                        rid = str(rid_fn(msg.message_id, thinking_emoji) or "") if callable(rid_fn) else ""
-                        active_stream.track_thinking_reaction(msg.message_id, rid)
-                except Exception:  # noqa: BLE001
-                    pass
+                ok, _emoji, rid = self._add_thinking_reaction(adapter, msg.chat_id, msg.message_id)
+                if ok and active_stream is not None:
+                    active_stream.track_thinking_reaction(msg.message_id, rid)
             retrying = bool(
                 (active_stream is not None and active_stream.is_retrying)
                 or getattr(controller, "retry", None)
@@ -1600,16 +2097,19 @@ class GatewayManager:
                 and active_stream is not None
                 and active_stream.claim_queued_notice(now, interval_s=_QUEUED_NOTICE_INTERVAL_S)
             ):
+                prefer_zh = triage._prefer_zh(raw_text)
                 if retrying:
-                    q_notice = i18n.tr(
-                        "⏳ 上一条消息正在重试模型连接，已将这条加入队列；如需立刻中断请发送 /stop。",
-                        "⏳ The previous turn is retrying the model connection; "
-                        "this message is queued. Send /stop to cancel.",
+                    q_notice = (
+                        "⏳ 上一条消息正在重试模型连接，已将这条加入队列；如需立刻中断请发送 /stop。"
+                        if prefer_zh
+                        else "⏳ The previous turn is retrying the model connection; "
+                        "this message is queued. Send /stop to cancel."
                     )
                 else:
-                    q_notice = i18n.tr(
-                        "⏳ 上一条消息仍在处理中，已将这条加入队列；如需中断请发送 /stop。",
-                        "⏳ The previous turn is still running; this message is queued. Send /stop to cancel.",
+                    q_notice = (
+                        "⏳ 上一条消息仍在处理中，已将这条加入队列；如需中断请发送 /stop。"
+                        if prefer_zh
+                        else "⏳ The previous turn is still running; this message is queued. Send /stop to cancel."
                     )
                 self._send_reply(adapter, msg, q_notice)
 
@@ -1696,14 +2196,73 @@ class GatewayManager:
         channel: str = "",
         chat_id: str = "",
         subject: str = "",
+        reply_to: str = "",
+        reply_in_thread: bool | None = None,
+        as_text: bool = False,
+        mentions: Any = (),
+        allow_self_mention: bool = False,
         controller: Controller | None = None,
     ) -> dict[str, Any]:
         """Deliver a proactive message using auto-fallback, broadcast ('all'), or an explicit channel."""
         body = str(text or "").strip()
         if not body:
-            return {"delivered": False, "platform": platform, "chat_id": chat_id, "error": "Message is empty."}
+            return {
+                "delivered": False,
+                "platform": platform,
+                "chat_id": chat_id,
+                "error": "Message is empty.",
+                "error_code": "invalid_request",
+            }
         mode = str(channel or platform or "auto").strip().lower()
         explicit_chat = str(chat_id or "").strip()
+        explicit_reply_to = str(reply_to or "").strip()
+        if reply_in_thread is not None and not explicit_reply_to:
+            return {
+                "delivered": False,
+                "channel": mode,
+                "platform": platform,
+                "chat_id": explicit_chat,
+                "error": "reply_in_thread requires reply_to.",
+                "error_code": "invalid_request",
+            }
+        has_mentions = bool(mentions)
+        if mode == "all" and (explicit_reply_to or has_mentions):
+            return {
+                "delivered": False,
+                "channel": "all",
+                "platform": "",
+                "chat_id": "",
+                "error": "reply_to and mentions require a single target platform and cannot be combined with channel='all'.",
+                "error_code": "invalid_request",
+            }
+        if mode == "auto" and explicit_reply_to:
+            return {
+                "delivered": False,
+                "channel": "auto",
+                "platform": "",
+                "chat_id": "",
+                "error": "reply_to requires an explicit platform (e.g. --platform feishu).",
+                "error_code": "invalid_request",
+            }
+        if mode == "auto" and has_mentions and explicit_chat:
+            return {
+                "delivered": False,
+                "channel": "auto",
+                "platform": "",
+                "chat_id": explicit_chat,
+                "error": "mentions require an explicit platform (e.g. --platform feishu) when chat_id is set.",
+                "error_code": "invalid_request",
+            }
+
+        delivery_kwargs: dict[str, Any] = {
+            "reply_to": explicit_reply_to or None,
+            "reply_in_thread": reply_in_thread,
+            "as_text": bool(as_text),
+            "mentions": mentions,
+            "allow_self_mention": bool(allow_self_mention),
+            "subject": subject,
+            "controller": controller,
+        }
 
         if mode == "all":
             candidates = self._owner_dm_candidates()
@@ -1718,9 +2277,17 @@ class GatewayManager:
             results: list[dict[str, Any]] = []
             first_ok: tuple[str, str] | None = None
             for t_plat, t_chat, _conn in targets:
-                ok = self.deliver_proactive(
-                    t_plat, t_chat, body, subject=subject, controller=controller
-                )
+                try:
+                    ok = self.deliver_proactive(t_plat, t_chat, body, **delivery_kwargs)
+                except ValueError as exc:
+                    return {
+                        "delivered": False,
+                        "channel": "all",
+                        "platform": t_plat,
+                        "chat_id": t_chat,
+                        "error": str(exc),
+                        "error_code": "invalid_request",
+                    }
                 results.append({"platform": t_plat, "chat_id": t_chat, "delivered": ok})
                 if ok and first_ok is None:
                     first_ok = (t_plat, t_chat)
@@ -1734,6 +2301,18 @@ class GatewayManager:
 
         if mode == "auto" and not explicit_chat:
             candidates = self._owner_dm_candidates()
+            if has_mentions:
+                candidates = [c for c in candidates if c[0] == "feishu"]
+                if not candidates:
+                    return {
+                        "delivered": False,
+                        "channel": "auto",
+                        "platform": "",
+                        "chat_id": "",
+                        "attempts": [],
+                        "error": "mentions require a paired Feishu owner DM or explicit --platform feishu.",
+                        "error_code": "invalid_request",
+                    }
             if not candidates:
                 return {
                     "delivered": False,
@@ -1745,9 +2324,17 @@ class GatewayManager:
                 }
             attempts: list[dict[str, Any]] = []
             for t_plat, t_chat, is_conn in candidates:
-                ok = self.deliver_proactive(
-                    t_plat, t_chat, body, subject=subject, controller=controller
-                )
+                try:
+                    ok = self.deliver_proactive(t_plat, t_chat, body, **delivery_kwargs)
+                except ValueError as exc:
+                    return {
+                        "delivered": False,
+                        "channel": "auto",
+                        "platform": t_plat,
+                        "chat_id": t_chat,
+                        "error": str(exc),
+                        "error_code": "invalid_request",
+                    }
                 attempts.append({"platform": t_plat, "chat_id": t_chat, "connected": is_conn, "delivered": ok})
                 if ok:
                     return {
@@ -1768,7 +2355,10 @@ class GatewayManager:
             }
 
         target_req = "" if mode == "auto" else mode
-        target = self.resolve_owner_dm(target_req, explicit_chat)
+        if target_req and explicit_reply_to and not explicit_chat:
+            target = (target_req, "") if target_req in self.adapters else None
+        else:
+            target = self.resolve_owner_dm(target_req, explicit_chat)
         if target is None:
             return {
                 "delivered": False,
@@ -1778,8 +2368,29 @@ class GatewayManager:
                 "error": "No paired owner DM available. Send a DM first or pass --platform and --chat.",
             }
         target_plat, target_chat = target
-        ok = self.deliver_proactive(target_plat, target_chat, body, subject=subject, controller=controller)
-        return {"delivered": ok, "channel": target_plat, "platform": target_plat, "chat_id": target_chat}
+        try:
+            ok = self.deliver_proactive(target_plat, target_chat, body, **delivery_kwargs)
+        except ValueError as exc:
+            return {
+                "delivered": False,
+                "channel": target_plat,
+                "platform": target_plat,
+                "chat_id": target_chat,
+                "reply_to": explicit_reply_to,
+                "error": str(exc),
+                "error_code": "invalid_request",
+            }
+        res: dict[str, Any] = {
+            "delivered": ok,
+            "channel": target_plat,
+            "platform": target_plat,
+            "chat_id": target_chat,
+        }
+        if explicit_reply_to:
+            res["reply_to"] = explicit_reply_to
+        if reply_in_thread is not None:
+            res["reply_in_thread"] = bool(reply_in_thread)
+        return res
 
     def deliver_proactive(
         self,
@@ -1788,29 +2399,64 @@ class GatewayManager:
         text: str,
         *,
         reply_to: str | None = None,
+        reply_in_thread: bool | None = None,
+        as_text: bool = False,
+        mentions: Any = (),
+        allow_self_mention: bool = False,
         subject: str = "",
         controller: Controller | None = None,
     ) -> bool:
         """Send a proactive message (such as a background worker handback) to an origin gateway chat."""
         adapter = self.adapters.get(platform)
-        if adapter is None or not chat_id or not (text or "").strip():
+        body = (text or "").strip()
+        if adapter is None or (not chat_id and not reply_to) or not body:
             return False
         attachments = _extract_controller_images(controller, text)
-        chunks = chunk_markdown(text.strip(), adapter.max_message_chars)
-        meta = {"subject": subject} if subject else {}
+        base_meta: dict[str, Any] = {}
+        if as_text or mentions:
+            base_meta["msg_type"] = "text"
+        if reply_in_thread is not None:
+            base_meta["reply_in_thread"] = bool(reply_in_thread)
+        if allow_self_mention:
+            base_meta["allow_self_mention"] = True
+        first_meta = dict(base_meta)
+        if subject:
+            first_meta["subject"] = subject
+        if mentions:
+            first_meta["mentions"] = list(mentions) if isinstance(mentions, (list, tuple, set)) else mentions
+
+        validator = getattr(adapter, "validate_outbound", None)
+        if callable(validator):
+            validator(
+                OutboundMessage(
+                    chat_id=chat_id,
+                    text=body,
+                    reply_to=reply_to,
+                    metadata=dict(first_meta),
+                )
+            )
+
+        chunks = chunk_markdown(body, adapter.max_message_chars)
         sent = False
         for idx, chunk in enumerate(chunks):
+            chunk_reply_to = reply_to if (reply_to and (idx == 0 or reply_in_thread is True)) else None
+            chunk_meta = dict(first_meta if idx == 0 else base_meta)
+            if not chunk_reply_to:
+                chunk_meta.pop("reply_in_thread", None)
             try:
-                adapter.send(
+                res = adapter.send(
                     OutboundMessage(
                         chat_id=chat_id,
                         text=chunk,
                         attachments=attachments if idx == len(chunks) - 1 else [],
-                        reply_to=reply_to if idx == 0 and reply_to else None,
-                        metadata=meta if idx == 0 else {},
+                        reply_to=chunk_reply_to,
+                        metadata=chunk_meta,
                     )
                 )
-                sent = True
+                if res is not None:
+                    sent = True
+            except ValueError:
+                raise
             except Exception:  # noqa: BLE001
                 continue
         if isinstance(adapter, LocalAdapter) and sent:

@@ -142,7 +142,12 @@ class EmailAdapter(PlatformAdapter):
     def _connect_imap(self) -> Any:
         if self._imap_factory is not None:
             return self._imap_factory(self.imap_host, self.imap_port)
-        return imaplib.IMAP4_SSL(self.imap_host, self.imap_port)
+        return imaplib.IMAP4_SSL(
+            self.imap_host,
+            self.imap_port,
+            ssl_context=ssl.create_default_context(),
+            timeout=30,
+        )
 
     def _connect_smtp(self) -> Any:
         if self._smtp_factory is not None:

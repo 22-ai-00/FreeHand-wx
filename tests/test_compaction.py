@@ -564,3 +564,164 @@ def test_zero_budget_prevents_even_the_first_summary(tmp_path):
         assert not server.requests
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("effort,expected", [
+    (None, c.SUMMARY_MAX_TOKENS),
+    ("", c.SUMMARY_MAX_TOKENS),
+    ("none", c.SUMMARY_MAX_TOKENS),
+    ("low", c.SUMMARY_MAX_TOKENS),
+    ("medium", c.SUMMARY_MAX_TOKENS),
+    ("high", c.SUMMARY_MAX_TOKENS),
+    ("xhigh", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("max", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    (" XHIGH ", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+])
+def test_summary_max_tokens_scales_with_reasoning_effort(effort, expected):
+    cfg = {"reasoning_effort": effort, "max_output_tokens": None}
+    assert c.summary_max_tokens(cfg) == expected
+
+
+def test_summary_max_tokens_respects_explicit_cap():
+    assert c.summary_max_tokens({"reasoning_effort": "max", "max_output_tokens": 8192}) == 8192
+    assert c.summary_max_tokens({"reasoning_effort": "low", "max_output_tokens": 32768}) == 32768
+
+
+@pytest.mark.parametrize("effort,explicit,window,expected", [
+    ("high", None, 200000, c.SUMMARY_MAX_TOKENS),
+    ("xhigh", None, 200000, c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("max", None, 200000, c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("max", 12000, 200000, 12000),
+])
+def test_compaction_summary_request_uses_effort_scaled_cap(tmp_path, effort, explicit, window, expected):
+    a, _ = agent(tmp_path, reasoning_effort=effort, max_output_tokens=explicit, context_window=window,
+                 compaction={"enabled": True, "threshold_tokens": 100})
+    caps = []
+    def respond():
+        caps.append(a._summary_request.cfg["max_output_tokens"])
+        return {"status": "completed", "output": [say("checkpoint")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    assert a.compact_context(force=True)
+    assert caps == [expected]
+
+
+def test_compaction_high_effort_cap_still_clamped_by_context_window(tmp_path):
+    a, _ = agent(tmp_path, reasoning_effort="max", max_output_tokens=None, context_window=12000,
+                 compaction={"enabled": True, "threshold_tokens": 100})
+    caps = []
+    def respond():
+        caps.append(a._summary_request.cfg["max_output_tokens"])
+        return {"status": "completed", "output": [say("checkpoint")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    assert a.compact_context(force=True)
+    assert len(caps) == 1 and 256 <= caps[0] < 12000
+
+
+@pytest.mark.parametrize("model,effort,expected", [
+    ("claude-opus-5-5", "xhigh", 32000),
+    ("claude-opus-5-5", "max", 32000),
+    ("deepseek-chat", "xhigh", 8192),
+    ("deepseek-chat", "max", 8192),
+    ("gpt-5", "max", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("anthropic/claude-opus-5-5", "max", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("deepseek-reasoner", "max", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("custom-unknown-model", "max", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+])
+def test_summary_max_tokens_clamps_high_effort_to_bundled_model_limit(model, effort, expected):
+    cfg = {"model": model, "reasoning_effort": effort, "max_output_tokens": None}
+    assert c.summary_max_tokens(cfg) == expected
+
+
+@pytest.mark.parametrize("model,model_limit,expected", [
+    ("claude-opus-5-5", 128000, c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("custom-unknown-model", 24576, 24576),
+    ("claude-opus-5-5", 0, 32000),
+    ("claude-opus-5-5", -1, 32000),
+    ("claude-opus-5-5", True, 32000),
+    ("claude-opus-5-5", None, 32000),
+])
+def test_summary_max_tokens_model_limit_override_and_validation(model, model_limit, expected):
+    cfg = {"model": model, "reasoning_effort": "max", "max_output_tokens": None}
+    assert c.summary_max_tokens(cfg, model_limit=model_limit) == expected
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+@pytest.mark.parametrize("model,model_limit", [
+    ("deepseek-chat", None),
+    ("claude-opus-5-5", None),
+    ("deepseek-chat", 4096),
+])
+def test_summary_max_tokens_non_high_effort_keeps_default(effort, model, model_limit):
+    cfg = {"model": model, "reasoning_effort": effort, "max_output_tokens": None}
+    assert c.summary_max_tokens(cfg, model_limit=model_limit) == c.SUMMARY_MAX_TOKENS
+
+
+def test_summary_max_tokens_explicit_output_tokens_beats_model_limits():
+    cfg = {"model": "deepseek-chat", "reasoning_effort": "max", "max_output_tokens": 12000}
+    assert c.summary_max_tokens(cfg, model_limit=4096) == 12000
+
+
+def test_summary_max_tokens_standalone_fallback_without_bundled_metadata(monkeypatch):
+    monkeypatch.setattr(c, "_bundled_model_limits", lambda: {})
+    cfg = {"model": "deepseek-chat", "reasoning_effort": "max", "max_output_tokens": None}
+    assert c.summary_max_tokens(cfg) == c.HIGH_EFFORT_SUMMARY_MAX_TOKENS
+
+
+@pytest.mark.parametrize("model,expected", [
+    ("claude-opus-5-5", 32000),
+    ("deepseek-chat", 8192),
+    ("gpt-5", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("anthropic/claude-opus-5-5", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("deepseek-reasoner", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("custom-unknown-model", c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+])
+def test_compact_context_clamps_high_effort_to_bundled_metadata(tmp_path, model, expected):
+    a, _ = agent(tmp_path, model=model, reasoning_effort="max", max_output_tokens=None,
+                 context_window=200000, compaction={"enabled": True, "threshold_tokens": 100})
+    caps = []
+    def respond():
+        caps.append(a._summary_request.cfg["max_output_tokens"])
+        return {"status": "completed", "output": [say("checkpoint")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    assert a.compact_context(force=True)
+    assert caps == [expected]
+
+
+@pytest.mark.parametrize("model,synced_limit,explicit,expected", [
+    ("claude-opus-5-5", 128000, None, c.HIGH_EFFORT_SUMMARY_MAX_TOKENS),
+    ("custom-unknown-model", 24576, None, 24576),
+    ("deepseek-chat", 4096, 12000, 12000),
+])
+def test_compact_context_prefers_models_json_and_explicit_cap(tmp_path, model, synced_limit, explicit, expected):
+    a, mod = agent(tmp_path, model=model, reasoning_effort="max", max_output_tokens=explicit,
+                   context_window=200000, compaction={"enabled": True, "threshold_tokens": 100})
+    home = mod._auth.home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "models.json").write_text(json.dumps({
+        "models": {model: {"max_output_tokens": synced_limit}},
+    }), encoding="utf-8")
+    caps = []
+    def respond():
+        caps.append(a._summary_request.cfg["max_output_tokens"])
+        return {"status": "completed", "output": [say("checkpoint")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    assert a.compact_context(force=True)
+    assert caps == [expected]
+
+
+def test_compact_context_standalone_fallback_without_bundled_metadata(tmp_path, monkeypatch):
+    a, mod = agent(tmp_path, model="deepseek-chat", reasoning_effort="max", max_output_tokens=None,
+                   context_window=200000, compaction={"enabled": True, "threshold_tokens": 100})
+    monkeypatch.setattr(mod._compaction, "_bundled_model_limits", lambda: {})
+    caps = []
+    def respond():
+        caps.append(a._summary_request.cfg["max_output_tokens"])
+        return {"status": "completed", "output": [say("checkpoint")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    assert a.compact_context(force=True)
+    assert caps == [c.HIGH_EFFORT_SUMMARY_MAX_TOKENS]

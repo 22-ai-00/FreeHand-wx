@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import csv
 import io
 import hmac
 import json
+import math
 import os
 import queue
 import re
@@ -64,6 +66,9 @@ PING_S = 15.0                  # a comment line this often keeps an idle event s
 TICKET_TTL_S = 1800.0          # a short-lived, path-scoped ticket for URLs that cannot carry an Authorization header
 TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
 BODY_MAX = 64_000_000          # a message may carry a few images
+WEBHOOK_BODY_MAX = 1_000_000
+WEBHOOK_READ_TIMEOUT_S = 10.0
+WEBHOOK_WAIT_TIMEOUT_MAX_S = 120.0
 IMAGE_MAX = attachments.OUTPUT_MAX       # prepared attachments and local file previews
 FILES_MAX = 20000              # files looked through for an @ mention
 # what the page may change in config.json, and the values each takes (None: back to the default)
@@ -244,6 +249,7 @@ class Hub:
     def __init__(self, cwd: Path, *, token: str | None = None, persistent: bool = False) -> None:
         self.cwd = cwd.resolve()
         self.token = token or secrets.token_urlsafe(24)
+        self.bridge_token = secrets.token_urlsafe(32)
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
         self.lock = threading.Lock()
@@ -280,7 +286,7 @@ class Hub:
         if self.url:
             ov = asst_providers.active_profile_overrides(
                 bridge_url=f"{self.url}/api/bridge/v1",
-                bridge_token=self.token,
+                bridge_token=self.bridge_token,
             )
             if ov.get("profile_auth") == "subscription_bridge":
                 overrides = ov
@@ -347,7 +353,7 @@ class Hub:
         return self.folder(data.get("cwd"))
 
     def _bridge_info(self) -> tuple[str, str]:
-        return (f"{self.url}/api/bridge/v1", self.token) if self.url else ("", "")
+        return (f"{self.url}/api/bridge/v1", self.bridge_token) if self.url else ("", "")
 
     def controller(self, sid: str) -> Controller:
         with self.lock:
@@ -876,7 +882,14 @@ class Handler(BaseHTTPRequestHandler):
         bearer = self.headers.get("Authorization") or ""
         if bearer.startswith("Bearer "):
             given = bearer[7:]
-        return hmac.compare_digest(given.encode(), self.hub.token.encode())
+        given_bytes = given.encode()
+        if hmac.compare_digest(given_bytes, self.hub.token.encode()):
+            return True
+        parts = [p for p in path.split("/") if p]
+        bridge_tok = str(getattr(self.hub, "bridge_token", "") or "")
+        if len(parts) >= 3 and parts[:3] == ["api", "bridge", "v1"] and ".." not in parts and bridge_tok:
+            return hmac.compare_digest(given_bytes, bridge_tok.encode())
+        return False
 
     def webhook_allowed(self, path: str) -> bool:
         """Allow POST /api/assistant/webhooks/<id> with its per-webhook token."""
@@ -915,7 +928,7 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, payload: Any, status: int = 200) -> None:
         self.reply(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
-    def body(self) -> dict[str, Any]:
+    def body(self, *, max_bytes: int | None = None, read_timeout: float | None = None) -> dict[str, Any]:
         raw_len = (self.headers.get("Content-Length") or "0").strip()
         try:
             n = int(raw_len)
@@ -923,10 +936,28 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "Invalid Content-Length header.") from None
         if n < 0:
             raise ApiError(400, "Invalid Content-Length header.")
-        if n > BODY_MAX:
+        limit = BODY_MAX if max_bytes is None else max_bytes
+        if n > limit:
             raise ApiError(413, "The request is too large.")
+        prev_timeout = None
+        if read_timeout is not None:
+            try:
+                prev_timeout = self.connection.gettimeout()
+                self.connection.settimeout(read_timeout)
+            except OSError:
+                prev_timeout = None
         try:
-            data = json.loads(self.rfile.read(n) or b"{}")
+            raw = self.rfile.read(n) or b"{}"
+        except (TimeoutError, OSError) as exc:
+            if isinstance(exc, TimeoutError):
+                raise ApiError(408, "The request body timed out.") from None
+            raise
+        finally:
+            if read_timeout is not None:
+                with contextlib.suppress(OSError):
+                    self.connection.settimeout(prev_timeout)
+        try:
+            data = json.loads(raw)
         except ValueError:
             raise ApiError(400, "The request body is not JSON.") from None
         if not isinstance(data, dict):
@@ -1346,9 +1377,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            for chunk in sse_iter:
-                self.wfile.write(chunk)
-                self.wfile.flush()
+            try:
+                for chunk in sse_iter:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            finally:
+                close_fn = getattr(sse_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
             return
         try:
             res = sub_bridge.execute_chat_completions_rich(data, headers=req_headers)
@@ -1386,7 +1422,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self.hub.active = time.time()
         raw_path = urllib.parse.urlsplit(self.path).path
-        if not self.allowed(changing=True) and not self.webhook_allowed(raw_path):
+        if not self.allowed(changing=True, path=raw_path) and not self.webhook_allowed(raw_path):
             # the body is not read: the connection cannot carry another request, which would start inside it
             self.close_connection = True
             self.json({"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
@@ -1405,9 +1441,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"error": {"message": f"{type(exc).__name__}: {exc}", "code": "CLI_FAILED"}}, 502)
             return
         try:
-            self.json(self.post(parts, self.body()))
+            if len(parts) == 4 and parts[:3] == ["api", "assistant", "webhooks"]:
+                payload = self.body(max_bytes=WEBHOOK_BODY_MAX, read_timeout=WEBHOOK_READ_TIMEOUT_S)
+            else:
+                payload = self.body()
+            self.json(self.post(parts, payload))
         except ApiError as exc:
-            if exc.status in (400, 413):              # perhaps refused before the body was read: as above
+            if exc.status in (400, 408, 413):         # perhaps refused before the body was read: as above
                 self.close_connection = True
             self.json(exc.payload, exc.status)
         except workbench.WorkbenchError as exc:
@@ -1470,6 +1510,7 @@ class Handler(BaseHTTPRequestHandler):
                     origin_chat_id=origin_chat_id,
                     origin_reply_to=origin_reply_to,
                     origin_session_id=origin_sid,
+                    handback=data.get("handback"),
                     model=data.get("model"),
                     provider=data.get("provider"),
                     max_turns=data.get("max_turns"),
@@ -1509,6 +1550,7 @@ class Handler(BaseHTTPRequestHandler):
                     require_output=bool(data.get("require_output", False)),
                     check_timeout_s=float(data.get("check_timeout_s") or 30.0),
                     target=str(data.get("target") or "worker"),
+                    handback=data.get("handback"),
                     cwd=data.get("cwd"),
                     model=data.get("model"),
                     provider=data.get("provider"),
@@ -1542,6 +1584,11 @@ class Handler(BaseHTTPRequestHandler):
                     return {"schedule": rec}
                 if action == "disable":
                     return {"schedule": hub.scheduler.set_enabled(sched_id, False)}
+                if action == "handback":
+                    raw_hb = data.get("handback")
+                    if raw_hb is None or (isinstance(raw_hb, str) and not raw_hb.strip()):
+                        raise ApiError(400, "handback mode is required.")
+                    return {"schedule": hub.scheduler.set_handback(sched_id, raw_hb)}
                 if action == "delete":
                     return hub.scheduler.delete_schedule(sched_id)
                 if action == "run":
@@ -1559,13 +1606,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, str(exc)) from None
         if len(parts) == 4 and parts[:3] == ["api", "assistant", "webhooks"]:
             from freehand.assistant.scheduler import ScheduleError, ScheduleNotFoundError
+            raw_timeout = data.get("timeout")
+            try:
+                wait_timeout = 60.0 if raw_timeout is None else float(raw_timeout)
+            except (TypeError, ValueError):
+                raise ApiError(400, "Invalid webhook timeout.") from None
+            if not math.isfinite(wait_timeout):
+                wait_timeout = 60.0
+            wait_timeout = max(1.0, min(wait_timeout, WEBHOOK_WAIT_TIMEOUT_MAX_S))
             try:
                 return hub.scheduler.trigger_schedule(
                     parts[3],
                     trigger_kind="webhook",
                     payload=data,
                     wait=data.get("wait") is True,
-                    timeout=float(data.get("timeout") or 120.0),
+                    timeout=wait_timeout,
                 )
             except ScheduleNotFoundError as exc:
                 raise ApiError(404, str(exc), code="not_found") from None
@@ -1578,14 +1633,31 @@ class Handler(BaseHTTPRequestHandler):
             gateway = getattr(hub, "gateway", None)
             if gateway is None:
                 raise ApiError(409, "Gateway is not active.", code="gateway_inactive")
+            raw_in_thread = data.get("reply_in_thread")
+            reply_in_thread = bool(raw_in_thread) if raw_in_thread is not None else None
+            raw_mentions = data.get("mentions")
+            if raw_mentions is not None and not isinstance(raw_mentions, (list, tuple, str, dict)):
+                raise ApiError(400, "mentions must be a list, string, or object.")
+            as_text = bool(data.get("as_text")) or str(data.get("msg_type") or "").strip().lower() == "text"
             res = gateway.notify_owner(
                 msg_text,
                 platform=str(data.get("platform") or ""),
                 channel=str(data.get("channel") or ""),
                 chat_id=str(data.get("chat_id") or data.get("chat") or ""),
                 subject=str(data.get("subject") or ""),
+                reply_to=str(data.get("reply_to") or ""),
+                reply_in_thread=reply_in_thread,
+                as_text=as_text,
+                mentions=raw_mentions or (),
+                allow_self_mention=bool(data.get("allow_self_mention")),
             )
             if not res.get("delivered"):
+                if res.get("error_code") == "invalid_request":
+                    raise ApiError(
+                        400,
+                        str(res.get("error") or "Invalid notification request."),
+                        code="invalid_request",
+                    )
                 raise ApiError(
                     409,
                     str(res.get("error") or "Notification could not be delivered."),
@@ -1640,7 +1712,7 @@ class Handler(BaseHTTPRequestHandler):
                     effort=effort,
                     engine=engine,
                     bridge_url=bridge_url,
-                    bridge_token=hub.token if bridge_url else "",
+                    bridge_token=hub.bridge_token if bridge_url else "",
                 )
             except ProviderNotFoundError as exc:
                 raise ApiError(404, str(exc), code="not_found") from None
@@ -1935,23 +2007,31 @@ def make_server(
     if persistent or start_gateway:
         assistant_home.AssistantHome().load_secrets_env(override=False)
     hub = Hub(cwd, token=token, persistent=persistent)
-    if start_gateway:
-        from freehand.gateway.manager import GatewayManager
-        hub.gateway = GatewayManager(hub)
-        hub.gateway.start()
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
+    # Bind the HTTP socket before starting gateway threads so port conflicts fail cleanly without leaks.
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
     hub.url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    if start_gateway:
+        from freehand.gateway.manager import GatewayManager
+        hub.gateway = GatewayManager(hub)
+        try:
+            hub.gateway.start()
+        except Exception:
+            with contextlib.suppress(Exception):
+                hub.gateway.stop()
+            with contextlib.suppress(Exception):
+                httpd.server_close()
+            raise
     from freehand.assistant import sub_bridge
     bridge_base = f"{hub.url}/api/bridge/v1"
-    sub_bridge.set_active_hub_bridge(bridge_base, hub.token)
+    sub_bridge.set_active_hub_bridge(bridge_base, hub.bridge_token)
     server_url = address(httpd, hub)
     hub_state_path = auth.home() / "hub.json"
     try:
         assistant_home.atomic_write_json(
             hub_state_path,
-            {"url": server_url, "token": hub.token, "pid": os.getpid()},
+            {"url": server_url, "token": hub.token, "bridge_token": hub.bridge_token, "pid": os.getpid()},
             mode=0o600,
         )
     except OSError:
@@ -1969,8 +2049,7 @@ def make_server(
         if hub.gateway is not None:
             hub.gateway.stop()
         for controller in list(hub.controllers.values()):
-            controller.closed = True
-            controller.suggestions.cancel()
+            controller.close()
         hub.workbench.close()
         hub.html_previews.close()
         try:

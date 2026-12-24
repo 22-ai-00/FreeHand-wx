@@ -56,6 +56,8 @@ PROTECTED_FILES = frozenset({
     "uv.lock",
     "CHANGELOG.md",
 })
+_PROTECTED_PREFIXES_LOWER = tuple(p.lower() for p in PROTECTED_PREFIXES)
+_PROTECTED_FILES_LOWER = frozenset(p.lower() for p in PROTECTED_FILES)
 
 CORE_VERIFY_TESTS = (
     "tests/test_gateway.py",
@@ -235,6 +237,7 @@ def readonly_list(
     *,
     status: str = "all",
     limit: int = 30,
+    order_by: str = "created",
 ) -> list[dict[str, Any]]:
     """Strictly read-only RSI experiment list (never creates rsi.sqlite)."""
     target = _resolve_db_path(db_path)
@@ -248,12 +251,19 @@ def readonly_list(
             raise RsiError(f"Unsupported RSI status {status!r}.")
         clauses.append("status = ?")
         params.append(key)
+    order_key = str(order_by or "created").strip().lower()
+    if order_key == "promoted":
+        order_sql = "ORDER BY COALESCE(promoted_at, 0) DESC, rowid DESC"
+    elif order_key == "created":
+        order_sql = "ORDER BY created_at DESC, rowid DESC"
+    else:
+        raise RsiError(f"Unsupported RSI order_by {order_by!r}.")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     bounded = max(1, min(int(limit), 200))
     try:
         with contextlib.closing(_open_readonly(target)) as conn:
             rows = conn.execute(
-                f"SELECT * FROM experiments {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                f"SELECT * FROM experiments {where} {order_sql} LIMIT ?",
                 (*params, bounded),
             ).fetchall()
     except (sqlite3.Error, OSError):
@@ -314,10 +324,10 @@ def readonly_summary(db_path: Path | None = None, *, limit: int = 5) -> dict[str
 
 
 def _is_protected_path(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("/")
-    if norm in PROTECTED_FILES:
+    norm = rel_path.replace("\\", "/").lstrip("/").lower()
+    if norm in _PROTECTED_FILES_LOWER:
         return True
-    return any(norm.startswith(prefix) for prefix in PROTECTED_PREFIXES)
+    return any(norm.startswith(prefix) for prefix in _PROTECTED_PREFIXES_LOWER)
 
 
 def _scan_diff_for_secrets(diff_text: str) -> list[str]:
@@ -706,8 +716,14 @@ class RsiManager:
     def readonly_summary(self, *, limit: int = 5) -> dict[str, Any]:
         return readonly_summary(self.db_path, limit=limit)
 
-    def list_experiments(self, *, status: str = "all", limit: int = 30) -> list[dict[str, Any]]:
-        return readonly_list(self.db_path, status=status, limit=limit)
+    def list_experiments(
+        self,
+        *,
+        status: str = "all",
+        limit: int = 30,
+        order_by: str = "created",
+    ) -> list[dict[str, Any]]:
+        return readonly_list(self.db_path, status=status, limit=limit, order_by=order_by)
 
     def get_experiment(self, exp_id: str) -> dict[str, Any]:
         if not self.db_path.is_file():
@@ -905,7 +921,7 @@ class RsiManager:
                 promo = self.promote_experiment(
                     exp_id,
                     no_restart=no_restart,
-                    detach=(not wait and self.hub is not None),
+                    detach=(self.hub is not None and not no_restart),
                 )
                 holder["promotion"] = promo
                 holder["experiment"] = self.get_experiment(exp_id)
@@ -1023,8 +1039,9 @@ class RsiManager:
         no_restart: bool = False,
         health_timeout_s: float = watchdog_mod.DEFAULT_HEALTH_TIMEOUT_S,
         health_cmd: str = "",
-        detach: bool = False,
+        detach: bool | None = None,
     ) -> dict[str, Any]:
+        eff_detach = (self.hub is not None and not no_restart) if detach is None else bool(detach)
         exp = self.get_experiment(exp_id)
         if exp["status"] not in ("verified", "awaiting_confirm"):
             raise RsiError(f"Experiment {exp['id']} cannot be promoted from status {exp['status']!r}.")
@@ -1062,7 +1079,7 @@ class RsiManager:
         if health_cmd:
             cmd += ["--health-cmd", health_cmd]
 
-        if detach:
+        if eff_detach:
             log_dir = self.db_path.parent / "logs"
             log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             log_path = log_dir / f"watchdog-{exp['id']}.log"
@@ -1122,9 +1139,14 @@ class RsiManager:
         dry_run: bool = False,
         no_restart: bool = False,
         health_timeout_s: float = watchdog_mod.DEFAULT_HEALTH_TIMEOUT_S,
-        detach: bool = False,
+        detach: bool | None = None,
     ) -> dict[str, Any]:
-        promoted = self.list_experiments(status="promoted", limit=10)
+        eff_detach = (
+            (self.hub is not None and not no_restart and not dry_run)
+            if detach is None
+            else bool(detach)
+        )
+        promoted = self.list_experiments(status="promoted", limit=10, order_by="promoted")
         if not promoted:
             return {"ok": False, "error": "No promoted RSI experiment found to revert."}
         target = promoted[0]
@@ -1178,7 +1200,7 @@ class RsiManager:
         if no_restart:
             cmd.append("--no-restart")
 
-        if detach:
+        if eff_detach:
             log_dir = self.db_path.parent / "logs"
             log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             log_path = log_dir / f"watchdog-veto-{target['id']}.log"

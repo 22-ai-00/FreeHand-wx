@@ -15,6 +15,7 @@ import json
 import math
 import os
 import queue
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -27,10 +28,13 @@ from typing import Any
 from freehand import session
 from freehand.assistant import budget as budget_mod
 from freehand.assistant import home as assistant_home
+from freehand.assistant import workers as workers_mod
 from freehand.runtime import osutil, providers
 
 VALID_KINDS = ("cron", "once", "heartbeat", "webhook", "file_watch")
 VALID_TARGETS = ("worker", "foreground", "notify")
+VALID_HANDBACK_MODES = workers_mod.VALID_HANDBACK_MODES
+DEFAULT_HANDBACK_MODE = workers_mod.DEFAULT_HANDBACK_MODE
 DEFAULT_WATCH_INTERVAL_S = 5.0
 DEFAULT_CHECK_TIMEOUT_S = 30.0
 MAX_WATCH_FILES = 500
@@ -67,6 +71,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     require_output INTEGER NOT NULL DEFAULT 0,
     check_timeout_s REAL NOT NULL DEFAULT 30.0,
     target TEXT NOT NULL DEFAULT 'worker',
+    handback TEXT NOT NULL DEFAULT 'always',
     cwd TEXT NOT NULL DEFAULT '',
     model TEXT,
     provider TEXT,
@@ -256,40 +261,49 @@ class CronExpression:
         )
 
     def next_after(self, ts: float, *, tz: _dt.tzinfo | None = None) -> float:
-        base = _dt.datetime.fromtimestamp(float(ts), tz=tz)
-        candidate = base.replace(second=0, microsecond=0) + _dt.timedelta(minutes=1)
+        after_ts = float(ts)
+        start_ts = (math.floor(after_ts) // 60 + 1) * 60
+        candidate = _dt.datetime.fromtimestamp(start_ts, tz=tz).replace(second=0, microsecond=0)
         horizon_year = candidate.year + 5
         while candidate.year <= horizon_year:
             if candidate.month not in self.months:
                 year, month = candidate.year, candidate.month + 1
                 if month > 12:
                     year, month = year + 1, 1
-                candidate = candidate.replace(year=year, month=month, day=1, hour=0, minute=0)
+                candidate = candidate.replace(year=year, month=month, day=1, hour=0, minute=0, fold=0)
                 continue
             if not self._day_matches(candidate):
                 last_day = calendar.monthrange(candidate.year, candidate.month)[1]
                 if candidate.day < last_day:
-                    candidate = candidate.replace(day=candidate.day + 1, hour=0, minute=0)
+                    candidate = candidate.replace(day=candidate.day + 1, hour=0, minute=0, fold=0)
                 else:
                     year, month = candidate.year, candidate.month + 1
                     if month > 12:
                         year, month = year + 1, 1
-                    candidate = candidate.replace(year=year, month=month, day=1, hour=0, minute=0)
+                    candidate = candidate.replace(year=year, month=month, day=1, hour=0, minute=0, fold=0)
                 continue
             if candidate.hour not in self.hours:
                 if candidate.hour < 23:
-                    candidate = candidate.replace(hour=candidate.hour + 1, minute=0)
+                    candidate = candidate.replace(hour=candidate.hour + 1, minute=0, fold=0)
                 else:
-                    candidate = (candidate + _dt.timedelta(days=1)).replace(hour=0, minute=0)
+                    candidate = (candidate + _dt.timedelta(days=1)).replace(hour=0, minute=0, fold=0)
                 continue
             if candidate.minute not in self.minutes:
                 later = [m for m in sorted(self.minutes) if m > candidate.minute]
                 if later:
-                    candidate = candidate.replace(minute=later[0])
+                    candidate = candidate.replace(minute=later[0], fold=0)
                 else:
-                    candidate = (candidate + _dt.timedelta(hours=1)).replace(minute=0)
+                    candidate = (candidate + _dt.timedelta(hours=1)).replace(minute=0, fold=0)
                 continue
-            return candidate.timestamp()
+            # Pick the earliest UTC instant strictly after `ts` across DST fall-back fold=0/1.
+            best_ts: float | None = None
+            for fold in (0, 1):
+                cand_ts = candidate.replace(fold=fold).timestamp()
+                if cand_ts > after_ts and (best_ts is None or cand_ts < best_ts):
+                    best_ts = cand_ts
+            if best_ts is not None:
+                return best_ts
+            candidate = (candidate + _dt.timedelta(minutes=1)).replace(fold=0)
         raise ScheduleError(f"Cron expression {self.raw!r} did not match within 5 years.")
 
 
@@ -432,6 +446,16 @@ def _open_readonly(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _validate_schedule_handback(handback: Any, target: str) -> str:
+    try:
+        mode = workers_mod.normalize_handback_mode(handback)
+    except workers_mod.WorkerError as exc:
+        raise ScheduleError(str(exc)) from None
+    if mode != DEFAULT_HANDBACK_MODE and target != "worker":
+        raise ScheduleError("handback mode is only supported for target='worker' schedules.")
+    return mode
+
+
 def _row_to_schedule(row: sqlite3.Row, *, include_secret: bool = False) -> dict[str, Any]:
     try:
         metadata = json.loads(row["metadata_json"] or "{}")
@@ -439,6 +463,9 @@ def _row_to_schedule(row: sqlite3.Row, *, include_secret: bool = False) -> dict[
         metadata = {}
     if not isinstance(metadata, dict):
         metadata = {}
+    keys = row.keys()
+    raw_hb = row["handback"] if "handback" in keys else None
+    handback = str(raw_hb or DEFAULT_HANDBACK_MODE)
     out: dict[str, Any] = {
         "id": row["id"],
         "name": row["name"],
@@ -454,6 +481,7 @@ def _row_to_schedule(row: sqlite3.Row, *, include_secret: bool = False) -> dict[
         "require_output": bool(row["require_output"]),
         "check_timeout_s": float(row["check_timeout_s"] or DEFAULT_CHECK_TIMEOUT_S),
         "target": row["target"],
+        "handback": handback,
         "cwd": row["cwd"],
         "model": row["model"],
         "provider": row["provider"],
@@ -617,8 +645,227 @@ def readonly_summary(db_path: Path | None = None, *, limit: int = 8) -> dict[str
     }
 
 
+def _parse_focus_expand_interval_s(state: dict[str, Any]) -> float:
+    env_raw = os.environ.get("FREEHAND_FOCUS_EXPAND_INTERVAL_S", "").strip()
+    if env_raw:
+        try:
+            val = float(env_raw)
+            if math.isfinite(val) and val > 0.0:
+                return val
+        except ValueError:
+            pass
+    try:
+        val = float(state.get("interval_s") or assistant_home.DEFAULT_FOCUS_EXPAND_INTERVAL_S)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return assistant_home.DEFAULT_FOCUS_EXPAND_INTERVAL_S
+
+
+_LEADING_CHANNEL_TAG_RE = re.compile(r"^\[channel:[^\n\]]+\]\s*")
+_INTERNAL_EPISODE_SOURCE_PREFIXES = ("worker-handback", "schedule:", "reflection:", "secret-card:")
+_INTERNAL_USER_TEXT_PREFIXES = ("[worker-handback]", "[secret-card-saved]", "[harness]")
+_LEGACY_CLI_BIN_NAME = r"(?i:(?:ray|freehand(?:-wx)?)(?:\.exe)?)"
+_LEGACY_CLI_PY_NAME = r"(?i:python(?:w|\d+(?:\.\d+)*t?)?(?:\.exe)?)"
+_LEGACY_CLI_UNQUOTED_DIR = r"[A-Za-z0-9_@%+=:,./\\-]+[/\\]"
+_LEGACY_CLI_QUOTED_DIR = r"""'(?:[^'`\r\n]|'"'"')*[/\\]"""
+_LEGACY_CLI_PREFIX_PAT = (
+    rf"(?:(?:{_LEGACY_CLI_UNQUOTED_DIR})?{_LEGACY_CLI_BIN_NAME}"
+    rf"|{_LEGACY_CLI_QUOTED_DIR}{_LEGACY_CLI_BIN_NAME}'"
+    rf"|(?:{_LEGACY_CLI_UNQUOTED_DIR})?{_LEGACY_CLI_PY_NAME} -m freehand"
+    rf"|{_LEGACY_CLI_QUOTED_DIR}{_LEGACY_CLI_PY_NAME}' -m freehand)"
+)
+
+
+def _legacy_idle_explore_prompt_pattern(ideas_pat: str, notify_first_pat: str, notify_second_pat: str) -> str:
+    return (
+        r"Silently explore and advance the top open idea shown in `\[Pre-filter output\]`\.[ \t]*\n"
+        rf"- Update its status/notes via `{ideas_pat} update <id> --status exploring` or `done <id>`\.[ \t]*\n"
+        r"- Record genuinely durable insights in `MEMORY\.md` / `topics/` / `MAP\.md` \(`\[\[links\]\]`\)\.[ \t]*\n"
+        rf'- ONLY call `{notify_first_pat} "\.\.\."` if you produce a concrete, high-value result worth '
+        r"interrupting the owner; for low-urgency notes, queue a single-surface mention with "
+        rf'`{notify_second_pat} "\.\.\." --mention` instead\.'
+    )
+
+
+_LEGACY_IDLE_EXPLORE_PROMPT_RE = re.compile(
+    _legacy_idle_explore_prompt_pattern(
+        rf"(?P<cli>{_LEGACY_CLI_PREFIX_PAT}) ideas",
+        r"(?P=cli) notify",
+        r"(?P=cli) notify",
+    )
+)
+
+
+def _default_idle_explore_prompt(
+    *,
+    ideas_cli: str | None = None,
+    notify_cli: str | None = None,
+) -> str:
+    ideas_cmd = ideas_cli or assistant_home.ideas_cli_command()
+    notify_cmd = notify_cli or assistant_home.notify_cli_command()
+    return (
+        "Silently run one idle-learning pass using the JSON in `[Pre-filter output]`.\n"
+        "- If `mode == \"idea\"` (or omitted): advance the top open idea; update its status/notes via "
+        f"`{ideas_cmd} update <id> --status exploring` or `done <id>`, and distill durable insights into "
+        "`MEMORY.md` / `topics/` / `MAP.md` (`[[links]]`).\n"
+        "- If `mode == \"focus_expand\"`: run concentric learning around `topic_slug` (`topic_title`, "
+        "`related_topics`, `recent_signals`). Inner ring: tighten the owner's workflows, scripts, or skills "
+        "for this topic. Outer ring: explore 1 adjacent layer of best practices or sharper mental models, "
+        "then distill reusable takeaways into `topics/<slug>.md`, `MAP.md`, `MEMORY.md`, `skills/`, or `bin/`.\n"
+        f"- Stay quiet by default (`handback='on_error'`). ONLY call `{notify_cmd} \"...\"` for a genuinely "
+        "high-value result worth interrupting the owner; for low-urgency notes, queue a single-surface mention "
+        f"with `{notify_cmd} \"...\" --mention` instead."
+    )
+
+
+def _is_legacy_idle_explore_prompt(prompt: str) -> bool:
+    clean = str(prompt or "").replace("\r\n", "\n").strip()
+    if not clean:
+        return False
+    if _LEGACY_IDLE_EXPLORE_PROMPT_RE.fullmatch(clean) is not None:
+        return True
+    cur_ideas = re.escape(assistant_home.ideas_cli_command())
+    cur_notify = re.escape(assistant_home.notify_cli_command())
+    cur_pattern = _legacy_idle_explore_prompt_pattern(cur_ideas, cur_notify, cur_notify)
+    return re.fullmatch(cur_pattern, clean) is not None
+
+
+def _clean_focus_episode_text(text: str) -> str:
+    from freehand.assistant import recall
+
+    cleaned = recall.strip_recalled_memory(str(text or ""))
+    while True:
+        leading = cleaned.lstrip()
+        stripped = _LEADING_CHANNEL_TAG_RE.sub("", leading, count=1)
+        if stripped == leading:
+            break
+        cleaned = stripped
+    cleaned = recall.strip_recalled_memory(cleaned)
+    return " ".join(cleaned.split())
+
+
+def _recent_episode_snippets(db_path: Path, now: float, *, days: int = 7, limit: int = 20) -> list[dict[str, str]]:
+    if not db_path.is_file():
+        return []
+    cutoff = now - max(1, int(days)) * 86400.0
+    target_limit = max(1, int(limit))
+    fetch_limit = min(max(target_limit * 4, 40), 200)
+    try:
+        with contextlib.closing(_open_readonly(db_path)) as conn:
+            rows = conn.execute(
+                """
+                SELECT source, user_text, assistant_text
+                FROM episodes
+                WHERE timestamp >= ?
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """,
+                (cutoff, fetch_limit),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    out: list[dict[str, str]] = []
+    for row in rows:
+        source = str(row["source"] or "").strip()
+        if source.startswith(_INTERNAL_EPISODE_SOURCE_PREFIXES):
+            continue
+        user_txt = _clean_focus_episode_text(str(row["user_text"] or ""))
+        if user_txt.startswith(_INTERNAL_USER_TEXT_PREFIXES):
+            continue
+        asst_txt = " ".join(str(row["assistant_text"] or "").split())
+        if not user_txt and not asst_txt:
+            continue
+        snippet = _clip(f"{user_txt} -> {asst_txt}" if (user_txt and asst_txt) else (user_txt or asst_txt), 180)
+        out.append({"user_text": user_txt, "assistant_text": asst_txt, "snippet": snippet})
+        if len(out) >= target_limit:
+            break
+    return out
+
+
+def _select_focus_expand_payload(root: Path, now: float, focus_state: dict[str, Any]) -> dict[str, Any] | None:
+    from freehand.assistant import recall
+
+    topics_map: dict[str, dict[str, Any]] = {}
+    topics_dir = root / "topics"
+    if topics_dir.is_dir():
+        for path in sorted(topics_dir.glob("*.md")):
+            if path.name.startswith("."):
+                continue
+            parsed = recall._parse_topic_file(path)
+            if parsed:
+                topics_map[parsed["slug"]] = parsed
+
+    # Merge MAP.md links only onto real topics/*.md files so starter placeholders never trigger empty homes.
+    if topics_map:
+        map_entries = recall._scan_map_entries(root / "MAP.md")
+        for slug, m_entry in map_entries.items():
+            if slug not in topics_map:
+                continue
+            superseded_set = set(topics_map[slug]["supersedes"])
+            for lk in m_entry["links"]:
+                if lk != slug and lk not in superseded_set and lk not in topics_map[slug]["links"]:
+                    topics_map[slug]["links"].append(lk)
+
+    superseded_by = recall._build_superseded_by(topics_map) if topics_map else {}
+    active_topics = {slug: info for slug, info in topics_map.items() if slug not in superseded_by}
+    recent_eps = _recent_episode_snippets(root / "episodes.sqlite", now, days=7, limit=20)
+    if not active_topics and not recent_eps:
+        return None
+
+    if not active_topics:
+        signals = [ep["snippet"] for ep in recent_eps[:3]]
+        return {
+            "mode": "focus_expand",
+            "topic_slug": "recent-focus",
+            "topic_title": "Recent Owner Focus",
+            "topic_summary": _clip(signals[0], 300),
+            "related_topics": [],
+            "recent_signals": signals,
+        }
+
+    adj: dict[str, set[str]] = {slug: set() for slug in active_topics}
+    for slug, info in active_topics.items():
+        for lk in info.get("links") or ():
+            if lk in active_topics and lk != slug:
+                adj[slug].add(lk)
+                adj[lk].add(slug)
+
+    studied_map = focus_state.get("topics") or {}
+    ranked: list[tuple[float, int, int, str, list[str]]] = []
+    for slug, info in active_topics.items():
+        needles: list[str] = []
+        for raw in (slug, info.get("title") or "", *(info.get("aliases") or ())):
+            norm_val = recall._norm(str(raw or "")).strip()
+            if len(norm_val) >= 2 and norm_val not in needles:
+                needles.append(norm_val)
+        matched_snips: list[str] = []
+        for ep in recent_eps:
+            hay = recall._norm(f"{ep['user_text']}\n{ep['assistant_text']}")
+            if any(recall._alias_in_query(n, hay) if n.isascii() else (n in hay) for n in needles):
+                matched_snips.append(ep["snippet"])
+        studied_ts = float(studied_map.get(slug) or 0.0)
+        centrality = len(adj.get(slug, ()))
+        ranked.append((studied_ts, -len(matched_snips), -centrality, slug, matched_snips))
+
+    ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    _ts, _neg_hits, _neg_deg, top_slug, matched_snips = ranked[0]
+    top_info = active_topics[top_slug]
+    related = sorted(adj.get(top_slug, ()))[:5]
+    signals = matched_snips[:3] if matched_snips else [ep["snippet"] for ep in recent_eps[:3]]
+    return {
+        "mode": "focus_expand",
+        "topic_slug": top_slug,
+        "topic_title": str(top_info.get("title") or top_slug),
+        "topic_summary": _clip(str(top_info.get("summary") or top_slug), 300),
+        "related_topics": related,
+        "recent_signals": signals,
+    }
+
+
 def check_idle_explore(home_root: Path | None = None, *, now_ts: float | None = None) -> int:
-    """Zero-LLM pre-filter for idle exploration: returns 0 with top open idea JSON, else 1 quietly."""
+    """Zero-LLM pre-filter for idle exploration: returns 0 with idea or focus_expand JSON, else 1 quietly."""
     from freehand.assistant import ideas as ideas_mod
 
     root = Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
@@ -639,17 +886,28 @@ def check_idle_explore(home_root: Path | None = None, *, now_ts: float | None = 
     if bud.get("tripped") or bud.get("wind_down"):
         return 1
     open_ideas = ideas_mod.readonly_list(root / "ideas.sqlite", status="open", limit=1)
-    if not open_ideas:
+    if open_ideas:
+        top = open_ideas[0]
+        payload = {
+            "mode": "idea",
+            "id": top["id"],
+            "priority": top["priority"],
+            "title": top["title"],
+            "tags": top.get("tags") or [],
+            "body": _clip(str(top.get("body") or ""), 500),
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    focus_state = assistant_home.get_focus_learning_state(root)
+    interval_s = _parse_focus_expand_interval_s(focus_state) * max(1.0, factor)
+    last_run_ts = float(focus_state.get("last_run_ts") or 0.0)
+    if last_run_ts > 0.0 and (now - last_run_ts) < interval_s:
         return 1
-    top = open_ideas[0]
-    payload = {
-        "id": top["id"],
-        "priority": top["priority"],
-        "title": top["title"],
-        "tags": top.get("tags") or [],
-        "body": _clip(str(top.get("body") or ""), 500),
-    }
-    print(json.dumps(payload, ensure_ascii=False))
+    focus_payload = _select_focus_expand_payload(root, now, focus_state)
+    if focus_payload is None:
+        return 1
+    print(json.dumps(focus_payload, ensure_ascii=False))
     return 0
 
 
@@ -711,8 +969,51 @@ class SchedulerManager:
                 os.chmod(path, 0o600)
         if self._initialized_path != path:
             conn.executescript(_SCHEMA_SQL)
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+            if "handback" not in cols:
+                with conn:
+                    conn.execute("ALTER TABLE schedules ADD COLUMN handback TEXT NOT NULL DEFAULT 'always'")
+                    # One-time upgrade for pre-migration living idle-explore presets whose prompt asks for silent runs.
+                    rows = conn.execute(
+                        "SELECT id, metadata_json FROM schedules WHERE name = 'idle-explore' AND target = 'worker'"
+                    ).fetchall()
+                    for row in rows:
+                        try:
+                            meta = json.loads(row["metadata_json"] or "{}")
+                        except ValueError:
+                            meta = {}
+                        if isinstance(meta, dict) and meta.get("preset") == "living":
+                            conn.execute("UPDATE schedules SET handback = 'on_error' WHERE id = ?", (row["id"],))
+            self._migrate_legacy_living_presets(conn)
             self._initialized_path = path
         return conn
+
+    @staticmethod
+    def _migrate_legacy_living_presets(conn: sqlite3.Connection) -> None:
+        """Upgrade untouched pre-v0.2.13 living idle-explore prompts to handle both idea and focus_expand."""
+        rows = conn.execute(
+            "SELECT id, prompt, metadata_json FROM schedules WHERE name = 'idle-explore' AND target = 'worker'"
+        ).fetchall()
+        to_upgrade: list[str] = []
+        for row in rows:
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except ValueError:
+                meta = {}
+            if not (isinstance(meta, dict) and meta.get("preset") == "living"):
+                continue
+            if _is_legacy_idle_explore_prompt(str(row["prompt"] or "")):
+                to_upgrade.append(str(row["id"]))
+        if not to_upgrade:
+            return
+        new_prompt = _default_idle_explore_prompt()
+        now = time.time()
+        with conn:
+            for sid in to_upgrade:
+                conn.execute(
+                    "UPDATE schedules SET prompt = ?, updated_at = ? WHERE id = ?",
+                    (new_prompt, now, sid),
+                )
 
     def _fetch_row_locked(self, conn: sqlite3.Connection, sched_id: str) -> sqlite3.Row:
         needle = str(sched_id or "").strip()
@@ -766,6 +1067,7 @@ class SchedulerManager:
         require_output: bool = False,
         check_timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
         target: str = "worker",
+        handback: str = DEFAULT_HANDBACK_MODE,
         cwd: str | Path | None = None,
         model: str | None = None,
         provider: str | None = None,
@@ -787,6 +1089,7 @@ class SchedulerManager:
         clean_target = str(target or "worker").strip().lower()
         if clean_target not in VALID_TARGETS:
             raise ScheduleError(f"Unsupported target {target!r}; expected one of {', '.join(VALID_TARGETS)}.")
+        clean_handback = _validate_schedule_handback(handback, clean_target)
         clean_prompt = str(prompt or "").strip()
         meta = dict(metadata) if isinstance(metadata, dict) else {}
         if not clean_prompt and not meta.get("reflection_tier") and not str(check_cmd or "").strip():
@@ -872,10 +1175,10 @@ class SchedulerManager:
                     """
                     INSERT INTO schedules (
                         id, name, kind, expr, interval_s, run_at, watch_path, watch_state, webhook_token,
-                        prompt, check_cmd, require_output, check_timeout_s, target, cwd,
+                        prompt, check_cmd, require_output, check_timeout_s, target, handback, cwd,
                         model, provider, max_turns, max_cost_usd, notify_platform, notify_chat_id,
                         metadata_json, enabled, next_run_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sched_id,
@@ -892,6 +1195,7 @@ class SchedulerManager:
                         1 if require_output else 0,
                         max(1.0, float(check_timeout_s or DEFAULT_CHECK_TIMEOUT_S)),
                         clean_target,
+                        clean_handback,
                         resolved_cwd,
                         clean_model,
                         clean_provider,
@@ -964,6 +1268,21 @@ class SchedulerManager:
             updated = self._fetch_row_locked(conn, row["id"])
         return _row_to_schedule(updated, include_secret=False)
 
+    def set_handback(self, sched_id: str, handback: str, *, now_ts: float | None = None) -> dict[str, Any]:
+        if not self.db_path.is_file():
+            raise ScheduleNotFoundError(f"No schedule matches {sched_id!r}.")
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            row = self._fetch_row_locked(conn, sched_id)
+            clean_handback = _validate_schedule_handback(handback, str(row["target"] or "worker"))
+            with conn:
+                conn.execute(
+                    "UPDATE schedules SET handback = ?, updated_at = ? WHERE id = ?",
+                    (clean_handback, now, row["id"]),
+                )
+            updated = self._fetch_row_locked(conn, row["id"])
+        return _row_to_schedule(updated, include_secret=False)
+
     def delete_schedule(self, sched_id: str) -> dict[str, Any]:
         if not self.db_path.is_file():
             raise ScheduleNotFoundError(f"No schedule matches {sched_id!r}.")
@@ -981,12 +1300,12 @@ class SchedulerManager:
         try:
             with self._lock, contextlib.closing(self._connect()) as conn:
                 row = conn.execute(
-                    "SELECT kind, webhook_token FROM schedules WHERE id = ?",
+                    "SELECT kind, enabled, webhook_token FROM schedules WHERE id = ?",
                     (str(sched_id or "").strip(),),
                 ).fetchone()
         except (sqlite3.Error, OSError):
             return False
-        if row is None or row["kind"] != "webhook":
+        if row is None or row["kind"] != "webhook" or not row["enabled"]:
             return False
         expected = str(row["webhook_token"] or "")
         return bool(expected) and hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
@@ -1020,18 +1339,17 @@ class SchedulerManager:
 
     def install_living_presets(self, *, enable: bool = False) -> dict[str, Any]:
         """Idempotently install idle-explore (30 min heartbeat) and daily-reflection (22:00 cron)."""
+        if self.db_path.is_file():
+            with self._lock, contextlib.closing(self._connect()):
+                pass
         existing = self.list_schedules()
         by_name = {s["name"]: s for s in existing}
         cron_cli = assistant_home.cron_cli_command()
         ideas_cli = assistant_home.ideas_cli_command()
         notify_cli = assistant_home.notify_cli_command()
-        explore_prompt = (
-            "Silently explore and advance the top open idea shown in `[Pre-filter output]`.\n"
-            f"- Update its status/notes via `{ideas_cli} update <id> --status exploring` or `done <id>`.\n"
-            "- Record genuinely durable insights in `MEMORY.md` / `topics/` / `MAP.md` (`[[links]]`).\n"
-            f"- ONLY call `{notify_cli} \"...\"` if you produce a concrete, high-value result worth "
-            "interrupting the owner; for low-urgency notes, queue a single-surface mention with "
-            f"`{notify_cli} \"...\" --mention` instead."
+        explore_prompt = _default_idle_explore_prompt(
+            ideas_cli=ideas_cli,
+            notify_cli=notify_cli,
         )
         specs = (
             (
@@ -1042,6 +1360,7 @@ class SchedulerManager:
                 True,
                 explore_prompt,
                 {"preset": "living"},
+                "on_error",
             ),
             (
                 "daily-reflection",
@@ -1051,12 +1370,13 @@ class SchedulerManager:
                 False,
                 "Run daily reflection to summarize episodes, update MAP.md/topics, and distill lessons.",
                 {"reflection_tier": "daily", "preset": "living"},
+                DEFAULT_HANDBACK_MODE,
             ),
         )
         created: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
         enabled_list: list[dict[str, Any]] = []
-        for name, kind, timing, check_cmd, req_out, prompt, meta in specs:
+        for name, kind, timing, check_cmd, req_out, prompt, meta, hb_mode in specs:
             if name in by_name:
                 rec = by_name[name]
                 if enable and not rec.get("enabled"):
@@ -1071,6 +1391,7 @@ class SchedulerManager:
                     check_cmd=check_cmd,
                     require_output=req_out,
                     target="worker",
+                    handback=hb_mode,
                     metadata=meta,
                     enabled=bool(enable),
                     **timing,
@@ -1193,27 +1514,49 @@ class SchedulerManager:
                         run_id,
                     ),
                 )
-                conn.execute(
-                    """
-                    UPDATE schedules
-                    SET last_run_at = ?,
-                        last_status = ?,
-                        last_error = ?,
-                        run_count = run_count + ?,
-                        skip_count = skip_count + ?,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        now,
-                        status,
-                        _clip(error, 600),
-                        1 if increment_run else 0,
-                        1 if increment_skip else 0,
-                        now,
-                        sched_id,
-                    ),
-                )
+                if status == "skipped":
+                    # Preserve last_run_at on skips so idle-explore cooldown only measures real executions.
+                    conn.execute(
+                        """
+                        UPDATE schedules
+                        SET last_status = ?,
+                            last_error = ?,
+                            run_count = run_count + ?,
+                            skip_count = skip_count + ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            status,
+                            _clip(error, 600),
+                            1 if increment_run else 0,
+                            1 if increment_skip else 0,
+                            now,
+                            sched_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE schedules
+                        SET last_run_at = ?,
+                            last_status = ?,
+                            last_error = ?,
+                            run_count = run_count + ?,
+                            skip_count = skip_count + ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            now,
+                            status,
+                            _clip(error, 600),
+                            1 if increment_run else 0,
+                            1 if increment_skip else 0,
+                            now,
+                            sched_id,
+                        ),
+                    )
             row = conn.execute("SELECT * FROM schedule_runs WHERE id = ?", (run_id,)).fetchone()
         return _row_to_run(row)
 
@@ -1551,6 +1894,7 @@ class SchedulerManager:
                     cwd=cwd_path,
                     origin_platform=origin_plat,
                     origin_chat_id=origin_chat,
+                    handback=str(sched.get("handback") or DEFAULT_HANDBACK_MODE),
                     model=sched.get("model"),
                     provider=sched.get("provider"),
                     max_turns=eff_turns,
@@ -1569,6 +1913,15 @@ class SchedulerManager:
                 with self._lock:
                     self._in_flight.discard(sid)
                 return {"run": run_rec, "error": str(exc), "schedule": self.get_schedule(sid, runs_limit=5)}
+
+            # Mark focus_expand topic studied right after spawning so subsequent heartbeats rotate cleanly.
+            if sched.get("name") == "idle-explore" and check_output:
+                with contextlib.suppress(ValueError, OSError):
+                    pre_data = json.loads(check_output)
+                    if isinstance(pre_data, dict) and pre_data.get("mode") == "focus_expand":
+                        focus_slug = str(pre_data.get("topic_slug") or "").strip()
+                        if focus_slug:
+                            assistant_home.mark_focus_topic_studied(focus_slug, home_root=self.db_path.parent)
 
             # Backfill worker_id only if the run has not already finalized.
             with self._lock, contextlib.closing(self._connect()) as conn:

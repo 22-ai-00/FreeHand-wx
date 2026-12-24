@@ -174,6 +174,33 @@ def cached_pricing(model: str) -> dict[str, Any] | None:
     return None
 
 
+def cached_max_output_tokens(model: str) -> int | None:
+    """Output token limit from models.json (populated by `freehand models --sync`), if known."""
+    raw = str(model or "").strip()
+    if not raw:
+        return None
+    try:
+        data = json.loads(_osutil.read_text((_auth.home() / "models.json")))
+        models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(models, dict):
+            return None
+        plain = raw.split("@", 1)[0]
+        bare = plain.rsplit("/", 1)[-1]
+        bm = base_model(raw)
+        keys = dict.fromkeys(
+            (raw, plain, bare, bm, raw.lower(), plain.lower(), bare.lower(), bm.lower())
+        )
+        for key in keys:
+            entry = models.get(key)
+            if isinstance(entry, dict):
+                limit = entry.get("max_output_tokens")
+                if type(limit) is int and limit > 0:
+                    return limit
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def base_model(model: Any) -> str:
     """The model's own name without a gateway or provider prefix, for the built-in tables: gw-gpt-6-astra ->
     gpt-6-astra, deepseek/deepseek-reasoner -> deepseek-reasoner, my-gateway-claude-opus-5-5 -> claude-opus-5-5."""
@@ -1510,7 +1537,10 @@ class Agent:
                     raise ValueError(stop)
                 content = _compaction.prompt(messages, self.provider, previous, split)
                 request.items = [self.provider.user([{"type": "input_text", "text": content}])]
-                cap = int(original_cfg.get("max_output_tokens") or 16384)
+                cap = _compaction.summary_max_tokens(
+                    original_cfg,
+                    model_limit=cached_max_output_tokens(str(original_cfg.get("model") or "")),
+                )
                 window = original_cfg.get("context_window")
                 if window:
                     cap = min(cap, int(window) - _compaction.estimate(request.items)

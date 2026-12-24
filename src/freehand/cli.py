@@ -20,7 +20,7 @@ from freehand.runtime import auth, osutil, providers
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
-SOURCE = "git+https://github.com/22-ai-00/FreeHand-wx"     # where install.sh builds it from; not on PyPI yet
+SOURCE = "git+https://github.com/22-ai-00/ray"     # where install.sh builds it from; not on PyPI yet
 CHECK_MODEL = "gpt-6.1-sol"          # live checks use this model by default, not the benchmark model (gpt-6-astra)
 # `freehand login <service>` saves an API key under the variable the provider reads it from.
 KEY_SERVICES = {
@@ -1054,6 +1054,14 @@ def cmd_daemon(args: argparse.Namespace) -> int:
             return 1
         if getattr(args, "json", False):
             print(json.dumps(info))
+        elif info.get("managed_by") == "launchd":
+            label = info.get("label") or "launchd service"
+            if info.get("detached"):
+                print(f"Scheduled detached launchd restart for {label}.")
+            else:
+                pid = info.get("pid")
+                pid_part = f" (PID {pid})" if pid else ""
+                print(f"Restarted launchd service {label}{pid_part} at {info.get('url', '')}")
         elif info.get("detached"):
             unit = info.get("unit") or "systemd service"
             transient = info.get("transient_unit") or ""
@@ -1577,6 +1585,18 @@ def cmd_memory(args: argparse.Namespace) -> int:
     return 2
 
 
+def _resolve_cli_handback(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    raw_hb = getattr(args, "handback", None)
+    quiet = bool(getattr(args, "quiet", False))
+    if quiet and raw_hb == "always":
+        return None, "Cannot combine --quiet with --handback always."
+    if raw_hb:
+        return str(raw_hb), None
+    if quiet:
+        return "on_error", None
+    return "always", None
+
+
 def cmd_worker(args: argparse.Namespace) -> int:
     """Spawn, inspect, steer, or cancel persistent background workers hosted on the Hub."""
     import urllib.parse
@@ -1588,6 +1608,10 @@ def cmd_worker(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
 
     if action == "spawn":
+        handback_mode, hb_err = _resolve_cli_handback(args)
+        if hb_err:
+            print(json.dumps({"error": hb_err}) if as_json else hb_err, file=sys.stderr)
+            return 2
         try:
             client = discover_hub()
         except AttachError as exc:
@@ -1606,6 +1630,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
             "origin_platform": args.origin_platform or "",
             "origin_chat_id": args.origin_chat_id or "",
             "origin_reply_to": args.origin_reply_to or "",
+            "handback": handback_mode,
         }
         if args.model:
             payload["model"] = args.model
@@ -1706,6 +1731,8 @@ def cmd_worker(args: argparse.Namespace) -> int:
             print(f"Session: {rec['session_id']}")
         if rec.get("origin_platform") or rec.get("origin_chat_id"):
             print(f"Origin: {rec['origin_platform']}:{rec['origin_chat_id']}")
+        if rec.get("handback") and rec["handback"] != "always":
+            print(f"Handback: {rec['handback']}")
         if rec.get("reported_iso"):
             print(f"Reported: {rec['reported_iso']}")
         if rec.get("result_summary"):
@@ -1772,16 +1799,41 @@ def cmd_notify(args: argparse.Namespace) -> int:
         else:
             print(f"Queued pending mention {entry['id']}: {entry['text']}")
         return 0
+    reply_to = str(getattr(args, "reply_to", "") or "").strip()
+    in_thread = bool(getattr(args, "in_thread", False))
+    if in_thread and not reply_to:
+        err = "--in-thread requires --reply-to <message_id>."
+        print(json.dumps({"delivered": False, "error": err}) if as_json else err, file=sys.stderr)
+        return 2
+    mentions: list[str] = []
+    for raw_at in (getattr(args, "at", None) or []):
+        for part in str(raw_at).split(","):
+            part = part.strip()
+            if part:
+                mentions.append(part)
+    as_text = bool(getattr(args, "as_text", False))
+    allow_self_at = bool(getattr(args, "allow_self_at", False))
     channel = str(getattr(args, "channel", "") or getattr(args, "platform", "") or "auto")
+    payload: dict[str, Any] = {
+        "message": args.message,
+        "channel": channel,
+        "platform": args.platform or "",
+        "chat_id": args.chat or "",
+        "subject": getattr(args, "subject", "") or "",
+    }
+    if reply_to:
+        payload["reply_to"] = reply_to
+    if in_thread:
+        payload["reply_in_thread"] = True
+    if as_text:
+        payload["as_text"] = True
+    if mentions:
+        payload["mentions"] = mentions
+    if allow_self_at:
+        payload["allow_self_mention"] = True
     try:
         client = discover_hub()
-        res = client.request("/api/assistant/notify", {
-            "message": args.message,
-            "channel": channel,
-            "platform": args.platform or "",
-            "chat_id": args.chat or "",
-            "subject": getattr(args, "subject", "") or "",
-        })
+        res = client.request("/api/assistant/notify", payload)
     except AttachError as exc:
         print(json.dumps({"delivered": False, "error": str(exc)}) if as_json else str(exc), file=sys.stderr)
         return 1
@@ -1792,7 +1844,15 @@ def cmd_notify(args: argparse.Namespace) -> int:
         print(f"Broadcast delivered to: {', '.join(ok_plats) or '(none)'}.")
     else:
         fb = " (fallback)" if res.get("fallback_used") else ""
-        print(f"Delivered to {res.get('platform')}:{res.get('chat_id')}{fb}.")
+        target_chat = res.get("chat_id") or ""
+        target_reply = res.get("reply_to") or ""
+        if target_chat:
+            suffix = f" (reply_to={target_reply})" if target_reply else ""
+            print(f"Delivered to {res.get('platform')}:{target_chat}{suffix}{fb}.")
+        elif target_reply:
+            print(f"Delivered to {res.get('platform')} (reply_to={target_reply}){fb}.")
+        else:
+            print(f"Delivered to {res.get('platform')}:{target_chat}{fb}.")
     return 0 if res.get("delivered") else 1
 
 
@@ -2301,6 +2361,10 @@ def cmd_cron(args: argparse.Namespace) -> int:
             print(json.dumps({"error": msg}) if as_json else msg, file=sys.stderr)
             return 2
 
+        handback_mode, hb_err = _resolve_cli_handback(args)
+        if hb_err:
+            print(json.dumps({"error": hb_err}) if as_json else hb_err, file=sys.stderr)
+            return 2
         payload: dict[str, Any] = {
             "name": args.name,
             "kind": kind,
@@ -2313,6 +2377,7 @@ def cmd_cron(args: argparse.Namespace) -> int:
             "require_output": bool(args.require_output),
             "check_timeout_s": args.check_timeout,
             "target": args.target,
+            "handback": handback_mode,
             "cwd": str(Path(args.cwd).expanduser().resolve()) if args.cwd else "",
             "model": args.model,
             "provider": args.provider,
@@ -2376,8 +2441,9 @@ def cmd_cron(args: argparse.Namespace) -> int:
                 f"every {s['interval_s']:g}s" if s.get("interval_s") else s.get("watch_path") or s.get("run_at_iso")
                 or s["kind"]
             )
+            hb = f", handback={s['handback']}" if (s.get("handback") and s["handback"] != "always") else ""
             last = f" last={s['last_status']}" if s.get("last_status") else ""
-            print(f"  {s['id']}  [{s['kind']}:{state}]  {s['name']}  ({spec}, target={s['target']}{last})")
+            print(f"  {s['id']}  [{s['kind']}:{state}]  {s['name']}  ({spec}, target={s['target']}{hb}{last})")
         return 0
 
     if action == "show":
@@ -2406,6 +2472,8 @@ def cmd_cron(args: argparse.Namespace) -> int:
             return 0
         print(f"Schedule {rec['id']} — {rec['name']} [{rec['kind']}:{'on' if rec['enabled'] else 'paused'}]")
         print(f"Target: {rec['target']}  Runs: {rec['run_count']}  Skips: {rec['skip_count']}")
+        if rec.get("handback") and rec["handback"] != "always":
+            print(f"Handback: {rec['handback']}")
         if rec.get("expr"):
             print(f"Cron: {rec['expr']}")
         if rec.get("interval_s") is not None:
@@ -2455,6 +2523,30 @@ def cmd_cron(args: argparse.Namespace) -> int:
         else:
             rec = res.get("schedule") or res
             print(f"Schedule {rec['id']} is now {'enabled' if rec.get('enabled') else 'paused'}.")
+        return 0
+
+    if action == "handback":
+        client = _try_hub()
+        if client is not None:
+            try:
+                res = client.request(
+                    f"/api/assistant/schedules/{urllib.parse.quote(args.id, safe='')}/handback",
+                    {"handback": args.mode},
+                )
+            except AttachError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        else:
+            try:
+                res = {"schedule": sched_mod.SchedulerManager(None).set_handback(args.id, args.mode)}
+            except sched_mod.ScheduleError as exc:
+                print(json.dumps({"error": str(exc)}) if as_json else str(exc), file=sys.stderr)
+                return 1
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            rec = res.get("schedule") or res
+            print(f"Schedule {rec['id']} handback is now {rec['handback']}.")
         return 0
 
     if action == "run":
@@ -3565,17 +3657,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-gateway", action="store_true",
                    help=t("仅运行常驻 Hub，不启动通道适配器", "run the persistent Hub without starting adapters"))
     p.add_argument("--wait-idle", type=float, default=0.0,
-                   help=t("脱离 cgroup 重启前等待守护进程空闲的最大秒数（仅 systemd 托管重启生效）",
-                          "max seconds to wait for daemon idle before detached systemd restart"))
+                   help=t("脱离重启前等待守护进程空闲的最大秒数（systemd/launchd 托管重启生效）",
+                          "max seconds to wait for daemon idle before detached systemd/launchd restart"))
     p.add_argument("--delay", type=float, default=1.0,
-                   help=t("脱离 cgroup 触发 systemd 重启前的缓冲秒数（默认 1.0）",
-                          "grace delay in seconds before detached systemd restart triggers (default 1.0)"))
+                   help=t("脱离重启触发前的缓冲秒数（默认 1.0）",
+                          "grace delay in seconds before detached systemd/launchd restart triggers (default 1.0)"))
     p.add_argument(
         "--label",
         default="",
         help=t(
-            "自定义 systemd 服务名/标签（仅 restart 生效）",
-            "custom systemd service label/unit name (restart only)",
+            "自定义 systemd/launchd 服务名/标签（仅 restart 生效）",
+            "custom systemd/launchd service label/unit name (restart only)",
         ),
     )
     p.add_argument("--json", action="store_true", help=t("输出 JSON 格式", "print JSON output"))
@@ -3595,17 +3687,18 @@ def main(argv: list[str] | None = None) -> int:
         gp.add_argument("--port", type=int, default=None)
         if name == "restart":
             gp.add_argument("--wait-idle", type=float, default=0.0,
-                            help=t("脱离 cgroup 重启前等待守护进程空闲的最大秒数",
-                                   "max seconds to wait for daemon idle before detached systemd restart"))
+                            help=t("脱离重启前等待守护进程空闲的最大秒数",
+                                   "max seconds to wait for daemon idle before detached systemd/launchd restart"))
             gp.add_argument("--delay", type=float, default=1.0,
-                            help=t("脱离 cgroup 触发 systemd 重启前的缓冲秒数（默认 1.0）",
-                                   "grace delay in seconds before detached systemd restart triggers (default 1.0)"))
+                            help=t("脱离重启触发前的缓冲秒数（默认 1.0）",
+                                   "grace delay in seconds before detached systemd/launchd restart triggers "
+                                   "(default 1.0)"))
             gp.add_argument(
                 "--label",
                 default="",
                 help=t(
-                    "自定义 systemd 服务名/标签",
-                    "custom systemd service label/unit name",
+                    "自定义 systemd/launchd 服务名/标签",
+                    "custom systemd/launchd service label/unit name",
                 ),
             )
         gp.add_argument("--json", action="store_true")
@@ -3826,6 +3919,12 @@ def main(argv: list[str] | None = None) -> int:
     wp.add_argument("--origin-platform", default="")
     wp.add_argument("--origin-chat-id", default="")
     wp.add_argument("--origin-reply-to", default="")
+    wp.add_argument("--handback", default=None, choices=["always", "on_error", "never"],
+                    help=t("完成后回传前台策略（always|on_error|never，默认 always）",
+                           "foreground handback policy on completion (always|on_error|never, default: always)"))
+    wp.add_argument("--quiet", action="store_true",
+                    help=t("静默完成模式（等价于 --handback on_error，仅失败时回传前台）",
+                           "quiet completion mode (alias for --handback on_error; only surface failures)"))
     wp.add_argument("--json", action="store_true")
     wp = wk.add_parser("list", help=t("列出后台 Worker", "list background workers"))
     wp.add_argument("--status", default="all", choices=["all", "active", "done"])
@@ -3857,6 +3956,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--platform", default="")
     p.add_argument("--chat", default="")
     p.add_argument("--subject", default="", help=t("可选邮件主题", "optional email subject"))
+    p.add_argument("--reply-to", default="",
+                   help=t("可选回复的目标消息 ID（如飞书 om_...）",
+                          "optional message ID to reply to (e.g. Feishu om_...)"))
+    p.add_argument("--in-thread", action="store_true",
+                   help=t("配合 --reply-to 在飞书话题内回复",
+                          "reply inside the Feishu topic thread when used with --reply-to"))
+    p.add_argument("--as-text", action="store_true",
+                   help=t("强制按标准纯文本消息发送（跳过飞书富文本卡片自动升级，便于机器人互 @）",
+                          "send as a standard plain text message (bypasses Feishu Card upgrade for bot @mentions)"))
+    p.add_argument("--at", action="append", default=[],
+                   help=t("飞书 @提及 目标（open_id 或 open_id:显示名，可重复或逗号分隔；自动走纯文本并启用防自 @ 护栏）",
+                          "Feishu @mention target (open_id or open_id:Name; repeatable/comma-separated; implies text & self-mention guard)"))
+    p.add_argument("--allow-self-at", action="store_true",
+                   help=t("显式允许 @机器人自身 open_id（默认阻止以防死循环）",
+                          "explicitly allow mentioning the bot's own open_id (blocked by default to prevent loops)"))
     p.add_argument("--mention", action="store_true",
                    help=t("作为单面“顺口提”记入 assistant.json，而非立即推送",
                           "queue as a single-surface '顺口提' note in assistant.json instead of pushing"))
@@ -4067,6 +4181,12 @@ def main(argv: list[str] | None = None) -> int:
                     help=t("check_cmd 标准输出为空时跳过", "skip if check_cmd stdout is empty"))
     cp.add_argument("--check-timeout", type=float, default=30.0)
     cp.add_argument("--target", default="worker", choices=["worker", "foreground", "notify"])
+    cp.add_argument("--handback", default=None, choices=["always", "on_error", "never"],
+                    help=t("worker 完成后回传前台策略（always|on_error|never，默认 always）",
+                           "worker completion handback policy (always|on_error|never, default: always)"))
+    cp.add_argument("--quiet", action="store_true",
+                    help=t("静默完成模式（等价于 --handback on_error，仅失败时回传前台）",
+                           "quiet completion mode (alias for --handback on_error; only surface failures)"))
     cp.add_argument("--cwd", default=None)
     cp.add_argument("--model", default=None)
     cp.add_argument("--provider", default=None, choices=list(providers.PROVIDERS))
@@ -4092,6 +4212,11 @@ def main(argv: list[str] | None = None) -> int:
         cp = cr.add_parser(act, help=t(zh_h, en_h))
         cp.add_argument("id")
         cp.add_argument("--json", action="store_true")
+    cp = cr.add_parser("handback", help=t("设置 worker 定时任务的完成回传策略",
+                                          "update completion handback policy for a worker schedule"))
+    cp.add_argument("id")
+    cp.add_argument("mode", choices=["always", "on_error", "never"])
+    cp.add_argument("--json", action="store_true")
     cp = cr.add_parser("run", help=t("立即触发一个定时任务", "trigger a schedule immediately"))
     cp.add_argument("id")
     cp.add_argument("--force", action="store_true",

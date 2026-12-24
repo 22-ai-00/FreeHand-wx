@@ -451,3 +451,302 @@ def test_prompt_cache_safety_budget_and_reflection_prompts(tmp_path):
         httpd.shutdown()
         httpd.server_close()
         srv.close()
+
+
+def test_topic_summary_explicit_yaml_and_plain_metadata(tmp_path):
+    root = tmp_path / "ray-home"
+
+    p_yaml_single = _write_topic(
+        root,
+        "yaml-summary",
+        (
+            "---\n"
+            "summary: \"Concise YAML summary: links [[target-peer]] for rollout.\"\n"
+            "aliases: [rollout-guide]\n"
+            "---\n"
+            "# Rollout Guide\n"
+            "（关联 [[other-peer]]）\n"
+            "Detailed body instructions that should not override explicit YAML summary.\n"
+        ),
+    )
+    parsed_single = recall._parse_topic_file(p_yaml_single)
+    assert parsed_single["summary"] == "Concise YAML summary: links [[target-peer]] for rollout."
+    assert parsed_single["links"] == ["target-peer", "other-peer"]
+
+    p_yaml_block = _write_topic(
+        root,
+        "yaml-block-summary",
+        (
+            "---\n"
+            "summary: >\n"
+            "  Multi-line folded overview\n"
+            "  for cluster failover.\n"
+            "aliases:\n"
+            "  - failover\n"
+            "---\n"
+            "# Cluster Failover\n"
+            "Body text.\n"
+        ),
+    )
+    parsed_block = recall._parse_topic_file(p_yaml_block)
+    assert parsed_block["summary"] == "Multi-line folded overview for cluster failover."
+    assert parsed_block["aliases"] == ["failover"]
+
+    p_yaml_empty = _write_topic(
+        root,
+        "yaml-empty-summary",
+        (
+            "---\n"
+            "summary:\n"
+            "aliases: [empty-sum]\n"
+            "---\n"
+            "# Empty Summary Fallback\n"
+            "（关联 [[peer-a]]）\n"
+            "Substantive fallback line after empty YAML summary.\n"
+        ),
+    )
+    parsed_empty = recall._parse_topic_file(p_yaml_empty)
+    assert parsed_empty["summary"] == "Substantive fallback line after empty YAML summary."
+    assert parsed_empty["links"] == ["peer-a"]
+
+    p_plain_summary = _write_topic(
+        root,
+        "plain-summary",
+        (
+            "# Incident Postmortem\n"
+            "Summary: Failover hit [[dns-cache]] due to stale TTL.\n"
+            "Aliases: dns-incident\n"
+            "Full timeline below.\n"
+        ),
+    )
+    parsed_plain = recall._parse_topic_file(p_plain_summary)
+    assert parsed_plain["summary"] == "Failover hit [[dns-cache]] due to stale TTL."
+    assert parsed_plain["links"] == ["dns-cache"]
+    assert "Summary:" not in parsed_plain["body"]
+
+    # Explicit YAML summary keywords are still discoverable by recall.
+    _write_topic(root, "target-peer", "# Target Peer\nPeer service documentation.\n")
+    _write_topic(root, "other-peer", "# Other Peer\nSecondary service documentation.\n")
+    recalled = recall.build_recall_context("Check Concise YAML rollout guide", home_root=root)
+    assert "- Topic [[yaml-summary]] — Concise YAML summary: links [[target-peer]] for rollout." in recalled
+
+    # Mid-body Summary: line after substantive text is not treated as header metadata.
+    p_mid_body = _write_topic(
+        root,
+        "mid-body",
+        (
+            "# Mid Body Test\n"
+            "First substantive paragraph here.\n"
+            "\n"
+            "Summary: Later note inside body.\n"
+        ),
+    )
+    parsed_mid = recall._parse_topic_file(p_mid_body)
+    assert parsed_mid["summary"] == "First substantive paragraph here."
+    assert "Summary: Later note inside body." in parsed_mid["body"]
+
+
+def test_topic_summary_skips_metadata_links_dates_and_parentheticals(tmp_path):
+    root = tmp_path / "ray-home"
+
+    # Episode #26 exact shape: parenthetical cross-link line right under heading + subheading before prose.
+    p_ep26 = _write_topic(
+        root,
+        "feishu-collab",
+        (
+            "---\n"
+            "aliases: [飞书协作, bot mention]\n"
+            "---\n"
+            "# Feishu Multi-Agent Collaboration\n"
+            "（关联 [[owner-norms]]、[[host-env]]）\n"
+            "\n"
+            "## 一、核心协作群\n"
+            "- **「智能体们」群**：`chat_id = oc_test` 用于多智能体协同。\n"
+        ),
+    )
+    parsed_ep26 = recall._parse_topic_file(p_ep26)
+    assert parsed_ep26["summary"] == "**「智能体们」群**：`chat_id = oc_test` 用于多智能体协同。"
+    assert parsed_ep26["links"] == ["owner-norms", "host-env"]
+
+    # Stack of diverse metadata, structural lines, comments, and fenced code before real prose.
+    p_noisy = _write_topic(
+        root,
+        "noisy-header",
+        (
+            "# Noisy Header Topic\n"
+            "<!--\n"
+            "auto-generated metadata block\n"
+            "-->\n"
+            "---\n"
+            "2026-12-22\n"
+            "Last updated: 2026-12-22 17:30 UTC\n"
+            "最后更新：2026-12-22；关联：[[alpha]]、[[beta]]\n"
+            "**Related**: [[alpha|Alpha]], [[gamma]]\n"
+            "Updated: 2026-12-22 | Status: active | Tags: #memory #recall\n"
+            "#memory #recall\n"
+            "[[alpha]] [[beta]]\n"
+            "> *(See also [[gamma]])*\n"
+            "```bash\n"
+            "echo ignored-code-block\n"
+            "```\n"
+            "## Details\n"
+            "> Substantive architecture rule: keep recall read-only and cache-safe.\n"
+        ),
+    )
+    parsed_noisy = recall._parse_topic_file(p_noisy)
+    assert parsed_noisy["title"] == "Noisy Header Topic"
+    assert parsed_noisy["summary"] == "Substantive architecture rule: keep recall read-only and cache-safe."
+    assert parsed_noisy["links"] == ["alpha", "beta", "gamma"]
+
+    # Stub file containing only metadata/parenthetical lines falls back cleanly to title while keeping links.
+    p_stub = _write_topic(
+        root,
+        "stub-links-only",
+        (
+            "# Stub Topic Title\n"
+            "（2026-12-22 实测验证；关联 [[owner-norms]]）\n"
+            "Updated: 2026-12-22\n"
+        ),
+    )
+    parsed_stub = recall._parse_topic_file(p_stub)
+    assert parsed_stub["summary"] == "Stub Topic Title"
+    assert parsed_stub["links"] == ["owner-norms"]
+
+    # Substantive prose starting with parentheticals, dates, Related, Status, or negative numbers is preserved.
+    substantive_cases = [
+        ("paren-prefix", "(Optional) Run pytest with --all-extras before pushing.", "(Optional) Run pytest with --all-extras before pushing."),
+        ("date-fact", "- 2026-12-22: Fixed bare underscore URL bug in Feishu cards.", "2026-12-22: Fixed bare underscore URL bug in Feishu cards."),
+        ("related-prose", "Related services must drain connections before restarting [[gateway]].", "Related services must drain connections before restarting [[gateway]]."),
+        ("status-prose", "Status: migration blocked on Redis 7 upgrade in eu-west.", "Status: migration blocked on Redis 7 upgrade in eu-west."),
+        ("negative-num", "-10% tail latency after enabling connection pooling.", "-10% tail latency after enabling connection pooling."),
+    ]
+    for slug, line, expected in substantive_cases:
+        p = _write_topic(root, slug, f"# {slug}\n{line}\n")
+        assert recall._parse_topic_file(p)["summary"] == expected
+
+    # End-to-end recall renders substantive summaries for both direct and linked topics.
+    _write_topic(
+        root,
+        "owner-norms",
+        (
+            "# Owner Working Norms\n"
+            "（已与暖树 2026-12-22 核对对齐；关联 [[feishu-collab]]）\n"
+            "核心业务与表达红线：坚持官方一手源与双轨评测口径。\n"
+        ),
+    )
+    _write_topic(
+        root,
+        "host-env",
+        (
+            "# Host Environment\n"
+            "（关联 [[feishu-collab]]）\n"
+            "宿主机运行环境与 CLIProxy 本地模型路由说明。\n"
+        ),
+    )
+    recalled = recall.build_recall_context("查看飞书协作多智能体群配置", home_root=root)
+    assert "（关联" not in recalled
+    assert "（已与暖树" not in recalled
+    assert "「智能体们」群" in recalled
+    assert "核心业务与表达红线" in recalled
+    assert "宿主机运行环境" in recalled
+
+
+def test_topic_summary_yaml_inline_comments(tmp_path):
+    root = tmp_path / "ray-home"
+
+    p_folded = _write_topic(
+        root,
+        "folded-comment",
+        (
+            "---\n"
+            "summary: > # folded\n"
+            "  First folded line # keep hash\n"
+            "  Second folded line.\n"
+            "aliases: [folded]\n"
+            "---\n"
+            "# Folded Comment\n"
+            "Body text.\n"
+        ),
+    )
+    assert recall._parse_topic_file(p_folded)["summary"] == "First folded line # keep hash Second folded line."
+
+    p_literal = _write_topic(
+        root,
+        "literal-comment",
+        (
+            "---\n"
+            "summary: | # literal\n"
+            "  Literal line one.\n"
+            "  Literal line two # kept.\n"
+            "---\n"
+            "# Literal Comment\n"
+            "Body text.\n"
+        ),
+    )
+    assert recall._parse_topic_file(p_literal)["summary"] == "Literal line one. Literal line two # kept."
+
+    p_dquoted = _write_topic(
+        root,
+        "dquoted-comment",
+        '---\nsummary: "Useful summary" # note\n---\n# Double Quoted\nBody.\n',
+    )
+    assert recall._parse_topic_file(p_dquoted)["summary"] == "Useful summary"
+
+    p_squoted = _write_topic(
+        root,
+        "squoted-comment",
+        "---\nsummary: 'Useful summary' # note\n---\n# Single Quoted\nBody.\n",
+    )
+    assert recall._parse_topic_file(p_squoted)["summary"] == "Useful summary"
+
+    p_hash_in_dquote = _write_topic(
+        root,
+        "hash-dquote",
+        '---\nsummary: "Keep # hash" # trailing comment\n---\n# Hash Double Quote\nBody.\n',
+    )
+    assert recall._parse_topic_file(p_hash_in_dquote)["summary"] == "Keep # hash"
+    assert recall._strip_yaml_inline_comment('"Say \\"hi\\" # inside\\\\" # comment') == '"Say \\"hi\\" # inside\\\\"'
+
+    p_hash_in_squote = _write_topic(
+        root,
+        "hash-squote",
+        "---\nsummary: 'It''s #1' # trailing comment\n---\n# Hash Single Quote\nBody.\n",
+    )
+    assert recall._strip_yaml_inline_comment("'It''s #1' # trailing comment") == "'It''s #1'"
+    assert recall._parse_topic_file(p_hash_in_squote)["summary"] == "It''s #1"
+
+    p_plain_hash = _write_topic(
+        root,
+        "plain-hash",
+        "---\nsummary: plain foo#bar # trailing comment\n---\n# Plain Hash\nBody.\n",
+    )
+    assert recall._parse_topic_file(p_plain_hash)["summary"] == "plain foo#bar"
+
+    p_apostrophe = _write_topic(
+        root,
+        "unquoted-apostrophe",
+        "---\nsummary: don't break # note\n---\n# Unquoted Apostrophe\nBody.\n",
+    )
+    assert recall._parse_topic_file(p_apostrophe)["summary"] == "don't break"
+
+    p_deferred = _write_topic(
+        root,
+        "deferred-comment",
+        (
+            "---\n"
+            "summary: # deferred\n"
+            "  Deferred indented summary line.\n"
+            "  Continuation # intact.\n"
+            "---\n"
+            "# Deferred Comment\n"
+            "Body.\n"
+        ),
+    )
+    assert recall._parse_topic_file(p_deferred)["summary"] == "Deferred indented summary line. Continuation # intact."
+
+    p_md_header = _write_topic(
+        root,
+        "md-header-hash",
+        "# Markdown Header Summary\nSummary: Keep # tag in markdown\nBody.\n",
+    )
+    assert recall._parse_topic_file(p_md_header)["summary"] == "Keep # tag in markdown"

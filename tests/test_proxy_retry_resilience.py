@@ -215,6 +215,37 @@ def test_classify_failover_error_matches_connection_and_timeout_failures(msg):
     assert eligible is True and reason
 
 
+@pytest.mark.parametrize("msg", [
+    "192.0.2.10 answered HTTP 400: unknown provider for model gemini-neon.",
+    "HTTP 400: model_not_found",
+    "HTTP 400: unknown model foo",
+    "HTTP 400: no available channel",
+    "HTTP 400: The model bar does not exist",
+    "HTTP 400: provider not found",
+    "HTTP 400: channel not found",
+    "HTTP 400: deployment dep-1 not found",
+    "HTTP 400: not authorized for model gpt-x",
+    "HTTP 400: invalid_model",
+    "HTTP 400: unsupported model alpha",
+    "HTTP 400: model beta is deprecated",
+    "HTTP 400: no model access",
+])
+def test_classify_failover_error_http_400_provider_and_model_routing_positive(msg):
+    eligible, reason = asst_providers.classify_failover_error("error", msg)
+    assert eligible is True and reason
+
+
+@pytest.mark.parametrize("msg", [
+    "HTTP 400: invalid reasoning_effort",
+    "HTTP 400: effort parameter is invalid",
+    "HTTP 400: malformed request payload",
+    "HTTP 400: rejected the compacted conversation",
+])
+def test_classify_failover_error_http_400_provider_and_model_routing_negative(msg):
+    eligible, reason = asst_providers.classify_failover_error("error", msg)
+    assert eligible is False and reason == ""
+
+
 def _make_controller(tmp_path: Path, api_base: str, *, profile_name: str = "") -> control.Controller:
     overrides: dict[str, Any] = {
         "provider": "openai-chat",
@@ -279,6 +310,54 @@ def test_failover_exits_primary_broken_pipe_without_duplicating_user_message(tmp
         assert len(user_items) == 1
         assert "Hello failover" in str(user_items[0].get("content") or "")
         assert len(fb_srv.requests) == 1
+    finally:
+        ctrl.closed = True
+        fb_srv.close()
+
+
+def test_failover_on_http_400_unknown_provider_without_duplicating_user_message(tmp_path, monkeypatch):
+    fb_srv = FakeChat([{"content": "fallback answered"}])
+    store = asst_providers.ProviderStore()
+    store.add_profile("primary", protocol="openai-chat", api_base="http://192.0.2.10:8317/v1",
+                      model="gemini-neon", auth="none", activate=True)
+    store.add_profile("backup", protocol="openai-chat", api_base=fb_srv.url,
+                      model="mock-backup", auth="none")
+    store.set_fallbacks(["backup"], cooldown_seconds=60.0)
+
+    ctrl = _make_controller(tmp_path, "http://192.0.2.10:8317/v1", profile_name="primary")
+    ctrl._provider_store_ref = store
+    orig_send = ctrl.agent.provider.send
+    primary_attempts = 0
+    events: list[dict[str, Any]] = []
+    ctrl.listeners.append(events.append)
+
+    def scripted_send(agent, token, kind):
+        nonlocal primary_attempts
+        if str(agent.cfg.get("api_base") or "").startswith("http://192.0.2.10"):
+            primary_attempts += 1
+            raise rt_providers.HTTPStatusError(
+                400,
+                '{"error": {"message": "unknown provider for model gemini-neon"}}',
+            )
+        return orig_send(agent, token, kind)
+
+    monkeypatch.setattr(ctrl.agent.provider, "send", scripted_send)
+    try:
+        ok = ctrl.turn("Hello HTTP 400 failover", [])
+        assert ok is True
+        assert primary_attempts == 1
+        failover_events = [e for e in events if e.get("type") == "model_failover" and e.get("fallback") == "backup"]
+        assert len(failover_events) == 1
+        assert "192.0.2.10 answered HTTP 400: unknown provider for model gemini-neon." in str(
+            failover_events[0].get("reason") or ""
+        )
+        assert len(fb_srv.requests) == 1
+        user_items = [
+            it for it in ctrl.agent.items
+            if it.get("role") == "user" and not str(it.get("content") or "").startswith("[harness]")
+        ]
+        assert len(user_items) == 1
+        assert "Hello HTTP 400 failover" in str(user_items[0].get("content") or "")
     finally:
         ctrl.closed = True
         fb_srv.close()
@@ -480,6 +559,7 @@ def test_delivery_stream_retry_fallback_throttle_redaction_and_error_reply(
         assert err_kw in adapter.sent[1].text and "upstream broken pipe" in adapter.sent[1].text
         assert adapter.deleted[0] == ("oc_1", "m-1")
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)
@@ -591,6 +671,7 @@ def test_feishu_typing_reaction_clears_initial_and_queued_on_turn_end(tmp_path, 
         _wait_for(lambda: len(typing_removed) == 2)
         assert set(typing_removed) == {("om_init", "typ_1"), ("om_queued_1", "typ_2")}
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)

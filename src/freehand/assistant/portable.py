@@ -78,10 +78,15 @@ _EXCLUDED_FILE_PATTERNS: tuple[str, ...] = (
     "*-wal",
     "*-shm",
     "*.lock",
+    ".*.tmp",
+    "auth.json",
+    "*credential*",
+    "id_rsa*",
     "*.pyc",
     ".ds_store",
 )
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 class PortableError(ValueError):
@@ -107,12 +112,37 @@ def _is_tar_dest(path: Path) -> bool:
 
 def _normalize_rel(rel: str) -> str:
     cleaned = rel.replace("\\", "/")
-    if not cleaned or cleaned.startswith("/") or "\x00" in cleaned:
+    if not cleaned or cleaned.startswith("/") or "\x00" in cleaned or _WIN_DRIVE_RE.match(cleaned):
         raise PortableError(f"Unsafe relative path in bundle: {rel!r}")
     parts = cleaned.split("/")
-    if any(p in ("", ".", "..") for p in parts):
+    if any(p in ("", ".", "..") or _WIN_DRIVE_RE.match(p) for p in parts):
         raise PortableError(f"Unsafe relative path segment in bundle: {rel!r}")
     return "/".join(parts)
+
+
+def _resolve_contained_path(base_dir: Path, rel: str, *, must_exist: bool = False) -> Path:
+    norm = _normalize_rel(rel)
+    root = base_dir.resolve()
+    cur = base_dir
+    for part in norm.split("/"):
+        cur = cur / part
+        if cur.is_symlink():
+            raise PortableError(f"Refusing symlink path in bundle: {rel!r}")
+    resolved = cur.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise PortableError(f"Path escapes target directory: {rel!r}")
+    if must_exist and not cur.is_file():
+        raise PortableError(f"Bundle file missing: {rel}")
+    return cur
+
+
+def _scrub_exported_schedules_db(db_path: Path) -> None:
+    with contextlib.closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(schedules)").fetchall()}
+        if "webhook_token" in cols:
+            with conn:
+                conn.execute("UPDATE schedules SET webhook_token = '' WHERE webhook_token != ''")
+            conn.execute("VACUUM")
 
 
 def _is_excluded_portable_path(rel_path: str) -> bool:
@@ -177,11 +207,12 @@ def _extract_bundle_to_temp(src: Path, tmp_dir: Path) -> Path:
                 if not member.isreg() and not member.isdir():
                     raise PortableError(f"Refusing non-regular tar entry: {member.name!r}")
                 if member.isdir():
+                    dir_name = member.name.rstrip("/")
+                    if dir_name and dir_name != ".":
+                        _normalize_rel(dir_name)
                     continue
                 rel = _normalize_rel(member.name)
-                target = (tmp_dir / rel).resolve()
-                if tmp_dir.resolve() not in target.parents:
-                    raise PortableError(f"Path traversal blocked in archive: {member.name!r}")
+                target = _resolve_contained_path(tmp_dir, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 extracted = tf.extractfile(member)
                 if extracted is None:
@@ -239,6 +270,8 @@ def _copy_export_tree(root: Path, stage: Path) -> list[dict[str, Any]]:
             continue
         db_dst = stage / db_name
         _vacuum_backup_sqlite(db_src, db_dst)
+        if db_name == "schedules.sqlite":
+            _scrub_exported_schedules_db(db_dst)
         records.append({
             "path": db_name,
             "size": db_dst.stat().st_size,
@@ -335,9 +368,7 @@ def import_home(src: Path | str, *, home_root: Path | None = None, force: bool =
             if _is_excluded_portable_path(rel):
                 raise PortableError(f"Refusing excluded/secret file inside bundle: {rel}")
             expected_sha = str(entry.get("sha256") or "").lower()
-            src_file = bundle_dir / rel
-            if not src_file.is_file():
-                raise PortableError(f"Bundle file missing: {rel}")
+            src_file = _resolve_contained_path(bundle_dir, rel, must_exist=True)
             actual_sha = _sha256_file(src_file)
             if actual_sha != expected_sha:
                 raise PortableError(f"SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}")
@@ -353,7 +384,7 @@ def import_home(src: Path | str, *, home_root: Path | None = None, force: bool =
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         restored: list[str] = []
         for src_file, rel, mode, kind in verified:
-            dst = root / rel
+            dst = _resolve_contained_path(root, rel)
             dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if kind == "sqlite":
                 for suffix in ("-wal", "-shm"):
@@ -504,6 +535,8 @@ def teach_export(
                 if item.name == ".provenance.json" or item.name.endswith(".pyc"):
                     continue
                 rel = f"skills/{sname}/{item.relative_to(sdir).as_posix()}"
+                if _is_excluded_portable_path(rel):
+                    continue
                 dst = stage / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(item, dst)
@@ -560,6 +593,11 @@ def teach_export(
 
 
 def _validate_skill_dir(skill_dir: Path, name: str) -> None:
+    if skill_dir.is_symlink():
+        raise PortableError(f"Skill {name!r} directory cannot be a symlink.")
+    for entry in sorted(skill_dir.rglob("*")):
+        if entry.is_symlink():
+            raise PortableError(f"Skill {name!r} contains disallowed symlink: {entry.name}")
     skill_md = skill_dir / "SKILL.md"
     if not skill_md.is_file():
         raise PortableError(f"Skill {name!r} is missing SKILL.md.")
@@ -610,15 +648,19 @@ def teach_import(
             if not isinstance(entry, dict):
                 raise PortableError("Invalid teach manifest file entry.")
             rel = _normalize_rel(str(entry.get("path") or ""))
+            if _is_excluded_portable_path(rel):
+                raise PortableError(f"Refusing excluded/secret file inside bundle: {rel}")
+            kind = str(entry.get("kind") or "")
+            item = _validate_slug(str(entry.get("item") or ""))
+            if kind == "skill" and not rel.startswith(f"skills/{item}/"):
+                raise PortableError(f"Skill entry path escapes skills/{item}/: {rel}")
+            if kind == "topic" and rel != f"topics/{item}.md":
+                raise PortableError(f"Topic entry path mismatch for {item!r}: {rel}")
             expected_sha = str(entry.get("sha256") or "").lower()
-            src_file = bundle_dir / rel
-            if not src_file.is_file():
-                raise PortableError(f"Teach bundle file missing: {rel}")
+            src_file = _resolve_contained_path(bundle_dir, rel, must_exist=True)
             actual_sha = _sha256_file(src_file)
             if actual_sha != expected_sha:
                 raise PortableError(f"SHA-256 mismatch for {rel}.")
-            kind = str(entry.get("kind") or "")
-            item = _validate_slug(str(entry.get("item") or ""))
             if kind == "skill":
                 by_skill.setdefault(item, []).append((src_file, rel, actual_sha))
             elif kind == "topic":
@@ -678,7 +720,7 @@ def teach_import(
             file_hashes: dict[str, str] = {}
             for src_file, rel, digest in by_skill[sname]:
                 sub_rel = rel.split("/", 2)[2]
-                dst = target_dir / sub_rel
+                dst = _resolve_contained_path(root, f"skills/{sname}/{sub_rel}")
                 dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 shutil.copy2(src_file, dst)
                 file_hashes[sub_rel] = digest
@@ -695,7 +737,7 @@ def teach_import(
                 f"<!-- provenance: source={result['source']} "
                 f"exported_at={result['exported_at']} sha256={digest[:16]} -->\n"
             )
-            dst = root / "topics" / f"{tname}.md"
+            dst = _resolve_contained_path(root, f"topics/{tname}.md")
             dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             dst.write_text(header + body, encoding="utf-8")
             result["imported_topics"].append(tname)

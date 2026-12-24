@@ -59,19 +59,28 @@ def _git_window_stats(root: Path, since_ts: float) -> dict[str, Any]:
         if log_proc.returncode == 0:
             commits_in_window = len([ln for ln in log_proc.stdout.splitlines() if ln.strip()])
         ref_proc = subprocess.run(
-            ["git", "reflog", "--date=unix", "--format=%ct%x1f%gs"],
+            ["git", "reflog", "--date=unix", "--format=%gd%x1f%gs%x1f%ct"],
             cwd=root,
             env=assistant_home._git_env(),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
         if ref_proc.returncode == 0:
+            gd_ts_re = re.compile(r"@\{(\d+(?:\.\d+)?)\}")
             for line in ref_proc.stdout.splitlines():
-                ts_s, _, action = line.partition("\x1f")
+                parts = line.split("\x1f", 2)
+                if len(parts) < 2:
+                    continue
+                gd_s, action = parts[0], parts[1]
+                ct_s = parts[2] if len(parts) > 2 else ""
+                m = gd_ts_re.search(gd_s)
+                raw_ts = m.group(1) if m else ct_s
                 try:
-                    ts_val = float(ts_s)
+                    ts_val = float(raw_ts)
                 except ValueError:
                     continue
                 if ts_val >= since_ts and "reset: moving to head~1" in action.lower():
@@ -151,7 +160,7 @@ def compute_learning_scorecard(
                 for row in rows:
                     wk_total += 1
                     st = str(row["status"] or "")
-                    if st == "done":
+                    if st in ("completed", "done"):
                         wk_completed += 1
                     elif st == "canceled":
                         wk_canceled += 1

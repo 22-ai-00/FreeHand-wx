@@ -535,6 +535,7 @@ def test_cardkit_streaming_happy_path_clean_default_table_image_typing_zero_reca
         assert ch.recalled == []
         assert adapter.cardkit_mode == "cardkit"
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)
@@ -591,6 +592,7 @@ def test_display_command_and_verbose_mode_preserves_panel_and_footer(tmp_path, m
         assert elems[-1]["text_size"] == "notation"
         assert "Completed" in elems[-1]["content"] and "demo-reasoner" in elems[-1]["content"]
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)
@@ -724,6 +726,7 @@ def test_cot_mode_default_interleaved_timeline_separate_pure_reply_and_zero_reca
         assert ("om_user_cot", "OK") in ch.reactions_added
         assert ch.recalled == []
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)
@@ -752,6 +755,7 @@ def test_cot_mode_fast_direct_reply_skips_empty_cot_card(tmp_path, monkeypatch):
         assert ch.sent[0][1] == {"text": "你好，有什么可以帮你？"}
         assert ch.sent[0][2] == {"reply_to": "om_fast_1"}
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)
@@ -823,6 +827,7 @@ def test_cot_mode_stop_button_owner_gate_abort_and_partial_answer(tmp_path, capl
         assert ch.sent[0][1] == {"text": "Partial answer\n\n[已停止]"}
         assert ch.recalled == []
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)
@@ -859,6 +864,7 @@ def test_cot_mode_error_and_retry_finalizes_cot_and_sends_error_message(tmp_path
         assert ch.sent[0][1] == {"text": "错误：upstream timeout"}
         assert ch.recalled == []
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)
@@ -953,6 +959,7 @@ def test_stop_turn_button_owner_gate_abort_and_secret_card_coexistence(tmp_path,
         assert stale_resp["toast"]["type"] == "info"
         assert ctrl.interrupted_count == 1
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)
@@ -1157,6 +1164,7 @@ def test_error_retry_and_huge_overflow_paths_zero_recall(tmp_path, monkeypatch):
         assert ch.sent[-1][1]["card"]["body"]["elements"][-1]["text_size"] == "notation"
         assert ch.recalled == []
     finally:
+        ctrl.busy = False
         stream.inbox.put({"type": "idle"})
         if stream.thread:
             stream.thread.join(2.0)

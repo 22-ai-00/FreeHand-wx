@@ -6,6 +6,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from freehand.assistant import providers as asst_providers
+
 
 class ReconnectLoop:
     """Runs a blocking adapter loop in a daemon thread and reconnects with jittered exponential backoff."""
@@ -90,7 +92,8 @@ class ReconnectLoop:
                     break
                 if time.monotonic() - attempt_start >= self.healthy_reset_s:
                     delay = self.base_delay_s
-                self.set_state("reconnecting", f"{type(exc).__name__}: {exc}")
+                err_msg = asst_providers.redact_error_text(f"{type(exc).__name__}: {exc}")
+                self.set_state("reconnecting", err_msg)
             with self._lock:
                 self._reconnects += 1
             jitter = random.uniform(0.8, 1.2)

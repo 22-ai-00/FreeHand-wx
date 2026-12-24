@@ -4,11 +4,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import tempfile
 import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
+from freehand import session
+from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
 from freehand.assistant import providers as asst_providers
 from freehand.gateway.chunking import _update_fence, chunk_markdown, detect_table_end, split_table_row
@@ -448,15 +451,61 @@ def _strip_markdown_plain(text: str, *, strip_images: bool = False) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _has_valid_image_magic(path: Path) -> bool:
+    """Verify the file header matches PNG, JPEG, GIF, WEBP, or BMP magic bytes."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return False
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if head.startswith(b"\xff\xd8\xff"):
+        return True
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return True
+    if head.startswith(b"BM"):
+        return True
+    return False
+
+
+def _default_allowed_image_roots() -> list[Path]:
+    candidates: list[Path] = [Path(tempfile.gettempdir())]
+    tmp_posix = Path("/tmp")
+    if tmp_posix.exists():
+        candidates.append(tmp_posix)
+    try:
+        candidates.append(assistant_home._resolve_home_path())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        candidates.append(session.sessions_dir())
+    except Exception:  # noqa: BLE001
+        pass
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for base in candidates:
+        try:
+            resolved = base.expanduser().resolve()
+        except (OSError, ValueError):
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
 def _resolve_local_image(
     target: str,
     resolve_dirs: Sequence[Path],
     *,
     max_bytes: int | None = None,
 ) -> Path | None:
-    """Resolve a local image path safely, enforcing extension, regular-file, and size limits."""
+    """Resolve a local image path safely, enforcing root boundary, extension, size, and magic bytes."""
     raw = (target or "").strip()
-    if not raw:
+    if not raw or not resolve_dirs:
         return None
     parsed = urllib.parse.urlparse(raw)
     scheme = parsed.scheme.lower()
@@ -472,17 +521,17 @@ def _resolve_local_image(
         return None
     byte_limit = MAX_IMAGE_BYTES if max_bytes is None else int(max_bytes)
     try:
+        allowed_roots = [Path(base_dir).expanduser().resolve() for base_dir in resolve_dirs]
         candidate = Path(path_str).expanduser()
         resolved: Path | None = None
         if candidate.is_absolute():
             cand = candidate.resolve()
-            if cand.is_file():
+            if cand.is_file() and any(cand.is_relative_to(root) for root in allowed_roots):
                 resolved = cand
         else:
-            for base_dir in resolve_dirs:
-                base = Path(base_dir).expanduser().resolve()
-                cand = (base / candidate).resolve()
-                if cand.is_relative_to(base) and cand.is_file():
+            for root in allowed_roots:
+                cand = (root / candidate).resolve()
+                if cand.is_relative_to(root) and cand.is_file():
                     resolved = cand
                     break
         if resolved is None:
@@ -491,6 +540,8 @@ def _resolve_local_image(
             return None
         size = resolved.stat().st_size
         if size <= 0 or size > byte_limit:
+            return None
+        if not _has_valid_image_magic(resolved):
             return None
         return resolved
     except (OSError, ValueError):
@@ -505,7 +556,7 @@ def collect_local_image_paths(
     max_image_bytes: int | None = None,
 ) -> list[Path]:
     """Collect deduplicated local image paths referenced outside code fences/spans."""
-    norm_dirs = [Path(d) for d in (resolve_dirs or ())]
+    norm_dirs = _default_allowed_image_roots() if resolve_dirs is None else [Path(d) for d in resolve_dirs]
     cap = max(0, int(max_images))
     if cap == 0 or not text:
         return []
@@ -607,7 +658,7 @@ def build_markdown_card(
     max_image_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Convert Markdown into a Feishu Card JSON 2.0 payload with native tables, images, headings, and rules."""
-    norm_dirs = [Path(d) for d in (resolve_dirs or ())]
+    norm_dirs = _default_allowed_image_roots() if resolve_dirs is None else [Path(d) for d in resolve_dirs]
     upload_cache: dict[str, str | None] = {}
     emitted_img_keys: set[str] = set()
     max_images_cap = max(0, int(max_images))

@@ -13,6 +13,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -22,10 +23,12 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, session, ui
+from freehand.assistant import episodes as assistant_episodes
 from freehand.assistant import home as assistant_home
 from freehand.assistant import i18n
 from freehand.assistant import lifecycle as assistant_lifecycle
 from freehand.assistant import providers as asst_providers
+from freehand.assistant import recall as assistant_recall
 from freehand.runtime import imagefiles, osutil
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -37,9 +40,33 @@ WATCH_EVERY_S = 0.5           # how often the journal is looked at for what anot
 IMAGES_MAX = attachments.IMAGES_MAX
 _DEFAULT_FAILOVER_RETRY_BUDGET_S = 25.0
 _DEFAULT_GATEWAY_RETRY_BUDGET_S = 90.0
-_RETRY_CFG_KEYS = ("unbounded_connection_retries", "retry_budget_s", "stream_max_retries")
+_RETRY_CFG_KEYS = ("unbounded_connection_retries", "retry_budget_s", "stream_max_retries", "request_max_retries")
 _DISABLE_BUDGET_TOKENS = frozenset({"unlimited", "none", "off", "false", "inf", "infinity"})
 _MISSING = object()
+_LEADING_CHANNEL_TAG_RE = re.compile(r"^\[channel:[^\n\]]+\]\s*")
+
+
+def _clip_note(text: str, limit: int = 160) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _sanitize_origin(origin: Any) -> dict[str, str] | None:
+    if not isinstance(origin, dict):
+        return None
+    out: dict[str, str] = {}
+    for key in ("platform", "chat_id", "reply_to"):
+        if key in origin and origin[key] is not None:
+            out[key] = str(origin[key]).strip()
+    return out if (out.get("platform") or out.get("chat_id")) else None
+
+
+def _clean_active_turn_text(text: str, limit: int = 400) -> str:
+    cleaned = assistant_recall.strip_recalled_memory(text or "")
+    cleaned = _LEADING_CHANNEL_TAG_RE.sub("", cleaned.lstrip())
+    return _clip_note(cleaned, limit)
 
 
 def _failover_retry_budget_s() -> float:
@@ -395,8 +422,14 @@ class Controller:
         self.deferred: list[tuple[str, list[tuple[str, bytes]]]] = []
         self._deferred_sources: list[str] = []
         self._deferred_origins: list[dict[str, str] | None] = []
+        self._steer_meta: deque[tuple[str, str, dict[str, str] | None]] = deque()
         self._turn_source: str = ""
         self._turn_origin: dict[str, str] | None = None
+        self.active_turn_text: str = ""
+        self.active_tool_count: int = 0
+        self.active_recent_steps: list[str] = []
+        self._pending_side_notes: list[str] = []
+        self._side_exchange_seq: int = 0
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
@@ -448,6 +481,18 @@ class Controller:
                           "transport_fallback"):
                 self.retry = None
             self.doing = doing(event, self.doing)
+            if kind == "tool_start":
+                self.active_tool_count += 1
+                args = event.get("args") if isinstance(event.get("args"), dict) else {}
+                raw_step = str(args.get("description") or "").strip()
+                if not raw_step:
+                    cmd = str(args.get("command") or "")
+                    raw_step = next((ln.strip() for ln in cmd.splitlines() if ln.strip()), "")
+                if not raw_step:
+                    raw_step = str(event.get("name") or "tool")
+                self.active_recent_steps.append(_clip_note(raw_step, 80))
+                if len(self.active_recent_steps) > 4:
+                    del self.active_recent_steps[:-4]
             if kind == "transport_fallback":
                 self.transport_notice = dict(event)
             elif kind in ("model_call", "turn_end"):
@@ -682,10 +727,13 @@ class Controller:
             text = str(data.get("text", ""))
             with self.lock:
                 entry = self.forget_waiting(text, "steer")
+                _found, src, orig = self._pop_steer_meta(text)
                 pictures = [export.store_image(self.dir, base64.b64decode(p["image_url"].split(",", 1)[1])).name
                             for p in data.get("images", [])]
             self.emit({"type": "user", "text": text, "queued": True,
-                       "queue_id": entry.get("id") if entry else None, "images": len(pictures), "pictures": pictures})
+                       "queue_id": entry.get("id") if entry else None, "images": len(pictures), "pictures": pictures,
+                       **({"source": src} if src else {}),
+                       **({"origin": orig} if orig else {})})
         elif kind == "retry":
             self._said = ""                               # the call streams the whole reply again
             self.emit({"type": "retry", **data})
@@ -816,13 +864,17 @@ class Controller:
         saved = {key: cfg.get(key, _MISSING) for key in _RETRY_CFG_KEYS}
         raw_max = cfg.get("stream_max_retries")
         orig_max = int(5 if raw_max is None else raw_max)
+        raw_req_max = cfg.get("request_max_retries")
+        orig_req_max = int(4 if raw_req_max is None else raw_req_max)
         raw_budget = cfg.get("retry_budget_s")
         orig_budget = float(raw_budget) if raw_budget is not None else None
         try:
             if has_next_candidate:
                 failover_budget = _failover_retry_budget_s()
                 cfg["unbounded_connection_retries"] = False
-                cfg["stream_max_retries"] = min(orig_max, 2)
+                # Bound both layers to 1 so failover attempts stay <= 4 regardless of backoff jitter.
+                cfg["stream_max_retries"] = min(orig_max, 1)
+                cfg["request_max_retries"] = min(orig_req_max, 1)
                 cfg["retry_budget_s"] = (
                     min(orig_budget, failover_budget) if orig_budget is not None else failover_budget
                 )
@@ -831,6 +883,7 @@ class Controller:
                 if gw_budget is not None:
                     cfg["unbounded_connection_retries"] = False
                     cfg["stream_max_retries"] = min(orig_max, 4)
+                    cfg["request_max_retries"] = min(orig_req_max, 2)
                     cfg["retry_budget_s"] = (
                         min(orig_budget, gw_budget) if orig_budget is not None else gw_budget
                     )
@@ -843,6 +896,73 @@ class Controller:
                     cfg[key] = value
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
+    def record_side_exchange(self, user_text: str, reply_text: str, *, source: str = "") -> None:
+        """Persist a busy-turn quick_reply immediately and queue a post-turn note for the active session."""
+        clean_user = str(user_text or "").strip()
+        clean_reply = str(reply_text or "").strip()
+        if not clean_user and not clean_reply:
+            return
+        with self.lock:
+            now_ms = int(time.time() * 1000)
+            self._side_exchange_seq = max(self._side_exchange_seq + 1, now_ms)
+            side_turn_idx = self._side_exchange_seq
+        ep_source = f"{source}:side" if source else "side_reply"
+        try:
+            assistant_episodes.EpisodeStore().record_episode(
+                session_id=self.dir.name,
+                epoch_id=0,
+                turn_index=side_turn_idx,
+                user_text=clean_user,
+                assistant_text=clean_reply,
+                source=ep_source,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        note = (
+            f"[Side Q&A handled while busy] User: {_clip_note(clean_user, 160)} -> "
+            f"Ray: {_clip_note(clean_reply, 220)}"
+        )
+        with self.lock:
+            self._pending_side_notes.append(note)
+
+    def _flush_pending_side_notes(self) -> None:
+        """Append queued side-exchange notes strictly between turns to preserve prompt caching."""
+        with self.lock:
+            notes = list(self._pending_side_notes)
+            self._pending_side_notes.clear()
+        if not notes:
+            return
+        agent = getattr(self, "agent", None)
+        append_fn = getattr(agent, "append_note", None)
+        if not callable(append_fn):
+            return
+        try:
+            for note in notes:
+                append_fn(note)
+            save_tx = getattr(agent, "save_transcript", None)
+            if callable(save_tx):
+                save_tx()
+            save_meta = getattr(agent, "save_meta", None)
+            if callable(save_meta):
+                save_meta()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self) -> None:
+        self.closed = True
+        if self.tail:
+            self.tail.set()
+        self.suggestions.cancel()
+
+    def _pop_steer_meta(self, text: str, *, latest: bool = False) -> tuple[bool, str, dict[str, str] | None]:
+        indices = range(len(self._steer_meta) - 1, -1, -1) if latest else range(len(self._steer_meta))
+        for idx in indices:
+            item_text, item_src, item_orig = self._steer_meta[idx]
+            if item_text == text:
+                del self._steer_meta[idx]
+                return True, item_src, (dict(item_orig) if item_orig else None)
+        return False, "", None
+
     def active_origin(self) -> dict[str, str] | None:
         """Return the gateway origin metadata for the currently running turn, if any."""
         with self.lock:
@@ -858,6 +978,7 @@ class Controller:
         if not text and not images:
             raise ControlError("The message is empty.")
         text = text or "(see the image)"
+        clean_origin = _sanitize_origin(origin)
         with self.lock:
             if self.busy:
                 parts = [image_part(data) for _, data in images or []]
@@ -868,10 +989,10 @@ class Controller:
                 if mode == "queue":
                     self.deferred.append((text, list(images or [])))
                     self._deferred_sources.append(source)
-                    self._deferred_origins.append(dict(origin) if origin else None)
+                    self._deferred_origins.append(dict(clean_origin) if clean_origin else None)
                 else:
-                    if origin:
-                        self._turn_origin = dict(origin)
+                    # Keep per-steer metadata isolated so leftover pops never inherit a proactive turn's source.
+                    self._steer_meta.append((text, source, dict(clean_origin) if clean_origin else None))
                     self.agent.queue_message(text, [p for p in parts if p])
                 self.emit({"type": "queue_changed", "state": self.state()})
                 return "queued"
@@ -933,10 +1054,14 @@ class Controller:
             self.stopping = False
             self.busy = True
             self._turn_source = source
-            self._turn_origin = dict(origin) if origin else None
+            self._turn_origin = dict(clean_origin) if clean_origin else None
+            self.active_turn_text = _clean_active_turn_text(text)
+            self.active_tool_count = 0
+            self.active_recent_steps.clear()
             self.asked_at = time.time()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": self.asked_count(),
-                   **({"source": source} if source else {})})
+                   **({"source": source} if source else {}),
+                   **({"origin": dict(clean_origin)} if clean_origin else {})})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
@@ -982,6 +1107,7 @@ class Controller:
             if text not in self.queued or not self.agent.unqueue(text):
                 raise ControlError("The model has read it already.")
             removed = self.forget_waiting(text, "steer", latest=True)
+            self._pop_steer_meta(text, latest=True)
             self.emit({"type": "unqueued", "text": text, "queue_id": removed["id"] if removed else None,
                        "state": self.state()})
 
@@ -1003,35 +1129,48 @@ class Controller:
         try:
             message: str | None = text
             while message:
-                if not self.turn(message, images):
+                ok = self.turn(message, images)
+                self._flush_pending_side_notes()
+                if not ok:
                     break
                 with self.lock:
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
                     mode = "steer"
                     images = [("image", base64.b64decode(p["image_url"].split(",", 1)[1])) for p in parts]
-                    if message is None and self.deferred:
+                    if message is not None:
+                        found, src, orig = self._pop_steer_meta(message)
+                        self._turn_source = src if found else ""
+                        self._turn_origin = orig if found else None
+                    elif self.deferred:
                         message, images = self.deferred.pop(0)
                         self._turn_source = self._deferred_sources.pop(0) if self._deferred_sources else ""
-                        self._turn_origin = self._deferred_origins.pop(0) if self._deferred_origins else None
+                        raw_orig = self._deferred_origins.pop(0) if self._deferred_origins else None
+                        self._turn_origin = _sanitize_origin(raw_orig)
                         mode = "queue"
                         parts = [image_part(data) for _, data in images]
                         parts = [p for p in parts if p]
                     if message:
                         entry = self.forget_waiting(message, mode)
+                        cur_origin = _sanitize_origin(self._turn_origin)
                         self.emit({"type": "user", "text": message, "images": len(images),
                                    "queue_id": entry.get("id") if entry else None,
                                    "pics": [p["image_url"] for p in parts], "n": self.asked_count(),
-                                   **({"source": self._turn_source} if self._turn_source else {})})
+                                   **({"source": self._turn_source} if self._turn_source else {}),
+                                   **({"origin": cur_origin} if cur_origin else {})})
                     else:
                         break
         finally:
+            self._flush_pending_side_notes()
             if self.tail:
                 self.tail.set()
             with self.lock:
                 self.mine()
                 self.busy = False
                 self.stopping = False
+                self.active_turn_text = ""
+                self.active_tool_count = 0
+                self.active_recent_steps.clear()
                 if self.deferred:
                     # A failed turn must not silently discard the follow-ups it never started.
                     self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
@@ -1043,6 +1182,7 @@ class Controller:
                 self.deferred.clear()
                 self._deferred_sources.clear()
                 self._deferred_origins.clear()
+                self._steer_meta.clear()
                 self._turn_source = ""
                 self._turn_origin = None
                 problem = self.apply_pending()
@@ -1073,6 +1213,16 @@ class Controller:
 
     def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+        self._flush_pending_side_notes()
+        with self.lock:
+            self.active_turn_text = _clean_active_turn_text(text)
+            self.active_tool_count = 0
+            self.active_recent_steps.clear()
+            turn_source = self._turn_source
+            turn_origin = _sanitize_origin(self._turn_origin)
+        # Run rolling epoch check before checkpoint_async so rollover never contends on the snapshot lock.
+        if not self.fresh:
+            assistant_lifecycle.before_turn(self)
         asked, at, sent = text, len(self.agent.items), time.time()
         tools_before = self.agent.meta["tool_calls"]
         entry = {"items": at, "commit": None, "text": asked[:4000], "time": sent}
@@ -1115,9 +1265,6 @@ class Controller:
         for _, data in images:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
-        turn_source = self._turn_source
-        if not self.fresh:
-            assistant_lifecycle.before_turn(self)
         recall_block = assistant_lifecycle.prepare_turn_recall(self, asked, source=turn_source)
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
@@ -1155,11 +1302,22 @@ class Controller:
         failover_notice = self._pre_turn_failover_notice
         self._pre_turn_failover_notice = ""
         failover_info: dict[str, str] | None = None
-        pre_items_len = len(self.agent.items)
+        user_submitted = False
 
         def _exec_attempt(img_parts: list[dict[str, Any]]) -> tuple[str, str]:
-            if len(self.agent.items) == pre_items_len:
-                return self.agent.submit(text, img_parts, clear_cancel=False, on_cancel=stopped)
+            nonlocal user_submitted
+            if not user_submitted:
+                pre_journal_size = self._journal_size()
+                pre_items_len = len(self.agent.items)
+                try:
+                    res = self.agent.submit(text, img_parts, clear_cancel=False, on_cancel=stopped)
+                    user_submitted = True
+                    return res
+                except BaseException:
+                    # Mark submitted if submit() persisted the user message before failing, even across switch_api().
+                    if self._journal_size() > pre_journal_size or len(self.agent.items) > pre_items_len:
+                        user_submitted = True
+                    raise
             # User message is already in transcript.json; rerun run_turn() in place to avoid duplicating it.
             with self.agent._session_lock():
                 try:
@@ -1257,6 +1415,7 @@ class Controller:
                 deferred, self.deferred = self.deferred, []
                 self._deferred_sources.clear()
                 self._deferred_origins.clear()
+                self._steer_meta.clear()
             pending += [(text, [p for _, data in images if (p := image_part(data))]) for text, images in deferred]
             dropped = [text for text, _ in pending]
             returned_images = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
@@ -1270,7 +1429,8 @@ class Controller:
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "",
                                        "not_sent": dropped, "give_back": list(self.queued),
                                        "returned_images": returned_images, "kept": bool(kept),
-                                       **({"source": turn_source} if turn_source else {})}
+                                       **({"source": turn_source} if turn_source else {}),
+                                       **({"origin": dict(turn_origin)} if turn_origin else {})}
             return False
         except SessionBusy:
             ready.wait()
@@ -1279,13 +1439,15 @@ class Controller:
             self.emit({"type": "turn_end", "status": "error", "not_sent": [asked], "give_back": [asked],
                        "summary": "The model is working on this session in another Freehand window or terminal; "
                                   "your message was not sent.",
-                       **({"source": turn_source} if turn_source else {})})
+                       **({"source": turn_source} if turn_source else {}),
+                       **({"origin": dict(turn_origin)} if turn_origin else {})})
             return False
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.report_changes(snap.get("commit"))
             self.emit({"type": "turn_end", "status": "error", "summary": repr(exc),
-                       **({"source": turn_source} if turn_source else {})})
+                       **({"source": turn_source} if turn_source else {}),
+                       **({"origin": dict(turn_origin)} if turn_origin else {})})
             return False
         finally:
             self.agent.tools_gate = None
@@ -1303,7 +1465,8 @@ class Controller:
                    "elapsed_s": elapsed_s,
                    **({"failover_notice": failover_notice} if failover_notice else {}),
                    **({"failover_info": failover_info} if failover_info else {}),
-                   **({"source": turn_source} if turn_source else {})})
+                   **({"source": turn_source} if turn_source else {}),
+                   **({"origin": dict(turn_origin)} if turn_origin else {})})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if status in ("replied", "done") and not self.titling and session.auto_titles():

@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import datetime as _dt
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ MAX_DAILY_WORKERS = 20
 MAX_WEEKLY_JOURNALS = 7
 MAX_WEEKLY_IDEAS = 25
 DEFAULT_REFLECTION_MAX_TURNS = 12
+_REFLECTION_STATE_LOCK = threading.RLock()
 
 
 def _default_state() -> dict[str, Any]:
@@ -47,7 +49,21 @@ def load_reflection_state(home_root: Path | None = None) -> dict[str, Any]:
 
 
 def save_reflection_state(home_root: Path | None, state: dict[str, Any]) -> None:
-    assistant_home.atomic_write_json(_state_path(home_root), state, mode=0o600)
+    with _REFLECTION_STATE_LOCK:
+        assistant_home.atomic_write_json(_state_path(home_root), state, mode=0o600)
+
+
+def _update_reflection_cursor(
+    home_root: Path | None,
+    tier: str,
+    ctx: dict[str, Any],
+    now_ts: float,
+) -> dict[str, Any]:
+    with _REFLECTION_STATE_LOCK:
+        latest = load_reflection_state(home_root)
+        merged = _advance_cursor(tier, latest, ctx, now_ts)
+        assistant_home.atomic_write_json(_state_path(home_root), merged, mode=0o600)
+        return dict(merged[tier])
 
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection:
@@ -197,9 +213,12 @@ def _collect_context(tier: str, home: assistant_home.AssistantHome, state: dict[
 
     if tier == "daily":
         last_run_ts = (state.get("daily") or {}).get("last_run_ts")
-        since_ts = day_start_ts
-        if isinstance(last_run_ts, (int, float)) and last_run_ts > day_start_ts:
-            since_ts = float(last_run_ts)
+        floor_ts = now_ts - 48.0 * 3600.0
+        # Anchor daily window to last_run_ts (bounded at 48h) so 22:00-23:59 activity is never skipped.
+        if isinstance(last_run_ts, (int, float)) and 0.0 < last_run_ts <= now_ts:
+            since_ts = max(float(last_run_ts), floor_ts)
+        else:
+            since_ts = max(day_start_ts, floor_ts)
         eps = _collect_episodes_since_ts(home.episodes_db_path, since_ts, limit=MAX_DAILY_EPISODES)
         workers = _collect_workers_since_ts(home.workers_db_path, since_ts, limit=MAX_DAILY_WORKERS)
         has_activity = bool(eps or workers)
@@ -216,8 +235,10 @@ def _collect_context(tier: str, home: assistant_home.AssistantHome, state: dict[
             "counts": {"episodes": len(eps), "workers": len(workers)},
         }
 
+    last_week = str((state.get("weekly") or {}).get("last_week") or "")
     journals = _collect_recent_journals(home.journal_dir, today, days=7)
     active_ideas = ideas_mod.readonly_list(home.ideas_db_path, status="active", limit=MAX_WEEKLY_IDEAS)
+    already_ran = last_week == week_key
     has_material = bool(journals or active_ideas)
     return {
         "date": today.isoformat(),
@@ -227,8 +248,8 @@ def _collect_context(tier: str, home: assistant_home.AssistantHome, state: dict[
         "workers": [],
         "journals": journals,
         "ideas": active_ideas,
-        "would_run": has_material,
-        "reason": "" if has_material else "no_journals_or_ideas",
+        "would_run": (not already_ran) and has_material,
+        "reason": "already_ran_this_week" if already_ran else ("" if has_material else "no_journals_or_ideas"),
         "counts": {"journals": len(journals), "ideas": len(active_ideas)},
     }
 
@@ -268,6 +289,8 @@ def build_reflection_prompt(
                 "使新结论覆盖过时记录。\n"
                 "- **总结、沉淀与模仿学习**：将主人的决策思路与已解决问题的可复用模式沉淀到 "
                 f"`MEMORY.md`、`topics/`、`{home.skills_dir}/` 或 `{home.bin_dir}/`。\n"
+                "- **聚焦与盲区追踪**：识别主人当前核心关注优先级、反复出现的盲区或高杠杆改进点，"
+                "必要时用 `--tags focus-expand,co-evolve` 向灵感池播下 1–2 条外圈拓展线索。\n"
                 "- **跨主题创新**：关联相关主题发现改进机会或新工具，并通过 ideas CLI 将有价值的火花记入灵感池。\n\n"
                 "## 新增对话片段\n"
                 f"{_format_episodes(ctx['episodes'], lang='zh')}\n\n"
@@ -286,7 +309,8 @@ def build_reflection_prompt(
                 "使新结论覆盖过时记录。\n"
                 f"- 成长里程碑（如有）：`{home.autobiography_path}`\n"
                 "提炼并模仿主人/项目中的高效工作流，沉淀为可复用的 `skills/` 或 `bin/` 助手脚本，"
-                "并将跨主题联想的新火花记入灵感池。\n\n"
+                "跟踪主人活跃关注优先级与反复出现的盲区/高杠杆机会，"
+                "有价值时用 `--tags focus-expand,co-evolve` 播下 1–2 条外圈拓展线索并记入灵感池。\n\n"
                 "## 今日对话片段\n"
                 f"{_format_episodes(ctx['episodes'], lang='zh')}\n\n"
                 "## 今日已完成的后台 Worker\n"
@@ -305,6 +329,8 @@ def build_reflection_prompt(
             f"# 每周复盘 ({ctx['week']}，截至 {today})\n\n"
             f"回顾过去 7 天的日志与待探索灵感。将持久规律沉淀进 `{home.memory_path}`，"
             f"将重要成长记录补充进 `{home.autobiography_path}`，"
+            "盘点主人本周核心关注优先级与可改进盲区/高杠杆机会，"
+            "有价值时用 `--tags focus-expand,co-evolve` 补充 1–2 条外圈拓展线索，"
             "并通过 ideas CLI（`done` 或 `dismiss`）清理过时灵感。\n\n"
             "## 过去 7 天日志\n"
             f"{journal_text}\n\n"
@@ -338,6 +364,9 @@ def build_reflection_prompt(
             "so newer conclusions override outdated notes.\n"
             "- **Summarize, distill & imitate**: capture reusable patterns from the owner's decision-making and "
             f"solved problems into `MEMORY.md`, `topics/`, `{home.skills_dir}/`, or `{home.bin_dir}/`.\n"
+            "- **Focus & blind-spot tracking**: note the owner's active focus priorities, recurring blind spots, "
+            "and high-leverage opportunities; seed 1-2 outer-ring leads with `--tags focus-expand,co-evolve` when "
+            "valuable.\n"
             "- **Cross-topic innovation**: connect linked topics to spot creative improvements or new tools, "
             "and log promising sparks in the idea pool via the ideas CLI.\n\n"
             "## New Episodes\n"
@@ -358,7 +387,8 @@ def build_reflection_prompt(
             "so newer conclusions override outdated notes.\n"
             f"- Growth milestones (if any): `{home.autobiography_path}`\n"
             "Distill and imitate effective owner/project workflows into reusable `skills/` or `bin/` helpers, "
-            "and record creative cross-topic sparks in the idea pool.\n\n"
+            "track active focus priorities plus recurring blind spots/high-leverage opportunities, "
+            "and seed 1-2 outer-ring leads with `--tags focus-expand,co-evolve` when valuable.\n\n"
             "## Today's Episodes\n"
             f"{_format_episodes(ctx['episodes'], lang='en')}\n\n"
             "## Today's Completed Workers\n"
@@ -378,6 +408,8 @@ def build_reflection_prompt(
         f"# Weekly Reflection ({ctx['week']}, ending {today})\n\n"
         f"Review the past 7 days of journals and open ideas. Consolidate durable patterns into "
         f"`{home.memory_path}`, add significant growth notes to `{home.autobiography_path}`, "
+        "review the week's active focus priorities and recurring blind spots/high-leverage opportunities "
+        "(seeding 1-2 outer-ring leads with `--tags focus-expand,co-evolve` when valuable), "
         "and prune stale ideas via the ideas CLI (`done` or `dismiss`).\n\n"
         "## Past 7 Days' Journals\n"
         f"{journal_text}\n\n"
@@ -578,9 +610,7 @@ def run_reflection(
     new_cursor = state[clean_tier]
     if ok:
         git_res = home.commit_turn(session_id=sdir.name, reason=f"reflect:{clean_tier}", timestamp=now)
-        new_state = _advance_cursor(clean_tier, state, ctx, now)
-        save_reflection_state(home.root, new_state)
-        new_cursor = new_state[clean_tier]
+        new_cursor = _update_reflection_cursor(home.root, clean_tier, ctx, now)
 
     return {
         "ok": ok,

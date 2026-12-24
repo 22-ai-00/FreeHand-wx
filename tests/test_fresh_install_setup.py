@@ -323,7 +323,8 @@ def test_service_config_sanitizes_path_prebootstraps_and_activates(tmp_path, mon
     assert lin_res["linger_enabled"] is True
     assert lin_calls == [
         ["systemctl", "--user", "daemon-reload"],
-        ["systemctl", "--user", "enable", "--now", "ray-test.service"],
+        ["systemctl", "--user", "enable", "ray-test.service"],
+        ["systemctl", "--user", "restart", "ray-test.service"],
         ["loginctl", "enable-linger", cur_user],
     ]
     lin_un_calls: list[list[str]] = []
@@ -736,7 +737,8 @@ def test_linux_systemd_user_system_and_container_fallback(tmp_path, monkeypatch,
         assert env["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={run_user / '1000' / 'bus'}"
     assert [c for c, _ in user_calls] == [
         ["systemctl", "--user", "daemon-reload"],
-        ["systemctl", "--user", "enable", "--now", "freehand-gateway.service"],
+        ["systemctl", "--user", "enable", "freehand-gateway.service"],
+        ["systemctl", "--user", "restart", "freehand-gateway.service"],
         ["loginctl", "enable-linger", getpass.getuser()],
     ]
 
@@ -781,7 +783,8 @@ def test_linux_systemd_user_system_and_container_fallback(tmp_path, monkeypatch,
     assert res_s["scope"] == "system" and res_s["started"] is True and res_s["running"] is True
     assert sys_calls == [
         ["systemctl", "daemon-reload"],
-        ["systemctl", "enable", "--now", "freehand-gateway.service"],
+        ["systemctl", "enable", "freehand-gateway.service"],
+        ["systemctl", "restart", "freehand-gateway.service"],
     ]
     un_s_calls: list[list[str]] = []
     un_s = gw_service.uninstall_service(

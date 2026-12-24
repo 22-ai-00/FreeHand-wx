@@ -62,6 +62,35 @@ port-qualified entries such as `10.20.30.40:8317` or `[fd00::/8]:8317`, `*`, and
 HTTP/WebSocket requests and non-runtime HTTP helpers, while remote non-bypassed calls continue respecting host
 proxy settings (including SOCKS proxies via `socksio`).
 
+### Human-Like Continuous Listening, Busy 3-Way Triage & Concentric Idle Learning (`v0.2.13`)
+
+- **Idle short-burst coalescing**: on remote IM platforms (`feishu`, `telegram`, `slack`, `discord`, `dingtalk`),
+  rapid consecutive short text bubbles from the same sender are merged with `\n` (keeping the latest `message_id`)
+  into one turn. Attachments, messages `>= 200` chars, slash commands, busy turns, and `local`/`email` bypass
+  debounce immediately. Configure via `assistant.json["gateway"]["debounce_s"]` or `FREEHAND_GATEWAY_DEBOUNCE_S`
+  (default `1.2`s for running production gateways; `0` disables coalescing).
+- **Busy 3-way human triage**: when a text message arrives while a non-retrying turn is already active
+  (`>= 4.0`s elapsed or `>= 1` tool run), a zero-tool, low-effort side-channel classifier
+  (`src/freehand/gateway/triage.py`, using `engine="replay"` on subscription bridges to stay isolated from
+  Parked-MCP) routes it without blocking the WS loop:
+  - `steer`: folds into the running turn, appends a live CoT note (`💬 已听取补充：...` / `💬 Noted update: ...`),
+    and sends a warm localized ack after `>= 8.0`s (throttled).
+  - `quick_reply`: answers immediately using Ray's knowledge plus read-only recall without interrupting the active
+    turn, clears its `THINKING` reaction, writes `episodes.sqlite` (`epoch_id=0`), and queues a compact side note
+    appended only after the active turn finishes (preserving prompt cache).
+  - `defer`: queues an independent follow-up turn (`mode="queue"`) with a warm localized ack.
+  - Errors/timeouts fail safe to `steer`; disable via `assistant.json["gateway"]["busy_triage"] = false` or
+    `FREEHAND_GATEWAY_BUSY_TRIAGE=0`.
+- **Cognitive partner ethos**: `SELF.md` (principle #6) and the `problem-solving` starter skill (step #5)
+  instruct Ray to deliver the concrete outcome first and, only when high-signal insight exists, briefly surface
+  1–3 blind spots, second-order trade-offs, or higher-leverage paths without filler.
+- **Concentric idle learning (`focus_expand`)**: when `ideas.sqlite` has no `open` ideas,
+  `check_idle_explore` enters Tier 2 (`mode="focus_expand"`), rotating least-recently-studied active
+  non-superseded `topics/*.md` (or recent 7-day episode themes) on a cooldown controlled by
+  `FREEHAND_FOCUS_EXPAND_INTERVAL_S` or `assistant.json["focus_learning"]["interval_s"]` (default `14400`s,
+  widened by `nudge_cooldown_factor`). Reflections also track active focus priorities/blind spots and seed
+  outer-ring leads tagged `focus-expand,co-evolve`.
+
 ### Separate Collapsed CoT Card & Pure Final Reply (`v0.2.11`)
 
 - **Default `"cot"` two-message UX**: `assistant.json["display_mode"]` now defaults to `"cot"` (existing
@@ -83,6 +112,17 @@ proxy settings (including SOCKS proxies via `socksio`).
   `cot` (default, separate folded CoT card + separate pure final reply), `clean` (single-card mode, replaces
   in place with pure final reply only), and `verbose` (single-card mode, keeps collapsed process panel and
   footer).
+
+### macOS launchd-Aware Daemon Restart (`v0.2.15`)
+
+- **`ray daemon restart` / `ray gateway restart`**: detects macOS `launchd`-managed LaunchAgents in
+  `~/Library/LaunchAgents` (default `com.freehand.gateway` or `--label <label>`) via plist parsing plus
+  `launchctl print` (falling back to `launchctl list`), enforcing `FREEHAND_HOME` / `FREEHAND_ASSISTANT_HOME`
+  ownership checks so another home's agent is never matched.
+- **Self-restart detach & self-heal**: outside the launchd job's process tree, stops any stale unmanaged daemon
+  first, bootstraps unloaded plists, runs `launchctl kickstart -k` (with `bootout` + `bootstrap` + `kickstart`
+  fallback), and waits for `/api/ping`. Inside the job's own ancestor PPID chain, spawns a detached helper
+  supporting `--delay` and `--wait-idle` (using `python3`/`python` on frozen CLI builds).
 
 ### Systemd-Aware Daemon Restart & Same-Cgroup Protection (`v0.2.10`)
 
@@ -201,7 +241,7 @@ You can also use standard sign-in (`ray login openai`, `ray login anthropic`, et
 # Start in background (persistent mode disables idle auto-shutdown)
 ray daemon start
 
-# Check status / stop / restart (Linux systemd-aware options: --wait-idle, --delay, --label)
+# Check status / stop / restart (Linux systemd & macOS launchd-aware options: --wait-idle, --delay, --label)
 ray daemon status
 ray daemon restart
 ray gateway restart --wait-idle 30 --delay 1.0 --label custom-ray
@@ -355,6 +395,9 @@ specific platform:
 ray notify "Build finished" --channel auto
 ray notify "Important alert" --channel all
 ray notify "Detailed report" --channel email --subject "Daily Digest"
+# Feishu bot-to-bot @mention: forces standard text delivery (reliable peer webhook trigger)
+# with a fail-closed self-mention loop guard and optional topic-thread reply
+ray notify "Please verify this checkpoint." --platform feishu --reply-to om_xxx --in-thread --at ou_peer:PeerBot
 ```
 
 ---

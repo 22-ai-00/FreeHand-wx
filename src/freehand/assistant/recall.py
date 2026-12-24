@@ -7,9 +7,12 @@ prefixes stay intact, and strips recalled blocks before persisting episodes.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import re
+import sqlite3
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -39,7 +42,42 @@ _LEADING_RECALL_RE = re.compile(r"^\s*<recalled-memory>.*?</recalled-memory>\s*"
 _WIKILINK_RE = re.compile(r"\[\[([a-zA-Z0-9_\u4e00-\u9fff-]+)(?:\|[^\]]+)?\]\]")
 _YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
 _YAML_ITEM_RE = re.compile(r"^\s*-\s+(.*)$")
-_PLAIN_META_RE = re.compile(r"^(aliases?|supersedes)\s*[:：]\s*(.*)$", re.IGNORECASE)
+_YAML_BLOCK_SCALARS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
+_PLAIN_META_RE = re.compile(r"^(aliases?|supersedes|summary)\s*[:：]\s*(.*)$", re.IGNORECASE)
+_MD_HEADING_RE = re.compile(r"^#{1,6}(?:\s+.*)?$")
+_LEADING_MD_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|>\s*)+")
+_HR_RE = re.compile(r"^(?:[-*_]\s*){3,}$")
+_TABLE_SEP_RE = re.compile(r"^\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$")
+_FENCE_RE = re.compile(r"^(?:`{3,}|~{3,})")
+_HASHTAG_RE = re.compile(r"(?:^|\s)#[A-Za-z0-9_\u4e00-\u9fff-]+(?=$|\s|[,，、;；|·])")
+_META_CONNECTOR_RE = re.compile(r"\b(?:and|or|with|to|from)\b|[与和及跟]|&", re.IGNORECASE)
+_META_PUNCT_RE = re.compile(
+    r"[\s.,!?;:~`'\"()\[\]{}<>/\\|@#$%^&*+=_\-–—·•→↔。，！？；：～、（）【】《》“”‘’]+"
+)
+_LINK_META_LABEL_RE = re.compile(
+    r"^(?:related(?:\s+(?:topics?|notes?|links?))?|see\s+also|links?|references?|refs?|"
+    r"cross-?links?|backlinks?|linked(?:\s+topics?)?|"
+    r"关联(?:主题|链接|笔记)?|相关(?:主题|链接|笔记)?|参见|链接|参考)\s*(?:[:：]\s*|\s+)(.*)$",
+    re.IGNORECASE,
+)
+_TAG_META_LABEL_RE = re.compile(r"^(?:tags?|keywords?|labels?|标签|关键词)\s*[:：]\s*(.*)$", re.IGNORECASE)
+_DATE_VALUE_RE = re.compile(
+    r"^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
+    r"(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"(?:\s*(?:UTC|GMT|CST|EST|PST|实测(?:验证)?|已验证|核对|更新|verified|checked|updated))?$",
+    re.IGNORECASE,
+)
+_DATE_META_LABEL_RE = re.compile(
+    r"^(?:(?:last\s+)?updated|date|created|modified|verified|checked|"
+    r"日期|最后更新|更新(?:时间|日期)?|创建(?:时间|日期)?|核对(?:日期)?|实测(?:日期)?)\s*(?:[:：]\s*|\s+)(.*)$",
+    re.IGNORECASE,
+)
+_STATUS_META_RE = re.compile(
+    r"^(?:status|state|状态)\s*[:：]\s*"
+    r"(?:active|draft|wip|deprecated|archived|ongoing|stable|done|completed|superseded|"
+    r"活跃|草稿|进行中|已废弃|已归档|有效|已完成|已替代)$",
+    re.IGNORECASE,
+)
 _SLUG_RE = re.compile(r"^[a-zA-Z0-9_\u4e00-\u9fff-]+$")
 _ASCII_WORD_RE = re.compile(r"^[a-z0-9_]+$")
 _MEANINGFUL_RE = re.compile(r"[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
@@ -63,6 +101,8 @@ _LATIN_STOPWORDS = frozenset({
     "you", "our", "their", "them", "they", "she", "him", "his", "her", "its", "just",
     "also", "very", "more", "some", "any", "all", "did", "does", "done", "please",
     "tell", "remember", "recall", "mentioned", "before", "earlier", "last", "time",
+    "is", "to", "in", "on", "of", "it", "at", "by", "as", "an", "be", "do", "no",
+    "so", "up", "we", "he", "me", "my", "us", "or", "if",
 })
 
 _CJK_STOP_BIGRAMS = frozenset({
@@ -198,6 +238,38 @@ def _clip_line(text: str, limit: int = 160) -> str:
     return clean[: max(1, limit - 1)].rstrip() + "…"
 
 
+def _strip_yaml_inline_comment(raw: str) -> str:
+    """Strip a YAML inline `# ...` comment outside quoted scalars."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    quote: str | None = None
+    i = 0
+    n = len(s)
+    if s[0] in ("'", '"'):
+        quote = s[0]
+        i = 1
+    while i < n:
+        ch = s[i]
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        elif quote == "'":
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        else:
+            if ch == "#" and (i == 0 or s[i - 1].isspace()):
+                return s[:i].strip()
+        i += 1
+    return s
+
+
 def _unquote(text: str) -> str:
     s = (text or "").strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
@@ -256,6 +328,140 @@ def _dedupe_strings(items: list[str], *, exclude: str = "") -> list[str]:
     return out
 
 
+def _strip_inline_emphasis(text: str) -> str:
+    s = (text or "").strip()
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(r"(?<!\w)__([^_]+)__(?!\w)", r"\1", s)
+    s = re.sub(r"\*([^*]+)\*", r"\1", s)
+    s = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", s)
+    return s.strip()
+
+
+def _is_full_parenthetical(text: str) -> bool:
+    s = (text or "").strip()
+    if len(s) < 2 or s[0] not in ("(", "（") or s[-1] not in (")", "）"):
+        return False
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）"):
+            depth -= 1
+            if depth == 0:
+                return idx == len(s) - 1
+    return False
+
+
+def _split_meta_segments(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    bracket_depth = 0
+    for ch in text:
+        if ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            buf.append(ch)
+        elif bracket_depth == 0 and ch in ";；|·":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _is_pure_wikilinks(text: str) -> bool:
+    if not _WIKILINK_RE.search(text):
+        return False
+    without_links = _WIKILINK_RE.sub(" ", text)
+    without_connectors = _META_CONNECTOR_RE.sub(" ", without_links)
+    return not _META_PUNCT_RE.sub("", without_connectors)
+
+
+def _is_metadata_segment(seg: str) -> bool:
+    s = _strip_inline_emphasis(seg).strip()
+    if not s or not _META_PUNCT_RE.sub("", s):
+        return True
+    if _is_pure_wikilinks(s):
+        return True
+    if "#" in s and not _META_PUNCT_RE.sub("", _HASHTAG_RE.sub(" ", s)):
+        return True
+    lm = _LINK_META_LABEL_RE.match(s)
+    if lm:
+        val = lm.group(1).strip()
+        if not val or _is_pure_wikilinks(val):
+            return True
+        if "#" in val and not _META_PUNCT_RE.sub("", _HASHTAG_RE.sub(" ", val)):
+            return True
+    tm = _TAG_META_LABEL_RE.match(s)
+    if tm:
+        val = tm.group(1).strip()
+        if not val or (len(val) <= 80 and not re.search(r"[.。!?！？]", val)):
+            return True
+    if _DATE_VALUE_RE.match(s):
+        return True
+    dm = _DATE_META_LABEL_RE.match(s)
+    if dm and _DATE_VALUE_RE.match(dm.group(1).strip()):
+        return True
+    if _STATUS_META_RE.match(s):
+        return True
+    return False
+
+
+def _is_non_substantive_summary_line(text: str) -> bool:
+    """Return True for parenthetical notes or pure link/date/tag/status metadata lines."""
+    cleaned = _strip_inline_emphasis(text).strip()
+    if not cleaned:
+        return True
+    if _is_full_parenthetical(cleaned.rstrip(".。")):
+        return True
+    segments = [seg.strip() for seg in _split_meta_segments(cleaned) if seg.strip()]
+    return bool(segments) and all(_is_metadata_segment(seg) for seg in segments)
+
+
+def _extract_body_summary(body_lines: list[str]) -> str:
+    """Select the first substantive non-heading, non-metadata prose line from a topic body."""
+    in_code_fence = False
+    fence_char = ""
+    fence_len = 0
+    in_html_comment = False
+    for line in body_lines:
+        s = line.strip()
+        if in_html_comment:
+            if "-->" in s:
+                in_html_comment = False
+            continue
+        if in_code_fence:
+            if len(s) >= fence_len and set(s) == {fence_char}:
+                in_code_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        if not s:
+            continue
+        if s.startswith("<!--"):
+            if "-->" not in s:
+                in_html_comment = True
+            continue
+        fm = _FENCE_RE.match(s)
+        if fm:
+            in_code_fence = True
+            fence_char = fm.group(0)[0]
+            fence_len = len(fm.group(0))
+            continue
+        if _MD_HEADING_RE.match(s) or _HR_RE.match(s) or _TABLE_SEP_RE.match(s):
+            continue
+        candidate = _LEADING_MD_PREFIX_RE.sub("", s).strip()
+        if not candidate or _HR_RE.match(candidate) or _MD_HEADING_RE.match(candidate):
+            continue
+        if _is_non_substantive_summary_line(candidate):
+            continue
+        return candidate
+    return ""
+
+
 def _parse_topic_file(path: Path) -> dict[str, Any]:
     try:
         content = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
@@ -265,6 +471,8 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
     lines = content.splitlines()
     raw_aliases: list[str] = []
     raw_supersedes: list[str] = []
+    explicit_summary = ""
+    summary_block_lines: list[str] = []
     remaining = lines
 
     if len(lines) >= 3 and lines[0].strip() == "---":
@@ -276,7 +484,7 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
             current_key: str | None = None
             for line in lines[1:end_idx]:
                 s = line.strip()
-                if not s or s.startswith("#"):
+                if not s or (s.startswith("#") and not (current_key == "summary" and line[:1].isspace())):
                     continue
                 if not line[:1].isspace():
                     km = _YAML_KEY_RE.match(line)
@@ -295,9 +503,21 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
                                 current_key = None
                             else:
                                 current_key = "supersedes"
+                        elif key == "summary":
+                            summary_block_lines.clear()
+                            val = _strip_yaml_inline_comment(val)
+                            if val and val not in _YAML_BLOCK_SCALARS:
+                                explicit_summary = _unquote(val)
+                                current_key = None
+                            else:
+                                explicit_summary = ""
+                                current_key = "summary"
                         else:
                             current_key = None
                         continue
+                if current_key == "summary" and line[:1].isspace():
+                    summary_block_lines.append(s)
+                    continue
                 im = _YAML_ITEM_RE.match(line) if current_key else None
                 if im:
                     item_raw = im.group(1).strip()
@@ -309,10 +529,11 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
                         raw_supersedes.extend(_split_metadata_values(item_raw, is_slug_list=True))
                     continue
                 current_key = None
+            if not explicit_summary and summary_block_lines:
+                explicit_summary = " ".join(summary_block_lines)
             remaining = lines[end_idx + 1:]
 
     title = slug
-    summary = ""
     in_header = True
     plain_list_key: str | None = None
     body_lines: list[str] = []
@@ -324,7 +545,7 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
         if not s:
             plain_list_key = None
             continue
-        if s.startswith("#"):
+        if _MD_HEADING_RE.match(s):
             plain_list_key = None
             if title == slug:
                 title = s.lstrip("#").strip() or slug
@@ -332,14 +553,21 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
             continue
         mm = _PLAIN_META_RE.match(s)
         if mm:
-            key = "supersedes" if mm.group(1).lower() == "supersedes" else "aliases"
+            raw_key = mm.group(1).lower()
             val = mm.group(2).strip()
-            if val:
-                target = raw_supersedes if key == "supersedes" else raw_aliases
-                target.extend(_split_metadata_values(val, is_slug_list=(key == "supersedes")))
+            if raw_key == "summary":
+                unquoted = _unquote(val)
+                if unquoted and not explicit_summary:
+                    explicit_summary = unquoted
                 plain_list_key = None
             else:
-                plain_list_key = key
+                key = "supersedes" if raw_key == "supersedes" else "aliases"
+                if val:
+                    target = raw_supersedes if key == "supersedes" else raw_aliases
+                    target.extend(_split_metadata_values(val, is_slug_list=(key == "supersedes")))
+                    plain_list_key = None
+                else:
+                    plain_list_key = key
             continue
         im = _YAML_ITEM_RE.match(line) if plain_list_key else None
         if im:
@@ -353,16 +581,17 @@ def _parse_topic_file(path: Path) -> dict[str, Any]:
             continue
         in_header = False
         plain_list_key = None
-        summary = s
         body_lines.append(line)
 
     aliases = _dedupe_strings(raw_aliases)
     supersedes = _dedupe_strings(raw_supersedes, exclude=slug)
     superseded_set = set(supersedes)
     body_text = "\n".join(body_lines)
+    summary = explicit_summary or _extract_body_summary(body_lines)
     links: list[str] = []
     seen_links: set[str] = set()
-    for target in _WIKILINK_RE.findall(body_text):
+    link_source = f"{explicit_summary}\n{body_text}" if explicit_summary else body_text
+    for target in _WIKILINK_RE.findall(link_source):
         if target != slug and target not in superseded_set and target not in seen_links:
             seen_links.add(target)
             links.append(target)
@@ -582,18 +811,57 @@ def _extract_expansion_tokens(
     return out
 
 
-def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tuple[list[str], list[str]]:
-    """Read-only topic recall with aliases, supersedes damping, and bidirectional 2-hop PPR."""
-    topics_map: dict[str, dict[str, Any]] = {}
-    map_entries = _scan_map_entries(home_root / "MAP.md")
+_TOPIC_CACHE_LOCK = threading.RLock()
+_TOPIC_GRAPH_CACHE: dict[tuple[Any, ...], tuple[dict[str, dict[str, Any]], dict[str, list[str]]]] = {}
+_TOPIC_CACHE_MAX = 32
+
+
+def _compile_token_matchers(tokens: list[str]) -> list[tuple[str, re.Pattern[str] | None]]:
+    out: list[tuple[str, re.Pattern[str] | None]] = []
+    for tok in tokens:
+        if tok and tok.isascii():
+            out.append((tok, re.compile(rf"\b{re.escape(tok)}\b", re.ASCII)))
+        else:
+            out.append((tok, None))
+    return out
+
+
+def _matched_tokens(matchers: list[tuple[str, re.Pattern[str] | None]], haystack: str) -> list[str]:
+    return [tok for tok, pat in matchers if (pat.search(haystack) is not None if pat is not None else tok in haystack)]
+
+
+def _load_topic_graph(home_root: Path) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
+    map_path = home_root / "MAP.md"
     topics_dir = home_root / "topics"
+    try:
+        map_st = map_path.stat()
+        map_sig: tuple[int, int] | None = (map_st.st_mtime_ns, map_st.st_size)
+    except OSError:
+        map_sig = None
+    topic_files: list[Path] = []
+    topics_sig_items: list[tuple[str, int, int]] = []
     if topics_dir.is_dir():
         for path in sorted(topics_dir.glob("*.md")):
             if path.name.startswith("."):
                 continue
-            parsed = _parse_topic_file(path)
-            if parsed:
-                topics_map[parsed["slug"]] = parsed
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            topic_files.append(path)
+            topics_sig_items.append((path.name, st.st_mtime_ns, st.st_size))
+    cache_key = (str(home_root.resolve()), map_sig, tuple(topics_sig_items))
+    with _TOPIC_CACHE_LOCK:
+        cached = _TOPIC_GRAPH_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    topics_map: dict[str, dict[str, Any]] = {}
+    map_entries = _scan_map_entries(map_path)
+    for path in topic_files:
+        parsed = _parse_topic_file(path)
+        if parsed:
+            topics_map[parsed["slug"]] = parsed
     # Fill summaries/links for slugs referenced only in MAP.md.
     for slug, m_entry in map_entries.items():
         if slug not in topics_map:
@@ -603,18 +871,30 @@ def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tu
             for lk in m_entry["links"]:
                 if lk != slug and lk not in superseded_set and lk not in topics_map[slug]["links"]:
                     topics_map[slug]["links"].append(lk)
+    superseded_by = _build_superseded_by(topics_map) if topics_map else {}
+    value = (topics_map, superseded_by)
+    with _TOPIC_CACHE_LOCK:
+        if len(_TOPIC_GRAPH_CACHE) >= _TOPIC_CACHE_MAX:
+            _TOPIC_GRAPH_CACHE.clear()
+        _TOPIC_GRAPH_CACHE[cache_key] = value
+    return value
+
+
+def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tuple[list[str], list[str]]:
+    """Read-only topic recall with aliases, supersedes damping, and bidirectional 2-hop PPR."""
+    topics_map, superseded_by = _load_topic_graph(home_root)
     if not topics_map:
         return [], []
 
-    superseded_by = _build_superseded_by(topics_map)
+    matchers = _compile_token_matchers(tokens)
     query_norm = _norm(strip_recalled_memory(query)) if query else ""
     raw_scores: dict[str, float] = {}
     for slug, info in topics_map.items():
         aliases_text = " ".join(info["aliases"])
         header_norm = _norm(f"{slug} {info['title']} {aliases_text}")
-        body_norm = _norm(info["body"])
-        header_hits = [t for t in tokens if t in header_norm]
-        body_hits = [t for t in tokens if t in body_norm]
+        body_norm = _norm(f"{info['summary']}\n{info['body']}")
+        header_hits = _matched_tokens(matchers, header_norm)
+        body_hits = _matched_tokens(matchers, body_norm)
         exact_aliases = [a for a in info["aliases"] if _alias_in_query(a, query_norm)]
         if not body_hits and not header_hits and not exact_aliases:
             continue
@@ -632,8 +912,9 @@ def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tu
                 if slug in raw_scores:
                     continue
                 aliases_text = " ".join(info["aliases"])
+                summary_prefix = "" if info["summary"] in info["body"][:600] else f"{info['summary']} "
                 candidates = [
-                    f"{slug} {info['title']} {aliases_text} {info['body'][:600]}",
+                    f"{slug} {info['title']} {aliases_text} {summary_prefix}{info['body'][:600]}",
                     f"{slug} {info['title']}",
                     *info["aliases"],
                 ]
@@ -681,6 +962,11 @@ def _recall_topics(home_root: Path, tokens: list[str], *, query: str = "") -> tu
     return lines, expansion_tokens
 
 
+def _fts_or_expr(query_tokens: list[str]) -> str:
+    cleaned = [str(t).strip() for t in query_tokens if str(t).strip()]
+    return " OR ".join('"' + t.replace('"', '""') + '"' for t in cleaned)
+
+
 def _recall_episodes(
     db_path: Path,
     query: str,
@@ -696,37 +982,60 @@ def _recall_episodes(
     if not db_path.is_file():
         return []
     exp_tokens = [t for t in (expansion_tokens or []) if t and t not in set(tokens)]
+    excluded_ids: set[int] = set()
+    candidates_by_id: dict[int, dict[str, Any]] = {}
+    fuzzy_pool: list[dict[str, Any]] = []
+    search_sql = (
+        "SELECT e.id, e.timestamp, e.user_text, e.assistant_text, e.tool_summary, "
+        "bm25(episodes_fts, 2.0, 1.5, 1.0) AS score "
+        "FROM episodes_fts "
+        "JOIN episodes e ON e.id = episodes_fts.rowid "
+        "WHERE episodes_fts MATCH ? "
+        "ORDER BY score ASC, e.timestamp DESC "
+        "LIMIT ?"
+    )
+    search_limit = max(max_items * 6, 18)
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    # Open a single strictly read-only connection (zero RW handles, zero DDL, no unused snippet building).
     try:
-        store = episodes.EpisodeStore(db_path)
-        excluded_ids: set[int] = set()
-        if session_id:
-            eff_excl = exclude_recent if active_turns is None else min(exclude_recent, max(0, int(active_turns)))
-            if eff_excl > 0:
-                excluded_ids = {int(r["id"]) for r in store.recent(limit=eff_excl, session_id=session_id)}
-        search_limit = max(max_items * 6, 18)
-        candidates_by_id: dict[int, dict[str, Any]] = {
-            int(r["id"]): r
-            for r in store.search(query, limit=search_limit, match_any=True, query_tokens=tokens)
-        }
-        if exp_tokens:
-            exp_rows = store.search(
-                " ".join(exp_tokens),
-                limit=search_limit,
-                match_any=True,
-                query_tokens=exp_tokens,
-            )
-            for row in exp_rows:
-                candidates_by_id.setdefault(int(row["id"]), row)
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            if session_id:
+                eff_excl = exclude_recent if active_turns is None else min(exclude_recent, max(0, int(active_turns)))
+                if eff_excl > 0:
+                    excl_rows = conn.execute(
+                        "SELECT id FROM episodes WHERE (session_id = ? OR session_id LIKE ?) "
+                        "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                        (str(session_id), f"{session_id}%", eff_excl),
+                    ).fetchall()
+                    excluded_ids = {int(r["id"]) for r in excl_rows}
+            direct_expr = _fts_or_expr(tokens)
+            if direct_expr:
+                for row in conn.execute(search_sql, (direct_expr, search_limit)).fetchall():
+                    candidates_by_id[int(row["id"])] = dict(row)
+            if exp_tokens:
+                exp_expr = _fts_or_expr(exp_tokens)
+                if exp_expr:
+                    for row in conn.execute(search_sql, (exp_expr, search_limit)).fetchall():
+                        candidates_by_id.setdefault(int(row["id"]), dict(row))
+            if len(candidates_by_id) < max_items + len(excluded_ids):
+                rows = conn.execute(
+                    "SELECT id, timestamp, user_text, assistant_text, tool_summary "
+                    "FROM episodes ORDER BY timestamp DESC, id DESC LIMIT 40"
+                ).fetchall()
+                fuzzy_pool = [dict(r) for r in rows]
     except Exception:  # noqa: BLE001  (recall must never break a live turn)
         return []
 
+    direct_matchers = _compile_token_matchers(tokens)
+    exp_matchers = _compile_token_matchers(exp_tokens) if exp_tokens else []
     ranked: list[tuple[int, float, dict[str, Any]]] = []
     for rid, row in candidates_by_id.items():
         if rid in excluded_ids:
             continue
         haystack = _norm(f"{row.get('user_text', '')}\n{row.get('assistant_text', '')}\n{row.get('tool_summary', '')}")
-        direct_hits = [t for t in tokens if t in haystack]
-        exp_hits = [t for t in exp_tokens if t in haystack] if exp_tokens else []
+        direct_hits = _matched_tokens(direct_matchers, haystack)
+        exp_hits = _matched_tokens(exp_matchers, haystack) if exp_matchers else []
 
         direct_qual = bool(direct_hits)
         if direct_qual:
@@ -767,10 +1076,20 @@ def _recall_episodes(
         q_grams = _char_ngrams(strip_recalled_memory(query))
         if len(q_grams) >= 2:
             seen_ids = set(excluded_ids) | {int(r["id"]) for r in kept_rows}
-            try:
-                recent_rows = store.recent(limit=40)
-            except Exception:  # noqa: BLE001
-                recent_rows = []
+            recent_rows = fuzzy_pool
+            if not recent_rows:
+                try:
+                    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                        conn.row_factory = sqlite3.Row
+                        recent_rows = [
+                            dict(r)
+                            for r in conn.execute(
+                                "SELECT id, timestamp, user_text, assistant_text, tool_summary "
+                                "FROM episodes ORDER BY timestamp DESC, id DESC LIMIT 40"
+                            ).fetchall()
+                        ]
+                except Exception:  # noqa: BLE001
+                    recent_rows = []
             fuzzy: list[tuple[float, dict[str, Any]]] = []
             for row in recent_rows:
                 rid = int(row["id"])
@@ -787,7 +1106,8 @@ def _recall_episodes(
         return []
     lines: list[str] = []
     for row in kept_rows:
-        date_tag = str(row.get("iso_time") or "")[:10] or "past"
+        ts_val = row.get("timestamp")
+        date_tag = episodes._format_ts(float(ts_val))[:10] if ts_val is not None else "past"
         u_snip = _clip_line(row.get("user_text") or "", 140)
         a_snip = _clip_line(row.get("assistant_text") or "", 160)
         parts: list[str] = []
@@ -795,8 +1115,6 @@ def _recall_episodes(
             parts.append(f"U: {u_snip}")
         if a_snip:
             parts.append(f"A: {a_snip}")
-        if not parts and row.get("snippet"):
-            parts.append(_clip_line(row["snippet"], 180))
         lines.append(f"- [ep#{row['id']} {date_tag}] " + " | ".join(parts))
     return lines
 
