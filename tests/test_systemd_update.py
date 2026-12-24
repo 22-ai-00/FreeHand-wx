@@ -1,0 +1,628 @@
+"""Unit tests for Linux systemd-safe `ray update` and `uv-receipt.toml` extras preservation."""
+from __future__ import annotations
+
+import argparse
+import builtins
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from freehand import cli
+from freehand.gateway import service as gw_service
+from freehand.runtime import auth
+
+
+def _write_cgroup(proc_root: Path, pid: int | str, content: str) -> None:
+    d = proc_root / str(pid)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "cgroup").write_text(content, encoding="utf-8")
+
+
+def _show_output(
+    *,
+    load_state: str = "loaded",
+    active_state: str = "active",
+    sub_state: str = "running",
+    main_pid: int = 1000,
+    env: str = "",
+) -> str:
+    return (
+        f"LoadState={load_state}\n"
+        f"ActiveState={active_state}\n"
+        f"SubState={sub_state}\n"
+        "UnitFileState=enabled\n"
+        f"MainPID={main_pid}\n"
+        "KillMode=control-group\n"
+        "Restart=on-failure\n"
+        f"Environment={env}\n"
+    )
+
+
+def _block_tomllib(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_import = builtins.__import__
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A002
+        if name == "tomllib":
+            raise ImportError("simulated Python 3.10 without tomllib")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+
+def test_detect_active_systemd_services_both_default_units_and_scopes(tmp_path, isolated_home):
+    proc_root = tmp_path / "proc"
+    asst_home = tmp_path / "ray-fh"
+    gw_cg = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/freehand-gateway.service\n"
+    _write_cgroup(proc_root, "self", gw_cg)
+
+    env_str = f"FREEHAND_HOME={isolated_home} FREEHAND_ASSISTANT_HOME={asst_home}"
+
+    def fake_runner(cmd, env=None):
+        is_user = "--user" in cmd
+        unit = cmd[3] if is_user else cmd[2]
+        if is_user and unit == "freehand-gateway.service":
+            return 0, _show_output(active_state="active", main_pid=101, env=env_str), ""
+        if is_user and unit == "freehand-daemon.service":
+            return 0, _show_output(active_state="activating", sub_state="auto-restart", main_pid=102, env=env_str), ""
+        if (not is_user) and unit == "freehand-gateway.service":
+            return 0, _show_output(active_state="active", main_pid=201, env=env_str), ""
+        return 0, "LoadState=not-found\n", ""
+
+    found = gw_service.detect_active_systemd_services(
+        runner=fake_runner,
+        proc_root=proc_root,
+        platform="linux",
+        unit_dirs={"user": [], "system": []},
+    )
+    assert [(s["unit"], s["scope"], s["active_state"], s["in_same_cgroup"]) for s in found] == [
+        ("freehand-gateway.service", "user", "active", True),
+        ("freehand-daemon.service", "user", "activating", False),
+        ("freehand-gateway.service", "system", "active", False),
+    ]
+
+
+def test_detect_active_systemd_services_custom_pid_scan_and_rejections(tmp_path, isolated_home):
+    proc_root = tmp_path / "proc"
+    asst_home = tmp_path / "ray-fh"
+    _write_cgroup(proc_root, "self", "0::/user.slice/user-1000.slice/session-1.scope\n")
+    _write_cgroup(proc_root, 5555, "0::/user.slice/user-1000.slice/user@1000.service/app.slice/my-ray.service\n")
+
+    user_units = tmp_path / "user-units"
+    user_units.mkdir()
+    for name, body in (
+        ("extra-ray.service", f"[Service]\nEnvironment=FREEHAND_HOME={isolated_home}\n"),
+        ("other-home-ray.service", "[Service]\nEnvironment=FREEHAND_HOME=/tmp/other-home\n"),
+        ("xray.service", "[Service]\nExecStart=/usr/bin/xray\n"),
+        ("inactive-ray.service", f"[Service]\nEnvironment=FREEHAND_HOME={isolated_home}\n"),
+        ("freehand-update-123.service", f"[Service]\nEnvironment=FREEHAND_HOME={isolated_home}\n"),
+        ("freehand-daemon-restart-456.service", f"[Service]\nEnvironment=FREEHAND_HOME={isolated_home}\n"),
+    ):
+        (user_units / name).write_text(body, encoding="utf-8")
+
+    env_str = f"FREEHAND_HOME={isolated_home} FREEHAND_ASSISTANT_HOME={asst_home}"
+    queried: list[str] = []
+
+    def fake_runner(cmd, env=None):
+        is_user = "--user" in cmd
+        unit = cmd[3] if is_user else cmd[2]
+        queried.append(unit)
+        if not is_user:
+            return 0, "LoadState=not-found\n", ""
+        if unit == "my-ray.service":
+            return 0, _show_output(active_state="active", main_pid=5555, env=env_str), ""
+        if unit == "extra-ray.service":
+            return 0, _show_output(active_state="reloading", main_pid=6666, env=env_str), ""
+        if unit == "other-home-ray.service":
+            return 0, _show_output(active_state="active", main_pid=7777, env="FREEHAND_HOME=/tmp/other-home"), ""
+        if unit == "xray.service":
+            return 0, _show_output(active_state="active", main_pid=8888, env="PATH=/usr/bin"), ""
+        if unit == "inactive-ray.service":
+            return 0, _show_output(active_state="inactive", main_pid=0, env=env_str), ""
+        return 0, "LoadState=not-found\n", ""
+
+    found = gw_service.detect_active_systemd_services(
+        daemon_pid=5555,
+        runner=fake_runner,
+        proc_root=proc_root,
+        platform="linux",
+        unit_dirs={"user": [user_units], "system": []},
+    )
+    assert [(s["unit"], s["scope"], s["active_state"]) for s in found] == [
+        ("my-ray.service", "user", "active"),
+        ("extra-ray.service", "user", "reloading"),
+    ]
+    assert "freehand-update-123.service" not in queried
+    assert "freehand-daemon-restart-456.service" not in queried
+
+    # Unrelated parent unit (e.g. sshd.service) must be rejected even if daemon_pid sits in its cgroup.
+    _write_cgroup(proc_root, 9999, "0::/system.slice/sshd.service\n")
+    found_sshd = gw_service.detect_active_systemd_services(
+        daemon_pid=9999,
+        runner=lambda cmd, env=None: (
+            (0, _show_output(active_state="active", main_pid=100, env="PATH=/usr/bin"), "")
+            if "sshd.service" in cmd
+            else (0, "LoadState=not-found\n", "")
+        ),
+        proc_root=proc_root,
+        platform="linux",
+        unit_dirs={"user": [], "system": []},
+    )
+    assert found_sshd == []
+
+
+def test_detect_active_systemd_services_skips_non_linux():
+    called = []
+    assert gw_service.detect_active_systemd_services(
+        runner=lambda cmd, env=None: (called.append(cmd) or (0, "", "")),
+        platform="macos",
+    ) == []
+    assert gw_service.detect_active_systemd_services(
+        runner=lambda cmd, env=None: (called.append(cmd) or (0, "", "")),
+        platform="windows",
+    ) == []
+    assert called == []
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+@pytest.mark.parametrize(
+    ("receipt_text", "expected"),
+    [
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], directory = "/home/u/ray" }]\n',
+            ["uv", "tool", "install", "--force", "--reinstall", "/home/u/ray[all]"],
+        ),
+        (
+            '[tool]\nrequirements = [\n'
+            '  # trailing slash and multiple extras\n'
+            '  { name = "freehand-ai", extras = ["feishu", "channels"], directory = "/home/u/ray/" },\n'
+            ']\n',
+            ["uv", "tool", "install", "--force", "--reinstall", "/home/u/ray[feishu,channels]"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", directory = "/home/u/ray" }]\n',
+            ["uv", "tool", "install", "--force", "--reinstall", "/home/u/ray"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], editable = "/home/u/ray/" }]\n',
+            ["uv", "tool", "install", "--force", "--reinstall", "--editable", "/home/u/ray[all]"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", directory = "/home/u/ray", editable = true }]\n',
+            ["uv", "tool", "install", "--force", "--reinstall", "--editable", "/home/u/ray"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], '
+            'git = "https://github.com/22-ai-00/ray.git" }]\n',
+            ["uv", "tool", "install", "--force", "--reinstall",
+             "freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], '
+            'git = "git+https://github.com/22-ai-00/ray.git" }]\n',
+            ["uv", "tool", "install", "--force", "--reinstall",
+             "freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], '
+            'git = "git+git+https://github.com/22-ai-00/ray.git" }]\n',
+            ["uv", "tool", "install", "--force", "--reinstall",
+             "freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["feishu"], '
+            'url = "git+https://github.com/22-ai-00/ray.git#main" }]\n',
+            ["uv", "tool", "install", "--force", "--reinstall",
+             "freehand-ai[feishu] @ git+https://github.com/22-ai-00/ray.git#main"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", git = "https://github.com/22-ai-00/ray.git" }]\n',
+            ["uv", "tool", "install", "--force", "--reinstall", "git+https://github.com/22-ai-00/ray.git"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"] }]\n',
+            ["uv", "tool", "upgrade", "freehand-ai"],
+        ),
+        (
+            '[tool]\nrequirements = [{ name = "freehand-ai" }]\n',
+            ["uv", "tool", "upgrade", "freehand-ai"],
+        ),
+        (
+            '[[tool.requirements]]\nname = "freehand_ai"\nextras = ["all"]\ndirectory = \'/opt/my#ray\'\n',
+            ["uv", "tool", "install", "--force", "--reinstall", "/opt/my#ray[all]"],
+        ),
+        (
+            "[tool\nmalformed = [{\n",
+            ["uv", "tool", "upgrade", "freehand-ai"],
+        ),
+        (
+            "",
+            ["uv", "tool", "upgrade", "freehand-ai"],
+        ),
+    ],
+)
+def test_update_command_parses_uv_receipt_and_preserves_extras(
+    tmp_path,
+    monkeypatch,
+    use_fallback,
+    receipt_text,
+    expected,
+):
+    if use_fallback:
+        _block_tomllib(monkeypatch)
+    pkg = tmp_path / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
+    pkg.parent.mkdir(parents=True)
+    (tmp_path / "uv-receipt.toml").write_text(receipt_text, encoding="utf-8")
+    assert cli.update_command(tmp_path, pkg) == expected
+
+
+def test_update_command_pipx_pip_and_source_checkout(tmp_path):
+    import freehand
+
+    pkg = tmp_path / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
+    pkg.parent.mkdir(parents=True)
+    assert cli.update_command(tmp_path, pkg) == [
+        sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", cli.SOURCE,
+    ]
+    (tmp_path / "pipx_metadata.json").write_text("{}", encoding="utf-8")
+    assert cli.update_command(tmp_path, pkg) == ["pipx", "upgrade", "freehand-ai"]
+    assert cli.update_command(tmp_path, Path(freehand.__file__)) is None
+
+
+def test_run_systemd_safe_update_same_cgroup_detached_and_env(tmp_path, monkeypatch, isolated_home):
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    fake_uv = local_bin / "uv"
+    fake_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    venv_prefix = tmp_path / "tool-venv"
+    venv_bin = venv_prefix / "bin"
+    venv_bin.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(venv_prefix))
+    monkeypatch.setattr(sys, "executable", str(venv_bin / "python"))
+
+    cmds: list[list[str]] = []
+
+    def fake_runner(cmd, env=None):
+        cmds.append(cmd)
+        return 0, "Running as unit: freehand-update.service\n", ""
+
+    env = {
+        "HOME": str(fake_home),
+        "PATH": f"{venv_bin}:{local_bin}:/usr/bin:/bin",
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        "FREEHAND_HOME": str(isolated_home),
+        "FREEHAND_ASSISTANT_HOME": str(tmp_path / "ray-fh"),
+        "OPENAI_API_KEY": "sk-secret-should-not-leak",
+        "HTTPS_PROXY": "http://127.0.0.1:7890",
+    }
+    res = gw_service.run_systemd_safe_update(
+        [
+            {"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": True},
+            {"unit": "freehand-daemon.service", "scope": "user", "in_same_cgroup": False},
+        ],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        runner=fake_runner,
+        env=env,
+    )
+    assert res["detached"] is True
+    assert res["waited"] is False
+    assert res["delay_s"] == 3.0
+    assert res["units"] == ["freehand-gateway.service", "freehand-daemon.service"]
+    assert res["transient_unit"].startswith("freehand-update-")
+    assert res["transient_unit"].endswith(".service")
+    assert "journalctl --user -u " in res["journal_cmd"]
+
+    cmd = cmds[0]
+    assert cmd[:3] == ["systemd-run", "--user", "--collect"]
+    assert "--wait" not in cmd
+    setenvs = [arg for arg in cmd if arg.startswith("--setenv=")]
+    joined_env = "\n".join(setenvs)
+    assert "FREEHAND_HOME=" in joined_env
+    assert "FREEHAND_ASSISTANT_HOME=" in joined_env
+    assert "XDG_RUNTIME_DIR=/run/user/1000" in joined_env
+    assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" in joined_env
+    assert "OPENAI_API_KEY" not in joined_env
+    assert "HTTPS_PROXY" not in joined_env
+    path_arg = next(arg for arg in setenvs if arg.startswith("--setenv=PATH="))
+    assert str(venv_bin) not in path_arg
+    assert str(local_bin) not in path_arg  # tmp_path is filtered as ephemeral by build_service_path
+
+    # Non-ephemeral installer bin dir is preserved in PATH while tool venv bin dir is stripped.
+    non_eph_env = gw_service._build_systemd_update_env(
+        "user",
+        {**env, "PATH": f"{venv_bin}:/opt/fake-user/.local/bin:/usr/bin:/bin"},
+        "/opt/fake-user/.local/bin/uv",
+    )
+    assert "/opt/fake-user/.local/bin" in non_eph_env["PATH"].split(os.pathsep)
+    assert str(venv_bin) not in non_eph_env["PATH"].split(os.pathsep)
+
+    sep = cmd.index("--")
+    assert cmd[sep + 1:sep + 3] == ["/bin/sh", "-c"]
+    script = cmd[sep + 3]
+    assert str(fake_uv) in script
+    assert str(venv_bin / "python") not in script
+    assert script.startswith("sleep 3.000\n")
+    assert script.index(" stop ") < script.index(str(fake_uv)) < script.index(" start ") < script.index("is-active")
+
+    # Explicit delay=0.0 overrides default 3.0s delay inside same cgroup.
+    res_zero = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": True}],
+        ["uv", "tool", "upgrade", "freehand-ai"],
+        delay_s=0.0,
+        runner=fake_runner,
+        env=env,
+    )
+    assert res_zero["delay_s"] == 0.0
+    sep2 = cmds[-1].index("--")
+    assert not cmds[-1][sep2 + 3].startswith("sleep ")
+
+
+def test_run_systemd_safe_update_outside_cgroup_and_system_scope(tmp_path):
+    cmds: list[list[str]] = []
+
+    def fake_runner(cmd, env=None):
+        cmds.append(cmd)
+        return 0, "ok", ""
+
+    res_user = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "upgrade", "freehand-ai"],
+        runner=fake_runner,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": "/run/user/1000"},
+    )
+    assert res_user["waited"] is True
+    assert res_user["detached"] is False
+    assert res_user["delay_s"] == 0.0
+    assert "--wait" in cmds[0]
+
+    res_no_wait = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+        ["uv", "tool", "upgrade", "freehand-ai"],
+        wait=False,
+        runner=fake_runner,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+    )
+    assert res_no_wait["detached"] is True
+    assert "--wait" not in cmds[1]
+
+    res_sys = gw_service.run_systemd_safe_update(
+        [{"unit": "freehand-gateway.service", "scope": "system", "in_same_cgroup": False}],
+        ["pipx", "upgrade", "freehand-ai"],
+        runner=fake_runner,
+        env={
+            "HOME": "/root",
+            "PATH": "/usr/bin:/bin",
+            "XDG_RUNTIME_DIR": "/run/user/0",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/0/bus",
+        },
+    )
+    assert "--user" not in cmds[2]
+    assert "--wait" in cmds[2]
+    assert not any(arg.startswith("--setenv=XDG_RUNTIME_DIR=") for arg in cmds[2])
+    assert not any(arg.startswith("--setenv=DBUS_SESSION_BUS_ADDRESS=") for arg in cmds[2])
+    assert res_sys["journal_cmd"].startswith("journalctl -u ")
+
+
+def test_run_systemd_safe_update_guards_mixed_scopes_and_missing_binaries(monkeypatch):
+    with pytest.raises(RuntimeError, match="multiple systemd scopes") as exc_info:
+        gw_service.run_systemd_safe_update(
+            [
+                {"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": True},
+                {"unit": "freehand-daemon.service", "scope": "system", "in_same_cgroup": False},
+            ],
+            ["uv", "tool", "upgrade", "freehand-ai"],
+            runner=lambda cmd, env=None: (_ for _ in ()).throw(AssertionError("must not execute")),
+        )
+    msg = str(exc_info.value)
+    assert "freehand-gateway.service" in msg and "freehand-daemon.service" in msg
+    assert "systemctl --user stop" in msg and "systemctl stop" in msg
+
+    monkeypatch.setattr(
+        gw_service,
+        "_resolve_linux_binary",
+        lambda name, env, runner=None: "/usr/bin/systemctl" if name == "systemctl" else None,
+    )
+    with pytest.raises(RuntimeError, match="KillMode=control-group"):
+        gw_service.run_systemd_safe_update(
+            [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": True}],
+            ["uv", "tool", "upgrade", "freehand-ai"],
+        )
+
+    monkeypatch.setattr(
+        gw_service,
+        "_resolve_linux_binary",
+        lambda name, env, runner=None: f"/usr/bin/{name}",
+    )
+    monkeypatch.setattr(gw_service, "_resolve_installer_binary", lambda name, env, runner=None: None)
+    with pytest.raises(RuntimeError, match="Refusing to stop active services"):
+        gw_service.run_systemd_safe_update(
+            [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+            ["definitely-missing-uv", "tool", "upgrade", "freehand-ai"],
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX /bin/sh atomic script test")
+def test_systemd_update_script_atomic_order_and_failure_recovery(tmp_path):
+    log_file = tmp_path / "events.log"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+
+    fake_ctl = tmp_path / "systemctl"
+    fake_ctl.write_text(
+        "#!/bin/sh\n"
+        f'LOG="{log_file}"\n'
+        f'STATE="{state_dir}"\n'
+        'if [ "$1" = "--user" ]; then shift; fi\n'
+        'action="$1"; shift\n'
+        'echo "ctl:$action:$*" >> "$LOG"\n'
+        'if [ "$action" = "stop" ] && [ -f "$STATE/fail_stop" ]; then exit 5; fi\n'
+        'if [ "$action" = "start" ] && [ -f "$STATE/fail_start" ]; then exit 6; fi\n'
+        'if [ "$action" = "is-active" ]; then\n'
+        '  if [ -f "$STATE/never_active" ]; then exit 3; fi\n'
+        '  unit="$2"\n'
+        '  cnt_file="$STATE/cnt_$unit"\n'
+        '  cnt=0\n'
+        '  [ -f "$cnt_file" ] && cnt=$(cat "$cnt_file")\n'
+        '  cnt=$((cnt + 1))\n'
+        '  echo "$cnt" > "$cnt_file"\n'
+        '  if [ "$cnt" -lt 2 ]; then exit 3; fi\n'
+        '  exit 0\n'
+        'fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    fake_ctl.chmod(0o755)
+
+    fake_uv = tmp_path / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        f'echo "uv:$*" >> "{log_file}"\n'
+        f'if [ -f "{state_dir}/fail_uv" ]; then exit 42; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+
+    units = ["freehand-gateway.service", "freehand-daemon.service"]
+    script = gw_service._build_systemd_update_script(
+        ctl=str(fake_ctl),
+        scope="user",
+        units=units,
+        upgrade_cmd=[str(fake_uv), "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        delay_s=0.0,
+        health_timeout_s=2,
+    )
+
+    # 1. Success path: stop -> uv -> start -> is-active (passes on retry #2) -> exit 0
+    proc_ok = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=15, check=False)
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    lines_ok = log_file.read_text(encoding="utf-8").splitlines()
+    assert lines_ok[0] == "ctl:stop:freehand-gateway.service freehand-daemon.service"
+    assert lines_ok[1] == "uv:tool install --force --reinstall /repo[all]"
+    assert lines_ok[2] == "ctl:start:freehand-gateway.service freehand-daemon.service"
+    assert any(line.startswith("ctl:is-active:--quiet freehand-gateway.service") for line in lines_ok[3:])
+    assert any(line.startswith("ctl:is-active:--quiet freehand-daemon.service") for line in lines_ok[3:])
+
+    # 2. Upgrade failure: start MUST still run; exit code preserves upgrade failure (42)
+    log_file.unlink()
+    for p in state_dir.iterdir():
+        p.unlink()
+    (state_dir / "fail_uv").write_text("1", encoding="utf-8")
+    proc_fail_uv = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=15, check=False)
+    assert proc_fail_uv.returncode == 42
+    lines_fail = log_file.read_text(encoding="utf-8").splitlines()
+    assert lines_fail[0] == "ctl:stop:freehand-gateway.service freehand-daemon.service"
+    assert lines_fail[1].startswith("uv:")
+    assert lines_fail[2] == "ctl:start:freehand-gateway.service freehand-daemon.service"
+
+    # 3. Health check timeout: unit never becomes active -> exit 1
+    log_file.unlink()
+    for p in state_dir.iterdir():
+        p.unlink()
+    (state_dir / "never_active").write_text("1", encoding="utf-8")
+    proc_timeout = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=15, check=False)
+    assert proc_timeout.returncode == 1
+
+    # 4. Stop failure: uv skipped, start MUST still run to recover -> exit 5
+    log_file.unlink()
+    for p in state_dir.iterdir():
+        p.unlink()
+    (state_dir / "fail_stop").write_text("1", encoding="utf-8")
+    proc_fail_stop = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=15, check=False)
+    assert proc_fail_stop.returncode == 5
+    lines_stop = log_file.read_text(encoding="utf-8").splitlines()
+    assert lines_stop[0].startswith("ctl:stop:")
+    assert not any(line.startswith("uv:") for line in lines_stop)
+    assert lines_stop[1] == "ctl:start:freehand-gateway.service freehand-daemon.service"
+
+
+def test_cli_update_systemd_flags_and_dispatch(tmp_path, monkeypatch, capsys):
+    import freehand
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["update", "--help"])
+    assert exc_info.value.code == 0
+    help_out = capsys.readouterr().out
+    assert "--delay" in help_out and "--no-wait" in help_out
+
+    assert cli.cmd_update(argparse.Namespace(delay=-1.0, no_wait=False)) == 2
+    assert "Invalid --delay" in capsys.readouterr().err
+    assert cli.cmd_update(argparse.Namespace(delay=float("nan"), no_wait=False)) == 2
+    capsys.readouterr()
+
+    root = tmp_path / "tool"
+    pkg = root / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
+    pkg.parent.mkdir(parents=True)
+    (root / "uv-receipt.toml").write_text(
+        '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], directory = "/repo" }]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(freehand, "__file__", str(pkg))
+    monkeypatch.setattr(sys, "prefix", str(root))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        gw_service,
+        "detect_active_systemd_services",
+        lambda **kwargs: [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": True}],
+    )
+    seen: list[dict] = []
+
+    def fake_safe_update(services, cmd, **kwargs):
+        seen.append({"services": services, "cmd": cmd, **kwargs})
+        return {
+            "managed_by": "systemd",
+            "scope": "user",
+            "units": ["freehand-gateway.service"],
+            "in_same_cgroup": True,
+            "detached": True,
+            "waited": False,
+            "scheduled": True,
+            "transient_unit": "freehand-update-xyz.service",
+            "delay_s": 3.0 if kwargs["delay_s"] is None else kwargs["delay_s"],
+            "upgrade_cmd": cmd,
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "journal_cmd": "journalctl --user -u freehand-update-xyz.service",
+        }
+
+    monkeypatch.setattr(gw_service, "run_systemd_safe_update", fake_safe_update)
+    assert cli.main(["update"]) == 0
+    out = capsys.readouterr().out
+    assert "freehand-update-xyz.service" in out
+    assert "delay:   3.0s" in out
+    assert "freehand-gateway.service" in out
+    assert "journalctl --user -u freehand-update-xyz.service" in out
+    assert seen[-1]["cmd"] == ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"]
+
+    # Linux with NO active systemd services falls back to direct subprocess.call.
+    monkeypatch.setattr(gw_service, "detect_active_systemd_services", lambda **kwargs: [])
+    called: list[list[str]] = []
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(cli.subprocess, "call", lambda cmd: (called.append(cmd) or 0))
+    assert cli.main(["update"]) == 0
+    assert called == [["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"]]
+    capsys.readouterr()
+
+    # Windows quotes arguments containing spaces (e.g. git spec with extras) while preserving cmd_update(None).
+    from importlib import metadata
+
+    (root / "uv-receipt.toml").write_text(
+        '[tool]\nrequirements = [{ name = "freehand-ai", extras = ["all"], '
+        'git = "https://github.com/22-ai-00/ray.git" }]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(metadata, "distribution", lambda name: SimpleNamespace(read_text=lambda path: None))
+    assert cli.cmd_update(None) == 0
+    win_out = capsys.readouterr().out
+    assert "'freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git'" in win_out
+    assert auth.home() is not None
