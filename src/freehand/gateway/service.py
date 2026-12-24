@@ -59,6 +59,15 @@ _EXTERNAL_ENV_ONLY_VARS: dict[str, tuple[str, ...]] = {
     "dingtalk": ("DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET"),
     "email": ("EMAIL_IMAP_HOST", "EMAIL_SMTP_HOST", "EMAIL_ADDRESS", "EMAIL_PASSWORD"),
 }
+# Exceed each adapter's own connect/readiness timeout so healthy slow handshakes are not aborted early.
+_CHANNEL_HEALTH_DEFAULT_TIMEOUTS: dict[str, int] = {
+    "feishu": 30,
+    "telegram": 20,
+    "discord": 30,
+    "slack": 45,
+    "dingtalk": 45,
+    "email": 40,
+}
 _ACTIVE_SYSTEMD_STATES: frozenset[str] = frozenset({"active", "activating", "reloading"})
 _TRANSIENT_FREEHAND_UNIT_PREFIXES: tuple[str, ...] = (
     "freehand-update-",
@@ -2718,7 +2727,7 @@ def run_systemd_safe_update(
     effective_channel_timeout_s = (
         int(channel_health_timeout_s)
         if channel_health_timeout_s is not None
-        else (40 if "email" in expected_channels else 20)
+        else max((_CHANNEL_HEALTH_DEFAULT_TIMEOUTS.get(p, 30) for p in expected_channels), default=20)
     )
     channel_check_cmd: list[str] | None = None
     if expected_channels:

@@ -1379,18 +1379,19 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
     assert "sec_unit_file_never_expose" not in " ".join(cmds[-1])
     assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
 
-    # 7. Email channel automatically widens default health timeout to 40s (covering 30s IMAP connect timeout).
-    email_ch = tmp_path / "email-channels.json"
-    email_ch.write_text(json.dumps({"adapters": {"email": {"enabled": True}}}), encoding="utf-8")
-    res_email = gw_service.run_systemd_safe_update(
-        [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
-        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
-        channels_path=email_ch,
-        runner=fake_runner,
-        env=base_env,
-    )
-    assert res_email["verified_channels"] == ["email"]
-    assert " 40 email" in cmds[-1][cmds[-1].index("--") + 3]
+    # 7. Default health timeouts exceed each adapter's own readiness/connect timeout (email 40s, feishu 30s, etc.).
+    for plat, exp_timeout in (("email", 40), ("feishu", 30), ("dingtalk", 45), ("slack", 45), ("discord", 30)):
+        plat_ch = tmp_path / f"{plat}-channels.json"
+        plat_ch.write_text(json.dumps({"adapters": {plat: {"enabled": True}}}), encoding="utf-8")
+        res_plat = gw_service.run_systemd_safe_update(
+            [{"unit": "freehand-gateway.service", "scope": "user", "in_same_cgroup": False}],
+            ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+            channels_path=plat_ch,
+            runner=fake_runner,
+            env=base_env,
+        )
+        assert res_plat["verified_channels"] == [plat]
+        assert f" {exp_timeout} {plat}" in cmds[-1][cmds[-1].index("--") + 3]
 
     # 8. Missing both non-venv python and non-venv ray fails closed before stopping services.
     mp_no_checker = pytest.MonkeyPatch()
