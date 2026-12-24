@@ -29,7 +29,9 @@ def _show_output(
     sub_state: str = "running",
     main_pid: int = 1000,
     env: str = "",
+    exec_start: str = "",
 ) -> str:
+    extra = f"ExecStart={exec_start}\n" if exec_start else ""
     return (
         f"LoadState={load_state}\n"
         f"ActiveState={active_state}\n"
@@ -39,6 +41,7 @@ def _show_output(
         "KillMode=control-group\n"
         "Restart=on-failure\n"
         f"Environment={env}\n"
+        f"{extra}"
     )
 
 
@@ -1151,15 +1154,77 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
     if gw_service._is_venv_prefix(Path(sys.prefix)):
         assert str(Path(sys.prefix) / "bin") not in gw_script
 
-    res_daemon = gw_service.run_systemd_safe_update(
+    # Default freehand-daemon.service (starts gateway unless --no-gateway) MUST verify channels.
+    res_daemon_default = gw_service.run_systemd_safe_update(
         [{"unit": "freehand-daemon.service", "scope": "user", "in_same_cgroup": False}],
         ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
         channels_path=ch_path,
         runner=fake_runner,
         env=base_env,
     )
-    assert res_daemon["verified_channels"] == []
-    assert "channel_rc=0" not in cmds[-1][cmds[-1].index("--") + 3]
+    assert res_daemon_default["verified_channels"] == ["feishu"]
+    assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
+
+    res_daemon_exec = gw_service.run_systemd_safe_update(
+        [{
+            "unit": "freehand-daemon.service",
+            "scope": "user",
+            "in_same_cgroup": False,
+            "exec_start": "/usr/local/bin/ray daemon run",
+        }],
+        ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+        channels_path=ch_path,
+        runner=fake_runner,
+        env=base_env,
+    )
+    assert res_daemon_exec["verified_channels"] == ["feishu"]
+    assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
+
+    # Non-gateway units (--no-gateway, gateway=False, web --daemon without --gateway/--persistent) skip checks.
+    for non_gw_svc in (
+        {"unit": "freehand-daemon.service", "scope": "user", "in_same_cgroup": False, "gateway": False},
+        {
+            "unit": "freehand-daemon.service",
+            "scope": "user",
+            "in_same_cgroup": False,
+            "exec_start": "/usr/local/bin/ray daemon run --no-gateway",
+        },
+        {
+            "unit": "freehand-daemon.service",
+            "scope": "user",
+            "in_same_cgroup": False,
+            "exec_start": "/usr/local/bin/ray web --daemon",
+        },
+    ):
+        res_skip = gw_service.run_systemd_safe_update(
+            [non_gw_svc],
+            ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+            channels_path=ch_path,
+            runner=fake_runner,
+            env=base_env,
+        )
+        assert res_skip["verified_channels"] == []
+        assert "channel_rc=0" not in cmds[-1][cmds[-1].index("--") + 3]
+
+    # Gateway-enabled web --persistent and web --daemon --gateway units DO verify channels.
+    for web_gw_exec in (
+        "/usr/local/bin/ray web --persistent",
+        "/usr/local/bin/ray web --daemon --gateway",
+    ):
+        res_web_gw = gw_service.run_systemd_safe_update(
+            [{
+                "unit": "freehand-daemon.service",
+                "scope": "user",
+                "in_same_cgroup": False,
+                "exec_start": web_gw_exec,
+            }],
+            ["uv", "tool", "install", "--force", "--reinstall", "/repo[all]"],
+            channels_path=ch_path,
+            runner=fake_runner,
+            env=base_env,
+        )
+        assert res_web_gw["verified_channels"] == ["feishu"]
+        assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
 
     empty_ch = tmp_path / "empty-channels.json"
     empty_ch.write_text(json.dumps({"adapters": {"local": {"enabled": True}}}), encoding="utf-8")
@@ -1405,6 +1470,93 @@ def test_systemd_update_post_restart_channel_health_verification(tmp_path):
     assert res_unit_direct["verified_channels"] == ["feishu"]
     assert "sec_unit_file_never_expose" not in " ".join(cmds[-1])
     assert "channel_rc=0" in cmds[-1][cmds[-1].index("--") + 3]
+
+    # 6b. detect_active_systemd_services parses systemd ExecStart= for daemon run vs --no-gateway
+    #     and does not leak raw ExecStart onto the service record.
+    exec_gw = (
+        "{ path=/opt/ray/bin/python ; argv[]=/opt/ray/bin/python -c "
+        "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+        "import runpy; mod = sys.argv.pop(1); runpy.run_module(mod, run_name='__main__', alter_sys=True) "
+        "freehand daemon run ; ignore_errors=no ; pid=123 }"
+    )
+    exec_nogw = (
+        "{ path=/opt/ray/bin/python ; argv[]=/opt/ray/bin/python -c "
+        "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+        "import runpy; mod = sys.argv.pop(1); runpy.run_module(mod, run_name='__main__', alter_sys=True) "
+        "freehand daemon run --no-gateway ; ignore_errors=no ; pid=124 }"
+    )
+    show_daemon_gw = _show_output(
+        active_state="active",
+        main_pid=501,
+        env=f"FREEHAND_HOME={fh_home} FREEHAND_ASSISTANT_HOME={asst_home}",
+        exec_start=exec_gw,
+    )
+    show_daemon_nogw = _show_output(
+        active_state="active",
+        main_pid=502,
+        env=f"FREEHAND_HOME={fh_home} FREEHAND_ASSISTANT_HOME={asst_home}",
+        exec_start=exec_nogw,
+    )
+    mp_exec = pytest.MonkeyPatch()
+    try:
+        mp_exec.setenv("FREEHAND_HOME", str(fh_home))
+        mp_exec.setenv("FREEHAND_ASSISTANT_HOME", str(asst_home))
+        found_gw = gw_service.detect_active_systemd_services(
+            runner=lambda cmd, env=None: (
+                (0, show_daemon_gw, "")
+                if ("--user" in cmd and cmd[3] == "freehand-daemon.service")
+                else (0, "LoadState=not-found\n", "")
+            ),
+            proc_root=proc_root,
+            platform="linux",
+            unit_dirs={"user": [], "system": []},
+        )
+        found_nogw = gw_service.detect_active_systemd_services(
+            runner=lambda cmd, env=None: (
+                (0, show_daemon_nogw, "")
+                if ("--user" in cmd and cmd[3] == "freehand-daemon.service")
+                else (0, "LoadState=not-found\n", "")
+            ),
+            proc_root=proc_root,
+            platform="linux",
+            unit_dirs={"user": [], "system": []},
+        )
+    finally:
+        mp_exec.undo()
+    assert len(found_gw) == 1
+    assert found_gw[0]["gateway"] is True
+    assert found_gw[0]["enabled_channels"] == ["feishu"]
+    assert "exec_start" not in found_gw[0]
+    assert len(found_nogw) == 1
+    assert found_nogw[0]["gateway"] is False
+    assert found_nogw[0]["enabled_channels"] == []
+    assert "exec_start" not in found_nogw[0]
+
+    # 6c. Disabled gateway with expected channels MUST fail closed (never exit 0).
+    srv_dis, url_dis, _st_dis = _run_status_server([{"enabled": False, "adapters": []}])
+    try:
+        (fh_home / "web.json").write_text(
+            json.dumps({"url": url_dis, "token": fake_tok, "gateway": False}),
+            encoding="utf-8",
+        )
+        cmd_dis_explicit = gw_service._build_channel_health_cmd(sys_py, fh_home, ["telegram"], timeout_s=3)
+        proc_dis_explicit = subprocess.run(cmd_dis_explicit, capture_output=True, text=True, check=False)
+        assert proc_dis_explicit.returncode == 1
+        assert "gateway is disabled" in proc_dis_explicit.stderr
+        assert fake_tok not in proc_dis_explicit.stderr and fake_tok not in proc_dis_explicit.stdout
+
+        (fh_home / "web.json").write_text(
+            json.dumps({"url": url_dis, "token": fake_tok}),
+            encoding="utf-8",
+        )
+        cmd_dis_wait = gw_service._build_channel_health_cmd(sys_py, fh_home, ["telegram"], timeout_s=1)
+        proc_dis_wait = subprocess.run(cmd_dis_wait, capture_output=True, text=True, check=False)
+        assert proc_dis_wait.returncode == 1
+        assert "gateway disabled" in proc_dis_wait.stderr
+        assert fake_tok not in proc_dis_wait.stderr and fake_tok not in proc_dis_wait.stdout
+    finally:
+        srv_dis.shutdown()
+        srv_dis.server_close()
 
     # 7. Default health timeouts exceed each adapter's own readiness/connect sequence.
     for plat, exp_timeout in (("email", 65), ("feishu", 30), ("dingtalk", 45), ("slack", 65), ("discord", 30)):

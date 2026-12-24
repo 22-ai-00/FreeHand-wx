@@ -164,6 +164,7 @@ _SYSTEMD_SHOW_PROPS: tuple[str, ...] = (
     "User",
     "Environment",
     "EnvironmentFiles",
+    "ExecStart",
 )
 _SYSTEMD_ENV_FILE_MAX_BYTES = 64 * 1024
 _SYSTEMD_ENV_FILE_LINE_RE = re.compile(r"^(.*?)\s+\(ignore_errors=(yes|no)\)\s*$")
@@ -268,9 +269,17 @@ _SYSTEMD_CHANNEL_HEALTH_SCRIPT = (
     "                    last_detail = 'gateway status error (' + type(exc).__name__ + ')'\n"
     "                    gw = None\n"
     "                if isinstance(gw, dict):\n"
-    "                    if gw.get('enabled') is False and st.get('gateway') is False:\n"
-    "                        raise SystemExit(0)\n"
-    "                    if gw.get('enabled') is not True:\n"
+    "                    if gw.get('enabled') is False:\n"
+    "                        if not expected:\n"
+    "                            raise SystemExit(0)\n"
+    "                        if st.get('gateway') is False:\n"
+    "                            sys.stderr.write(\n"
+    "                                'Channel health check failed: gateway is disabled while '\n"
+    "                                'expected channels (' + ', '.join(expected) + ') are configured.\\n'\n"
+    "                            )\n"
+    "                            raise SystemExit(1)\n"
+    "                        last_detail = 'gateway disabled while waiting for ' + ', '.join(expected)\n"
+    "                    elif gw.get('enabled') is not True:\n"
     "                        last_detail = 'gateway not enabled yet'\n"
     "                    else:\n"
     "                        adapters = gw.get('adapters') if isinstance(gw.get('adapters'), list) else []\n"
@@ -1860,8 +1869,9 @@ def detect_active_systemd_services(
             if verdict != "match":
                 continue
 
+        has_gateway = not _exec_start_disables_gateway(props.get("ExecStart", ""))
         unit_channels: list[str] = []
-        if _units_involve_gateway([unit_name]):
+        if has_gateway:
             unit_env, _indet = _collect_systemd_unit_env(props)
             merged_env = {**sub_env, **unit_env}
             # Store only non-secret channel names on the service record.
@@ -1879,6 +1889,7 @@ def detect_active_systemd_services(
             "restart_policy": props.get("Restart", ""),
             "fragment_path": props.get("FragmentPath", ""),
             "user": props.get("User", ""),
+            "gateway": has_gateway,
             "enabled_channels": unit_channels,
             "in_same_cgroup": is_same_systemd_cgroup(
                 unit_name,
@@ -2366,11 +2377,90 @@ def enabled_external_channels(
     return sorted(enabled)
 
 
-def _units_involve_gateway(units: Sequence[str]) -> bool:
-    normalized = [_normalize_systemd_unit_name(str(u))[1] for u in units if str(u or "").strip()]
-    if not normalized:
+_VALUE_TAKING_TOP_FLAGS: frozenset[str] = frozenset({
+    "--model",
+    "--provider",
+    "--api-base",
+    "--api-key-env",
+    "--lang",
+    "--effort",
+    "--resume",
+    "-r",
+    "--attach",
+})
+_EXEC_START_END_RE = re.compile(r"\s;\s(?:ignore_errors|flags|start_time|stop_time|pid|code|status)=")
+
+
+def _extract_exec_start_tokens(exec_start: str) -> list[str]:
+    text = str(exec_start or "").strip()
+    if not text:
+        return []
+    if "argv[]=" in text:
+        after = text.split("argv[]=", 1)[1]
+        match = _EXEC_START_END_RE.search(after)
+        text = after[: match.start()].strip() if match else after.rstrip(" }").strip()
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    if len(tokens) >= 3 and Path(tokens[0]).name.lower() in ("sh", "bash", "dash", "zsh") and tokens[1] == "-c":
+        try:
+            tokens = shlex.split(tokens[2])
+        except ValueError:
+            tokens = tokens[2].split()
+    return tokens
+
+
+def _exec_start_disables_gateway(exec_start: str) -> bool:
+    tokens = _extract_exec_start_tokens(exec_start)
+    if not tokens:
         return False
-    return any(unit != "freehand-daemon.service" for unit in normalized)
+    cli_args: list[str] | None = None
+    for idx, tok in enumerate(tokens):
+        name = Path(tok).name.lower().removesuffix(".exe")
+        if name in _RAY_CLI_NAMES and idx + 1 < len(tokens) and tokens[idx + 1].lower() in ("daemon", "gateway", "web"):
+            cli_args = tokens[idx + 1 :]
+            break
+    if cli_args is None:
+        for idx in range(len(tokens) - 1, -1, -1):
+            if Path(tokens[idx]).name.lower().removesuffix(".exe") in _RAY_CLI_NAMES:
+                cli_args = tokens[idx + 1 :]
+                break
+    if cli_args is None:
+        cli_args = tokens[1:]
+    sub_cmd = ""
+    sub_args: list[str] = []
+    pos = 0
+    while pos < len(cli_args):
+        arg = cli_args[pos]
+        if arg in _VALUE_TAKING_TOP_FLAGS:
+            pos += 2
+            continue
+        if arg.startswith("-"):
+            pos += 1
+            continue
+        if arg in ("daemon", "gateway", "web"):
+            sub_cmd = arg
+            sub_args = cli_args[pos + 1 :]
+            break
+        pos += 1
+    if sub_cmd == "daemon":
+        return "--no-gateway" in sub_args
+    if sub_cmd == "gateway":
+        return False
+    if sub_cmd == "web":
+        return not ("--gateway" in sub_args or "--persistent" in sub_args)
+    return "--no-gateway" in cli_args
+
+
+def _service_has_gateway(svc: Mapping[str, Any]) -> bool:
+    gw_flag = svc.get("gateway")
+    if isinstance(gw_flag, bool):
+        return gw_flag
+    exec_start = str(svc.get("exec_start") or "").strip()
+    if exec_start:
+        return not _exec_start_disables_gateway(exec_start)
+    return True
 
 
 def _is_venv_prefix(prefix: Path) -> bool:
@@ -2690,11 +2780,10 @@ def run_systemd_safe_update(
     if system_owner is not None and system_owner[3]:
         safe_setenv["HOME"] = system_owner[3]
     expected_set: set[str] = set()
-    if verify_channels and _units_involve_gateway(units):
+    gateway_services = [svc for svc in services if _service_has_gateway(svc)]
+    if verify_channels and gateway_services:
         expected_set.update(enabled_external_channels(channels_path=channels_path, env=sub_env))
-        for svc in services:
-            if not _units_involve_gateway([str(svc.get("unit") or "")]):
-                continue
+        for svc in gateway_services:
             raw_ch = svc.get("enabled_channels")
             if isinstance(raw_ch, (list, tuple, set)):
                 for item in raw_ch:
