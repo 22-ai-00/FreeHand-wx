@@ -756,7 +756,15 @@ def _clean_feishu_quoted_text(text: str, *, max_chars: int = 2000) -> str:
 def _flatten_feishu_body_json(obj: Any) -> str:
     if isinstance(obj, dict):
         parts: list[str] = []
-        for key in ("text", "title", "content", "summary"):
+        # Feishu `post` wraps title/content inside a locale key; pick the first non-empty locale.
+        for locale in ("zh_cn", "en_us", "ja_jp"):
+            val = obj.get(locale)
+            if isinstance(val, dict):
+                nested = _flatten_feishu_body_json(val)
+                if nested:
+                    parts.append(nested)
+                    break
+        for key in ("header", "title", "subtitle", "text", "content", "summary", "body"):
             val = obj.get(key)
             if isinstance(val, str) and val.strip():
                 parts.append(val.strip())
@@ -778,16 +786,22 @@ def _flatten_feishu_body_json(obj: Any) -> str:
     return str(obj).strip() if obj else ""
 
 
-def _extract_merge_forward_items(raw_resp: Any) -> str:
-    """Extract sub-messages from a raw im.v1.message.get response for merge_forward."""
+def _extract_merge_forward_items(raw_resp: Any, *, force_forwarded: bool = False) -> str:
+    """Extract text from a raw im.v1.message.get response (merge_forward or single fallback)."""
     if not isinstance(raw_resp, dict):
         return ""
     data = raw_resp.get("data") if isinstance(raw_resp.get("data"), dict) else raw_resp
     items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(items, list) or not items:
         return ""
-    sub_items = items[1:] if len(items) > 1 else items
-    rendered: list[str] = []
+    first_type = (
+        str(items[0].get("msg_type") or items[0].get("message_type") or "").lower()
+        if isinstance(items[0], dict)
+        else ""
+    )
+    is_forwarded = force_forwarded or len(items) > 1 or first_type == "merge_forward"
+    sub_items = items[1:] if is_forwarded and len(items) > 1 else items
+    extracted: list[str] = []
     for item in sub_items:
         if not isinstance(item, dict):
             continue
@@ -804,9 +818,12 @@ def _extract_merge_forward_items(raw_resp: Any) -> str:
         if not text and mtype:
             text = f"[{mtype}]"
         if text and text != "Merged and Forwarded Message":
-            rendered.append(f"- {text}")
-    if not rendered:
+            extracted.append(text)
+    if not extracted:
         return ""
+    if not is_forwarded:
+        return extracted[0]
+    rendered = [f"- {t}" for t in extracted]
     return "<forwarded_messages>\n" + "\n".join(rendered) + "\n</forwarded_messages>"
 
 
@@ -1344,7 +1361,7 @@ class FeishuAdapter(PlatformAdapter):
             if callable(fetch_msg):
                 try:
                     raw_resp = await asyncio.wait_for(fetch_msg(reply_to), timeout=5.0)
-                    expanded = _extract_merge_forward_items(raw_resp)
+                    expanded = _extract_merge_forward_items(raw_resp, force_forwarded=is_merge_forward)
                     if expanded:
                         q_text = expanded
                 except Exception:  # noqa: BLE001
@@ -1400,9 +1417,10 @@ class FeishuAdapter(PlatformAdapter):
         raw_dict = getattr(sdk_msg, "raw", None)
         raw_map = raw_dict if isinstance(raw_dict, dict) else {}
         reply_to = _extract_reply_to_id(sdk_msg, raw_map)
+        raw_resources = list(getattr(sdk_msg, "resources", None) or ())
 
         channel = self._channel
-        if reply_to and not text.startswith("/") and channel is not None:
+        if reply_to and (text or raw_resources) and not text.startswith("/") and channel is not None:
             q_text = await self._resolve_quoted_text(channel, reply_to)
             if q_text:
                 if "\n" in q_text:
@@ -1412,7 +1430,7 @@ class FeishuAdapter(PlatformAdapter):
                 text = f"{prefix}\n\n{text}" if text else prefix
 
         attachments: list[Attachment] = []
-        for res in getattr(sdk_msg, "resources", None) or ():
+        for res in raw_resources:
             att = await self._download_sdk_resource(message_id, res)
             if att is not None:
                 attachments.append(att)

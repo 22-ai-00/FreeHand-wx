@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 from freehand.gateway.adapters.feishu import (
@@ -8,15 +9,17 @@ from freehand.gateway.adapters.feishu import (
     _clean_feishu_quoted_text,
     _extract_merge_forward_items,
     _extract_reply_to_id,
+    _flatten_feishu_body_json,
 )
 
 
-def _make_adapter(channel):
+def _make_adapter(channel, *, home_root=None):
     adapter = FeishuAdapter(
         {
             "app_id": "cli_test",
             "app_secret": "sec_test",
-        }
+        },
+        home_root=home_root,
     )
     adapter._channel = channel
     received = []
@@ -151,3 +154,138 @@ def test_extract_merge_forward_items_strips_card_noise():
     out = _extract_merge_forward_items(raw)
     assert "战报标题" in out
     assert "请升级至最新版本客户端" not in out
+
+
+def test_on_sdk_message_single_message_fallback_without_forwarded_wrapper():
+    class FakeChannel:
+        async def fetch_quoted_context(self, mid: str):
+            assert mid == "om_single_1"
+            return SimpleNamespace(text="", content_type="text")
+
+        async def fetch_message(self, mid: str):
+            assert mid == "om_single_1"
+            return {
+                "code": 0,
+                "data": {
+                    "items": [
+                        {"msg_type": "text", "body": {"content": '{"text": "单条原始消息正文"}'}},
+                    ]
+                },
+            }
+
+    adapter, received = _make_adapter(FakeChannel())
+    sdk_msg = SimpleNamespace(
+        id="om_child_single",
+        chat_id="oc_chat",
+        chat_type="p2p",
+        sender_id="ou_user",
+        sender_type="user",
+        body_text="回复一下",
+        reply=SimpleNamespace(message_id="om_single_1"),
+        raw={},
+        resources=[],
+    )
+    asyncio.run(adapter._on_sdk_message(sdk_msg))
+
+    assert len(received) == 1
+    assert received[0].text == "[Quoted]: 单条原始消息正文\n\n回复一下"
+    assert "<forwarded_messages>" not in received[0].text
+    assert "- 单条原始消息正文" not in received[0].text
+
+
+def test_flatten_and_extract_post_and_card_v2_containers():
+    post_payload = {
+        "zh_cn": {
+            "title": "发布说明",
+            "content": [
+                [
+                    {"tag": "text", "text": "已完成"},
+                    {"tag": "a", "text": "回归验证", "href": "https://example.com"},
+                ]
+            ],
+        },
+        "en_us": {
+            "title": "Release Notes",
+            "content": [[{"tag": "text", "text": "Completed"}]],
+        },
+    }
+    post_flat = _flatten_feishu_body_json(post_payload)
+    assert "发布说明" in post_flat
+    assert "已完成" in post_flat
+    assert "回归验证" in post_flat
+    assert "Release Notes" not in post_flat
+
+    post_resp = {
+        "data": {"items": [{"msg_type": "post", "body": {"content": json.dumps(post_payload)}}]}
+    }
+    post_out = _extract_merge_forward_items(post_resp)
+    assert "发布说明" in post_out
+    assert "已完成" in post_out
+    assert "[post]" not in post_out
+    assert "<forwarded_messages>" not in post_out
+
+    card_payload = {
+        "schema": "2.0",
+        "header": {
+            "title": {"tag": "plain_text", "content": "Card 2.0 标题"},
+            "subtitle": {"tag": "plain_text", "content": "副标题信息"},
+        },
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": "正文核心指标"},
+                {"tag": "markdown", "content": "请升级至最新版本客户端，以查看内容"},
+            ]
+        },
+    }
+    card_resp = {
+        "data": {"items": [{"msg_type": "interactive", "body": {"content": json.dumps(card_payload)}}]}
+    }
+    card_out = _extract_merge_forward_items(card_resp)
+    assert card_out.index("Card 2.0 标题") < card_out.index("正文核心指标")
+    assert "副标题信息" in card_out
+    assert "请升级至最新版本客户端" not in card_out
+    assert "[interactive]" not in card_out
+    assert "<forwarded_messages>" not in card_out
+
+
+def test_on_sdk_message_empty_event_skips_quote_but_resource_keeps_quote(tmp_path):
+    called: list[str] = []
+
+    class FakeChannel:
+        async def fetch_quoted_context(self, mid: str):
+            called.append(mid)
+            return SimpleNamespace(text="被引用上下文", content_type="text")
+
+    adapter, received = _make_adapter(FakeChannel(), home_root=tmp_path)
+    empty_msg = SimpleNamespace(
+        id="om_empty",
+        chat_id="oc_chat",
+        chat_type="p2p",
+        sender_id="ou_user",
+        sender_type="user",
+        body_text="",
+        reply=SimpleNamespace(message_id="om_parent_empty"),
+        raw={},
+        resources=[],
+    )
+    asyncio.run(adapter._on_sdk_message(empty_msg))
+    assert called == []
+    assert received == []
+
+    img_msg = SimpleNamespace(
+        id="om_img",
+        chat_id="oc_chat",
+        chat_type="p2p",
+        sender_id="ou_user",
+        sender_type="user",
+        body_text="",
+        reply=SimpleNamespace(message_id="om_parent_img"),
+        raw={},
+        resources=[SimpleNamespace(file_key="img_v3_001", type="image", file_name="chart.png")],
+    )
+    asyncio.run(adapter._on_sdk_message(img_msg))
+    assert called == ["om_parent_img"]
+    assert len(received) == 1
+    assert received[0].text == "[Quoted]: 被引用上下文"
+    assert len(received[0].attachments) == 1
+    assert received[0].attachments[0].url == "img_v3_001"
