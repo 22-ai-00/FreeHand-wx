@@ -1487,6 +1487,7 @@ def cmd_memory(args: argparse.Namespace) -> int:
     if action == "stats":
         ep_stats = episodes.readonly_stats(db_path)
         git_info = asst_home.git_status_summary()
+        startup_ctx = asst_home.context_budget_status()
         sid = assistant_home.get_canonical_session_id()
         epoch = rolling.readonly_epoch_state(sess.sessions_dir() / sid) if sid else rolling.readonly_epoch_state(
             asst_home.root / "_none"
@@ -1497,6 +1498,7 @@ def cmd_memory(args: argparse.Namespace) -> int:
             "episodes": ep_stats,
             "git": git_info,
             "epoch": epoch,
+            "startup_context": startup_ctx,
         }
         if as_json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -1510,6 +1512,16 @@ def cmd_memory(args: argparse.Namespace) -> int:
             print(f"Git snapshots: {git_info['commits']} commit(s) @ {git_info['head_short'] or '(empty)'}")
         else:
             print("Git snapshots: not initialized")
+        ctx_parts = []
+        for fname, info in startup_ctx["files"].items():
+            if not info["exists"]:
+                continue
+            tag = " [CLIPPED]" if info["clipped"] else (" [NEAR]" if info["near_limit"] else "")
+            ctx_parts.append(f"{fname} {info['chars']}/{info['limit']}{tag}")
+        if ctx_parts:
+            print("Startup context: " + ", ".join(ctx_parts))
+        if startup_ctx["any_clipped"]:
+            print("Warning: startup context clipped — compact overflowing files and offload details to topics/.")
         return 0
 
     if action == "history":

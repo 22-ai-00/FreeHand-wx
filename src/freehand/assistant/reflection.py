@@ -275,7 +275,20 @@ def build_reflection_prompt(
     ideas_cli = assistant_home.ideas_cli_command()
     today = ctx["date"]
     journal_file = home.journal_dir / f"{today}.md"
+    budget = home.context_budget_status()
+    max_f = budget["limits"]["max_file_chars"]
+    max_m = budget["limits"]["max_memory_chars"]
+    clipped_summary = ", ".join(
+        f"`{name}` ({budget['files'][name]['chars']}/{budget['files'][name]['limit']})"
+        for name in budget["clipped_files"]
+    )
     if eff_lang == "zh":
+        overflow_alert = (
+            f"\n- **启动上下文超限告警**：{clipped_summary} 已超出启动预算并被截断，"
+            "本次复盘优先精简超限文件，将详细内容下沉到 `topics/<slug>.md`。"
+            if clipped_summary
+            else ""
+        )
         common_footer = (
             "可通过 bash 调用的工具：\n"
             f"- 记录灵感：`{ideas_cli} add \"<标题>\" --body \"<详情>\" --tags tag1,tag2 --priority 3 "
@@ -285,7 +298,10 @@ def build_reflection_prompt(
             "约束：\n"
             "- 仅写入精炼且真正持久的事实（`- YYYY-MM-DD: 事实`）。\n"
             "- 避免重复写入 MEMORY.md 或 USER.md 中已有的事实。\n"
+            f"- 保持启动文件在字符预算内（SELF/USER/MAP ≤ {max_f}，MEMORY ≤ {max_m}），"
+            "长细节下沉到 `topics/<slug>.md`。\n"
             "- 不要修改助手家目录之外的无关文件。"
+            f"{overflow_alert}"
         )
         if tier == "light":
             return (
@@ -349,6 +365,12 @@ def build_reflection_prompt(
             f"{common_footer}\n"
         )
 
+    overflow_alert_en = (
+        f"\n- **Startup context overflow alert**: {clipped_summary} exceed startup char budgets and are being "
+        "clipped — prioritize compacting them and offloading deep details to `topics/<slug>.md`."
+        if clipped_summary
+        else ""
+    )
     common_footer = (
         "Tools available via bash:\n"
         f"- Record an idea: `{ideas_cli} add \"<title>\" --body \"<details>\" --tags tag1,tag2 --priority 3 "
@@ -358,7 +380,10 @@ def build_reflection_prompt(
         "Constraints:\n"
         "- Only write concise, genuinely durable facts (`- YYYY-MM-DD: fact`).\n"
         "- Avoid duplicating facts already present in MEMORY.md or USER.md.\n"
+        f"- Keep startup files within char budgets (SELF/USER/MAP <= {max_f}, MEMORY <= {max_m}); "
+        "offload deep details to `topics/<slug>.md`.\n"
         "- Do not modify unrelated files outside your assistant home."
+        f"{overflow_alert_en}"
     )
 
     if tier == "light":
