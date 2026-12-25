@@ -354,13 +354,15 @@ def test_watchdog_and_sub_bridge_windows_guards(monkeypatch):
     assert "--flag" in argv and "--acp" in argv and "--stdio" in argv
 
 
-# ---- 6. install.ps1 structure, UTF-8 BOM, bilingual UX & README Quick Install -------------------------------------- #
+# ---- 6. install.ps1 pure ASCII (no BOM), irm | iex, bilingual UX & README Quick Install --------------------------- #
 
 
-def test_install_ps1_bom_parameters_bilingual_and_syntax():
+def test_install_ps1_ascii_no_bom_parameters_bilingual_and_iex_syntax():
     raw = INSTALL_PS1.read_bytes()
-    assert raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must have UTF-8 BOM for PowerShell 5.1"
-    text = raw.decode("utf-8-sig")
+    assert not raw.startswith(b"\xef\xbb\xbf"), (
+        "install.ps1 must not have a UTF-8 BOM because `irm ... | iex` fails on [CmdletBinding()]/param()"
+    )
+    text = raw.decode("ascii")
     for token in (
         "[switch]$All",
         "[switch]$Feishu",
@@ -387,21 +389,86 @@ def test_install_ps1_bom_parameters_bilingual_and_syntax():
     ):
         assert token in text, f"install.ps1 missing {token!r}"
 
-    pwsh = shutil.which("pwsh")
-    if pwsh:
-        chk = (
-            "$errs = $null; $toks = $null; "
-            "[System.Management.Automation.Language.Parser]::ParseFile($env:P, [ref]$toks, [ref]$errs) | Out-Null; "
-            "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }"
-        )
+    shells: list[str] = []
+    seen_shells: set[str] = set()
+    for candidate in (shutil.which("pwsh"), shutil.which("powershell")):
+        if not candidate:
+            continue
+        norm = os.path.normcase(os.path.realpath(candidate))
+        if norm not in seen_shells:
+            seen_shells.add(norm)
+            shells.append(candidate)
+
+    ps_check = r"""
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+$errs = $null; $toks = $null
+[System.Management.Automation.Language.Parser]::ParseFile($env:P, [ref]$toks, [ref]$errs) | Out-Null
+if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }
+
+$bytes = [System.IO.File]::ReadAllBytes($env:P)
+$latin1 = [System.Text.Encoding]::GetEncoding('ISO-8859-1').GetString($bytes)
+$utf8 = [System.Text.Encoding]::UTF8.GetString($bytes)
+foreach ($src in @($latin1, $utf8)) {
+    $e = $null; $t = $null
+    [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$t, [ref]$e) | Out-Null
+    if ($e.Count -gt 0) { $e | ForEach-Object { Write-Error $_.Message }; exit 1 }
+}
+
+$env:CI = '1'
+$env:RAY_LANG = 'zh'
+$env:FREEHAND_INSTALL_SPEC = ''
+$env:RAY_VERSION = ''
+$env:UV_TOOL_BIN_DIR = ''
+$env:Path = 'C:\Existing'
+$global:LASTEXITCODE = 0
+$script:uvSeen = @()
+function git {}
+function uv {
+    if (($args -join ' ') -eq 'tool dir --bin') { return 'C:/Ray Test Bin' }
+    if (($args -join ' ') -eq 'tool update-shell') { return }
+    $script:uvSeen += ($args -join ' ')
+}
+
+$ErrorActionPreference = 'Continue'
+$latin1 | Invoke-Expression
+if ($ErrorActionPreference -ne 'Continue') {
+    throw "iex leaked ErrorActionPreference: $ErrorActionPreference"
+}
+$expectedUv = 'tool install --force --python >=3.11 freehand-ai[all] @ git+https://github.com/22-ai-00/ray.git'
+if (($script:uvSeen -join ';') -ne $expectedUv) {
+    throw "Unexpected uv args from iex: $($script:uvSeen -join ';')"
+}
+if ($env:Path -ne 'C:\Ray Test Bin;C:\Existing') {
+    throw "Unexpected PATH after iex: $env:Path"
+}
+
+Write-Host '---DRYRUN---'
+& ([scriptblock]::Create($latin1)) -Version v0.2.21 -Upgrade -DryRun
+Write-Host '---HELP-ZH---'
+$env:RAY_LANG = 'zh'
+& ([scriptblock]::Create($latin1)) -Help
+Write-Host '---HELP-EN---'
+$env:RAY_LANG = 'en'
+& ([scriptblock]::Create($latin1)) -Help
+"""
+
+    for shell in shells:
         res = subprocess.run(
-            [pwsh, "-NoProfile", "-NonInteractive", "-Command", chk],
+            [shell, "-NoProfile", "-NonInteractive", "-Command", ps_check],
             env={**os.environ, "P": str(INSTALL_PS1), "POWERSHELL_TELEMETRY_OPTOUT": "1"},
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
-        assert res.returncode == 0, res.stderr
+        assert res.returncode == 0, f"{shell} failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        assert "Ray（文鳐）已安装到 C:\\Ray Test Bin。" in res.stdout, res.stdout
+        assert "宿主机能力检测：" in res.stdout, res.stdout
+        assert "快速开始（Ray / 文鳐" in res.stdout, res.stdout
+        assert "--reinstall --upgrade" in res.stdout and "v0.2.21" in res.stdout, res.stdout
+        assert "用法：install.ps1 [选项]" in res.stdout, res.stdout
+        assert "Usage: install.ps1 [options]" in res.stdout, res.stdout
 
 
 def test_readme_quick_install_copy_blocks_and_v026_metadata():

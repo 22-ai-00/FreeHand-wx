@@ -29,9 +29,9 @@ curl -fsSL https://github.com/22-ai-00/ray/releases/latest/download/install.sh |
 curl -fsSL https://github.com/22-ai-00/ray/releases/latest/download/install.sh | sh -s -- --upgrade
 ```
 
-Install or upgrade natively on Windows (PowerShell 5.1+ / 7+, UTF-8 BOM, requires Git for Windows for agent
-commands, auto-installs `uv` unless `-NoAutoUv`, bilingual `zh`/`en` defaulting to `zh` unless Windows UI
-culture starts with `en`, preserves `~/.ray-fh` on `-Upgrade`):
+Install or upgrade natively on Windows (PowerShell 5.1+ / 7+, pure ASCII without BOM for `irm | iex` and local
+runs, requires Git for Windows for agent commands, auto-installs `uv` unless `-NoAutoUv`, bilingual `zh`/`en`
+defaulting to `zh` unless Windows UI culture starts with `en`, preserves `~/.ray-fh` on `-Upgrade`):
 
 ```powershell
 irm https://github.com/22-ai-00/ray/releases/latest/download/install.ps1 | iex
