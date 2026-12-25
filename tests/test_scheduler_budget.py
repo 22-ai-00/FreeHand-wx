@@ -771,3 +771,106 @@ def test_schedule_legacy_db_migration_upgrades_living_idle_explore_once(tmp_path
     assert mgr2.get_schedule("sched-idle1111")["handback"] == "always"
     mgr2.install_living_presets(enable=False)
     assert mgr2.get_schedule("sched-idle1111")["handback"] == "always"
+
+
+def test_scheduler_and_budget_reconcile_stale_running_on_startup(tmp_path):
+    """Stale 'running' schedule_runs and autonomous_runs left from a prior daemon restart are reconciled cleanly."""
+    import sqlite3
+    import time
+
+    from freehand.assistant import budget as budget_mod
+    from freehand.assistant import scheduler as scheduler_mod
+    from freehand.assistant import workers as workers_mod
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    sched_db = home_dir / "schedules.sqlite"
+    bud_db = home_dir / "budget.sqlite"
+    work_db = home_dir / "workers.sqlite"
+
+    bud = budget_mod.BudgetTracker(bud_db)
+    sched = scheduler_mod.SchedulerManager(hub=None, db_path=sched_db, budget=bud)
+    # Initialize schemas.
+    s_hist = sched.add_schedule(name="hist-job", kind="heartbeat", interval_s=600, prompt="ping")
+    s_stale = sched.add_schedule(name="stale-job", kind="heartbeat", interval_s=600, prompt="ping")
+    s_active = sched.add_schedule(name="active-job", kind="heartbeat", interval_s=600, prompt="ping")
+
+    now = time.time()
+    # Seed workers.sqlite with one interrupted worker, one completed worker, and one still-running worker.
+    wconn = sqlite3.connect(str(work_db))
+    wconn.executescript(workers_mod._SCHEMA_SQL)
+    wconn.executemany(
+        """
+        INSERT INTO workers (id, title, prompt, cwd, session_id, status, result_summary, error, created_at, finished_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            ("w-int-1", "t1", "p1", str(tmp_path), "", "interrupted", "", "Worker interrupted by daemon restart.", now - 400, now - 10),
+            ("w-done-2", "t2", "p2", str(tmp_path), "", "completed", "DONE_OK", "", now - 300, now - 20),
+            ("w-live-3", "t3", "p3", str(tmp_path), "", "running", "", "", now - 5, None),
+        ],
+    )
+    wconn.commit()
+    wconn.close()
+
+    # Acquire budget runs for each + one standalone orphaned reflection budget run.
+    b1 = bud.try_acquire(kind="heartbeat", source_id=s_hist["id"], title="hist", now_ts=now - 400)["run_id"]
+    b2 = bud.try_acquire(kind="heartbeat", source_id=s_stale["id"], title="stale", now_ts=now - 300)["run_id"]
+    b3 = bud.try_acquire(kind="heartbeat", source_id=s_active["id"], title="active", now_ts=now - 5)["run_id"]
+    b_orphan = bud.try_acquire(kind="reflection", source_id="reflect:light", title="orph", now_ts=now - 200)["run_id"]
+
+    # Stamp worker_id on b3 so budget reconcile skips active worker.
+    with sqlite3.connect(str(bud_db)) as bc:
+        bc.execute("UPDATE autonomous_runs SET worker_id = ? WHERE id = ?", ("w-live-3", b3))
+        bc.commit()
+
+    # Insert stale running schedule_runs + a newer completed run on s_hist.
+    with sqlite3.connect(str(sched_db)) as sc:
+        sc.executemany(
+            """
+            INSERT INTO schedule_runs (id, schedule_id, trigger_kind, status, worker_id, budget_run_id, started_at, finished_at)
+            VALUES (?, ?, 'heartbeat', ?, ?, ?, ?, ?)
+            """,
+            [
+                ("srun-old-int", s_hist["id"], "running", "w-int-1", b1, now - 400, None),
+                ("srun-newer-ok", s_hist["id"], "completed", "", "", now - 100, now - 90),
+                ("srun-done", s_stale["id"], "running", "w-done-2", b2, now - 300, None),
+                ("srun-live", s_active["id"], "running", "w-live-3", b3, now - 5, None),
+            ],
+        )
+        sc.execute("UPDATE schedules SET last_status = 'completed', last_run_at = ? WHERE id = ?", (now - 90, s_hist["id"]))
+        sc.execute("UPDATE schedules SET last_status = 'running' WHERE id = ?", (s_stale["id"],))
+        sc.commit()
+
+    s_stats = sched.reconcile_on_startup(workers_db_path=work_db, now_ts=now)
+    assert s_stats["reconciled"] == 2
+    assert s_stats["interrupted"] == 1
+    assert s_stats["completed"] == 1
+    assert s_stats["skipped_active"] == 1
+
+    b_stats = bud.reconcile_on_startup(workers_db_path=work_db, now_ts=now)
+    assert b_stats["reconciled"] == 1  # b_orphan only; b1/b2 already reconciled by scheduler, b3 active
+    assert b_stats["skipped_active"] == 1
+
+    # Verify DB state.
+    with sqlite3.connect(str(sched_db)) as sc:
+        sc.row_factory = sqlite3.Row
+        r_old = sc.execute("SELECT status, error, finished_at FROM schedule_runs WHERE id = 'srun-old-int'").fetchone()
+        assert r_old["status"] == "interrupted" and "restart" in r_old["error"].lower() and r_old["finished_at"] is not None
+        r_done = sc.execute("SELECT status, summary, finished_at FROM schedule_runs WHERE id = 'srun-done'").fetchone()
+        assert r_done["status"] == "completed" and r_done["summary"] == "DONE_OK"
+        r_live = sc.execute("SELECT status FROM schedule_runs WHERE id = 'srun-live'").fetchone()
+        assert r_live["status"] == "running"
+        # Newer run status on s_hist MUST NOT be clobbered by older interrupted run.
+        hist_sched = sc.execute("SELECT last_status FROM schedules WHERE id = ?", (s_hist["id"],)).fetchone()
+        assert hist_sched["last_status"] == "completed"
+        stale_sched = sc.execute("SELECT last_status FROM schedules WHERE id = ?", (s_stale["id"],)).fetchone()
+        assert stale_sched["last_status"] == "completed"
+
+    with sqlite3.connect(str(bud_db)) as bc:
+        bc.row_factory = sqlite3.Row
+        statuses = {r["id"]: r["status"] for r in bc.execute("SELECT id, status FROM autonomous_runs").fetchall()}
+        assert statuses[b1] == "interrupted"
+        assert statuses[b2] == "completed"
+        assert statuses[b3] == "running"
+        assert statuses[b_orphan] == "interrupted"

@@ -1029,6 +1029,146 @@ class SchedulerManager:
             raise ScheduleError(f"Schedule ID prefix {needle!r} is ambiguous.")
         raise ScheduleNotFoundError(f"No schedule matches {needle!r}.")
 
+    def reconcile_on_startup(
+        self,
+        *,
+        workers_db_path: Path | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, int]:
+        """Reconcile stale 'running' rows in schedule_runs left by a prior daemon restart/crash."""
+        target = self.db_path
+        if not target.is_file():
+            return {"reconciled": 0, "completed": 0, "interrupted": 0, "failed": 0, "skipped_active": 0}
+
+        worker_rows: dict[str, dict[str, Any]] = {}
+        w_db = (
+            Path(workers_db_path).expanduser()
+            if workers_db_path is not None
+            else (target.parent / "workers.sqlite")
+        )
+        if w_db.is_file():
+            with contextlib.suppress(sqlite3.Error, OSError):
+                uri = f"{w_db.resolve().as_uri()}?mode=ro"
+                with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as wconn:
+                    wconn.row_factory = sqlite3.Row
+                    for wrow in wconn.execute(
+                        "SELECT id, status, session_id, result_summary, error, finished_at FROM workers"
+                    ).fetchall():
+                        worker_rows[str(wrow["id"])] = dict(wrow)
+
+        now = time.time() if now_ts is None else float(now_ts)
+        stats = {"reconciled": 0, "completed": 0, "interrupted": 0, "failed": 0, "skipped_active": 0}
+        budget_updates: list[tuple[str, str, float, bool, int, str, str, str, float]] = []
+
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            stale = conn.execute(
+                "SELECT * FROM schedule_runs WHERE status = 'running' ORDER BY started_at ASC"
+            ).fetchall()
+            if not stale:
+                return stats
+            with conn:
+                for row in stale:
+                    run_id = str(row["id"])
+                    sched_id = str(row["schedule_id"])
+                    wid = str(row["worker_id"] or "")
+                    w_sid = str(row["session_id"] or "")
+                    budget_run_id = str(row["budget_run_id"] or "")
+                    started_at = float(row["started_at"] or now)
+
+                    wrec = worker_rows.get(wid) if wid else None
+                    if wrec is not None and str(wrec.get("status") or "") in ("queued", "running"):
+                        stats["skipped_active"] += 1
+                        continue
+
+                    if wrec is not None and str(wrec.get("status") or "") in (
+                        "completed",
+                        "failed",
+                        "canceled",
+                        "interrupted",
+                    ):
+                        new_status = str(wrec["status"])
+                        w_sid = str(wrec.get("session_id") or w_sid)
+                        summary = str(wrec.get("result_summary") or "")
+                        error = str(wrec.get("error") or "")
+                        if new_status == "interrupted" and not error:
+                            error = "Worker interrupted by daemon restart."
+                        finished_at = float(wrec["finished_at"]) if wrec.get("finished_at") is not None else now
+                    else:
+                        new_status = "interrupted"
+                        summary = str(row["summary"] or "")
+                        error = str(row["error"] or "") or "Schedule run interrupted by daemon restart."
+                        finished_at = now
+
+                    cost_usd = float(row["cost_usd"] or 0.0)
+                    cost_known = True
+                    turns = int(row["turns"] or 0)
+                    if w_sid:
+                        with contextlib.suppress(Exception):
+                            sdir = session.sessions_dir() / w_sid
+                            if sdir.is_dir():
+                                cost_usd, cost_known, turns = budget_mod.session_usage(sdir)
+
+                    conn.execute(
+                        """
+                        UPDATE schedule_runs
+                        SET status = ?,
+                            session_id = COALESCE(NULLIF(?, ''), session_id),
+                            cost_usd = ?,
+                            turns = ?,
+                            summary = ?,
+                            error = ?,
+                            finished_at = COALESCE(finished_at, ?)
+                        WHERE id = ? AND status = 'running'
+                        """,
+                        (
+                            new_status,
+                            w_sid,
+                            max(0.0, round(cost_usd, 6)),
+                            max(0, turns),
+                            _clip(summary, 1200),
+                            _clip(error, 600),
+                            finished_at,
+                            run_id,
+                        ),
+                    )
+                    newer = conn.execute(
+                        "SELECT 1 FROM schedule_runs WHERE schedule_id = ? AND started_at > ? LIMIT 1",
+                        (sched_id, started_at),
+                    ).fetchone()
+                    if newer is None:
+                        conn.execute(
+                            """
+                            UPDATE schedules
+                            SET last_run_at = COALESCE(last_run_at, ?),
+                                last_status = CASE WHEN last_status IN ('', 'running') THEN ? ELSE last_status END,
+                                last_error = CASE WHEN last_status IN ('', 'running') THEN ? ELSE last_error END,
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (finished_at, new_status, _clip(error, 600), now, sched_id),
+                        )
+                    if budget_run_id:
+                        budget_updates.append(
+                            (budget_run_id, new_status, cost_usd, cost_known, turns, wid, w_sid, error, finished_at)
+                        )
+                    stats["reconciled"] += 1
+                    stats[new_status] = stats.get(new_status, 0) + 1
+
+        for b_id, b_st, b_cost, b_known, b_turns, b_wid, b_sid, b_err, b_fin in budget_updates:
+            with contextlib.suppress(Exception):
+                self.budget.record_outcome(
+                    b_id,
+                    status=b_st,
+                    cost_usd=b_cost,
+                    cost_known=b_known,
+                    turns=b_turns,
+                    worker_id=b_wid,
+                    session_id=b_sid,
+                    error=b_err,
+                    now_ts=b_fin,
+                )
+        return stats
+
     def start(self) -> None:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
