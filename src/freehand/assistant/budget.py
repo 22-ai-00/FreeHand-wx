@@ -29,7 +29,7 @@ WIND_DOWN_RATIO = 0.85
 UNLIMITED_TOKENS = frozenset({"unlimited", "none", "off", "inf", "infinity", "∞", "no-limit", "nolimit"})
 _UNSET: Any = object()
 
-_COUNTED_STATUSES = ("running", "completed", "failed", "canceled")
+_COUNTED_STATUSES = ("running", "completed", "failed", "canceled", "interrupted")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS autonomous_runs (

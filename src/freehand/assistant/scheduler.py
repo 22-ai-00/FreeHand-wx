@@ -1062,7 +1062,7 @@ class SchedulerManager:
 
         with self._lock, contextlib.closing(self._connect()) as conn:
             stale = conn.execute(
-                "SELECT * FROM schedule_runs WHERE status = 'running' ORDER BY started_at ASC"
+                "SELECT rowid AS _rowid, * FROM schedule_runs WHERE status = 'running' ORDER BY started_at ASC, rowid ASC"
             ).fetchall()
             if not stale:
                 return stats
@@ -1131,21 +1131,27 @@ class SchedulerManager:
                             run_id,
                         ),
                     )
+                    row_rowid = int(row["_rowid"])
                     newer = conn.execute(
-                        "SELECT 1 FROM schedule_runs WHERE schedule_id = ? AND started_at > ? LIMIT 1",
-                        (sched_id, started_at),
+                        """
+                        SELECT 1 FROM schedule_runs
+                        WHERE schedule_id = ?
+                          AND (started_at > ? OR (started_at = ? AND rowid > ?))
+                        LIMIT 1
+                        """,
+                        (sched_id, started_at, started_at, row_rowid),
                     ).fetchone()
                     if newer is None:
                         conn.execute(
                             """
                             UPDATE schedules
-                            SET last_run_at = COALESCE(last_run_at, ?),
-                                last_status = CASE WHEN last_status IN ('', 'running') THEN ? ELSE last_status END,
-                                last_error = CASE WHEN last_status IN ('', 'running') THEN ? ELSE last_error END,
+                            SET last_run_at = CASE WHEN last_run_at IS NULL OR last_run_at < ? THEN ? ELSE last_run_at END,
+                                last_status = ?,
+                                last_error = ?,
                                 updated_at = ?
                             WHERE id = ?
                             """,
-                            (finished_at, new_status, _clip(error, 600), now, sched_id),
+                            (finished_at, finished_at, new_status, _clip(error, 600), now, sched_id),
                         )
                     if budget_run_id:
                         budget_updates.append(

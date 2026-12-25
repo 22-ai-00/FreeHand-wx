@@ -874,3 +874,114 @@ def test_scheduler_and_budget_reconcile_stale_running_on_startup(tmp_path):
         assert statuses[b2] == "completed"
         assert statuses[b3] == "running"
         assert statuses[b_orphan] == "interrupted"
+
+
+def test_reconcile_interrupted_usage_stays_counted_in_budget_totals(tmp_path):
+    """Interrupted runs preserve their spent turns/cost in daily totals and block over-admission."""
+    import sqlite3
+    import time
+
+    from freehand.assistant import budget as budget_mod
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    bud_db = home_dir / "budget.sqlite"
+    cfg = budget_mod.BudgetConfig(daily_max_cost_usd=1.0, daily_max_turns=10, daily_max_runs=5)
+    bud = budget_mod.BudgetTracker(bud_db, config=cfg)
+
+    now = time.time()
+    acq = bud.try_acquire(kind="heartbeat", source_id="sched-a", title="run1", now_ts=now - 120)
+    assert acq["allowed"] is True
+    run_id = acq["run_id"]
+
+    # Simulate partial spend recorded before daemon restart left row in 'running'.
+    with sqlite3.connect(str(bud_db)) as conn:
+        conn.execute(
+            "UPDATE autonomous_runs SET cost_usd = 1.0, turns = 10 WHERE id = ?",
+            (run_id,),
+        )
+        conn.commit()
+
+    stats = bud.reconcile_on_startup(now_ts=now)
+    assert stats["reconciled"] == 1
+
+    snap = budget_mod.readonly_status(bud_db, now_ts=now, config=cfg)
+    assert snap["cost_usd"] == 1.0
+    assert snap["turns"] == 10
+    assert snap["runs"] == 1
+    assert snap["tripped"] is True
+    assert snap["recent"][0]["status"] == "interrupted"
+
+    # Subsequent try_acquire must see the interrupted spend and refuse admission.
+    acq2 = bud.try_acquire(kind="heartbeat", source_id="sched-a", title="run2", now_ts=now)
+    assert acq2["allowed"] is False
+
+
+def test_reconcile_updates_schedule_metadata_when_interrupted_run_is_latest(tmp_path):
+    """Latest reconciled run updates last_status/last_run_at/last_error even after an earlier completed run."""
+    import sqlite3
+    import time
+
+    from freehand.assistant import budget as budget_mod
+    import json
+    from freehand.assistant import ideas as ideas_mod
+    from freehand.assistant import scheduler as scheduler_mod
+    from freehand.assistant import workers as workers_mod
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    sched_db = home_dir / "schedules.sqlite"
+    bud_db = home_dir / "budget.sqlite"
+    work_db = home_dir / "workers.sqlite"
+
+    bud = budget_mod.BudgetTracker(bud_db)
+    sched = scheduler_mod.SchedulerManager(hub=None, db_path=sched_db, budget=bud)
+    s_idle = sched.add_schedule(name="idle-explore", kind="heartbeat", interval_s=1800, prompt="explore")
+    ideas_mod.IdeaStore(home_dir / "ideas.sqlite").add(title="Open test idea", body="details", priority=1)
+    (home_dir / "assistant.json").write_text(json.dumps({"nudge_cooldown_factor": 2.0}), encoding="utf-8")
+
+    now = time.time()
+    prev_finished = now - 5000.0
+    int_finished = now - 30.0
+
+    wconn = sqlite3.connect(str(work_db))
+    wconn.executescript(workers_mod._SCHEMA_SQL)
+    wconn.execute(
+        """
+        INSERT INTO workers (id, title, prompt, cwd, session_id, status, result_summary, error, created_at, finished_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("w-idle-int", "idle", "explore", str(tmp_path), "", "interrupted", "", "Worker interrupted by daemon restart.", now - 120.0, int_finished),
+    )
+    wconn.commit()
+    wconn.close()
+
+    with sqlite3.connect(str(sched_db)) as sc:
+        sc.executemany(
+            """
+            INSERT INTO schedule_runs (id, schedule_id, trigger_kind, status, worker_id, budget_run_id, started_at, finished_at)
+            VALUES (?, ?, 'heartbeat', ?, ?, '', ?, ?)
+            """,
+            [
+                ("srun-prev-ok", s_idle["id"], "completed", "", now - 5100.0, prev_finished),
+                ("srun-latest-int", s_idle["id"], "running", "w-idle-int", now - 120.0, None),
+            ],
+        )
+        # Before restart, schedules table still reflected the earlier completed run.
+        sc.execute(
+            "UPDATE schedules SET last_status = 'completed', last_run_at = ?, last_error = '' WHERE id = ?",
+            (prev_finished, s_idle["id"]),
+        )
+        sc.commit()
+
+    stats = sched.reconcile_on_startup(workers_db_path=work_db, now_ts=now)
+    assert stats["reconciled"] == 1
+    assert stats["interrupted"] == 1
+
+    rec = sched.get_schedule(s_idle["id"])
+    assert rec["last_status"] == "interrupted"
+    assert abs(float(rec["last_run_at"]) - int_finished) < 1e-3
+    assert "restart" in rec["last_error"].lower()
+
+    # Cooldown (1800 * 2.0 = 3600s) is measured from int_finished (30s ago), not prev_finished (5000s ago).
+    assert scheduler_mod.check_idle_explore(home_dir, now_ts=now) == 1
