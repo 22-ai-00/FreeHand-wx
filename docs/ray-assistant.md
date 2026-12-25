@@ -139,6 +139,19 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Startup Context Head+Tail Clipping & Feishu Quote/Forward Hardening (`v0.2.23`)
+
+- **`MEMORY.md` head+tail clipping & startup budget telemetry (PR #14)**: preserves both the stable top
+  section and the newest trailing entries when `MEMORY.md` exceeds its startup character budget instead of
+  hard-truncating the tail, and emits startup context budget overflow telemetry across assistant home,
+  reflection, and CLI surfaces.
+- **Feishu quoted replies, `merge_forward` expansion & noise hardening (PR #15)**: resolves quoted replies
+  from SDK `reply` refs and nested raw `parent_id`/`root_id` with multiline preservation, expands quoted
+  `merge_forward` bundles via `fetch_message` while keeping single non-`merge_forward` fallbacks unbundled,
+  flattens Feishu `post` locale containers (`zh_cn`/`en_us`/`ja_jp`) and Card 2.0 (`header`/`body`) payloads,
+  guards empty non-attachment events from synthesizing bogus `[Quoted]: ...` turns, and strips Card 2.0
+  upgrade-fallback noise.
+
 ### Built-In Channel Dependencies & Post-Update Channel Health (`v0.2.21`)
 
 - **Default channel dependencies**: starting in `v0.2.21`, `lark-channel-sdk>=1.4.0`, `lark-oapi>=1.10.0`,
