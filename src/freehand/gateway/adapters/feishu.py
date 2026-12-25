@@ -689,6 +689,144 @@ def _resource_default_mime(res_type: str, name: str) -> str:
     }.get(res_type, "")
 
 
+
+_FEISHU_CARD_UPGRADE_NOISE = (
+    "请升级至最新版本客户端，以查看内容",
+    "Please upgrade to the latest version to view the content",
+)
+
+
+def _extract_reply_to_id(sdk_msg: Any, raw_map: dict[str, Any]) -> str | None:
+    """Extract parent/root message_id from lark_channel InboundMessage or raw event."""
+    reply_obj = getattr(sdk_msg, "reply", None)
+    candidates: list[Any] = [
+        getattr(reply_obj, "message_id", None) if reply_obj is not None else None,
+        getattr(sdk_msg, "reply_to_message_id", None),
+        raw_map.get("parent_id"),
+        raw_map.get("root_id"),
+    ]
+    nested_msg = raw_map.get("message")
+    if isinstance(nested_msg, dict):
+        candidates.append(nested_msg.get("parent_id"))
+        candidates.append(nested_msg.get("root_id"))
+    nested_evt = raw_map.get("event")
+    if isinstance(nested_evt, dict):
+        evt_msg = nested_evt.get("message")
+        if isinstance(evt_msg, dict):
+            candidates.append(evt_msg.get("parent_id"))
+            candidates.append(evt_msg.get("root_id"))
+    for val in candidates:
+        s = str(val or "").strip()
+        if s:
+            return s
+    return None
+
+
+def _strip_card_upgrade_noise(text: str) -> str:
+    """Remove Feishu Card 2.0 fallback noise when real content is already present."""
+    if not text:
+        return ""
+    lines = [ln for ln in text.splitlines() if ln.strip() not in _FEISHU_CARD_UPGRADE_NOISE]
+    cleaned = "\n".join(lines).strip()
+    return cleaned if cleaned else text.strip()
+
+
+def _clean_feishu_quoted_text(text: str, *, max_chars: int = 2000) -> str:
+    """Normalize quoted/forwarded text while preserving multiline structure."""
+    if not text:
+        return ""
+    cleaned = _strip_card_upgrade_noise(text.replace("\r\n", "\n").replace("\r", "\n"))
+    lines: list[str] = []
+    blank_run = 0
+    for raw_line in cleaned.splitlines():
+        line = raw_line.rstrip()
+        if not line.strip():
+            blank_run += 1
+            if blank_run <= 1 and lines:
+                lines.append("")
+        else:
+            blank_run = 0
+            lines.append(line)
+    result = "\n".join(lines).strip()
+    if len(result) > max_chars:
+        result = result[: max_chars - 1].rstrip() + "…"
+    return result
+
+
+def _flatten_feishu_body_json(obj: Any) -> str:
+    if isinstance(obj, dict):
+        parts: list[str] = []
+        # Feishu `post` wraps title/content inside a locale key; pick the first non-empty locale.
+        for locale in ("zh_cn", "en_us", "ja_jp"):
+            val = obj.get(locale)
+            if isinstance(val, dict):
+                nested = _flatten_feishu_body_json(val)
+                if nested:
+                    parts.append(nested)
+                    break
+        for key in ("header", "title", "subtitle", "text", "content", "summary", "body"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+            elif isinstance(val, (dict, list)):
+                nested = _flatten_feishu_body_json(val)
+                if nested:
+                    parts.append(nested)
+        for key in ("elements", "blocks", "items", "messages"):
+            val = obj.get(key)
+            if isinstance(val, list):
+                for item in val:
+                    nested = _flatten_feishu_body_json(item)
+                    if nested:
+                        parts.append(nested)
+        return "\n".join(parts)
+    if isinstance(obj, list):
+        parts = [_flatten_feishu_body_json(x) for x in obj]
+        return "\n".join(x for x in parts if x)
+    return str(obj).strip() if obj else ""
+
+
+def _extract_merge_forward_items(raw_resp: Any, *, force_forwarded: bool = False) -> str:
+    """Extract text from a raw im.v1.message.get response (merge_forward or single fallback)."""
+    if not isinstance(raw_resp, dict):
+        return ""
+    data = raw_resp.get("data") if isinstance(raw_resp.get("data"), dict) else raw_resp
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items:
+        return ""
+    first_type = (
+        str(items[0].get("msg_type") or items[0].get("message_type") or "").lower()
+        if isinstance(items[0], dict)
+        else ""
+    )
+    is_forwarded = force_forwarded or len(items) > 1 or first_type == "merge_forward"
+    sub_items = items[1:] if is_forwarded and len(items) > 1 else items
+    extracted: list[str] = []
+    for item in sub_items:
+        if not isinstance(item, dict):
+            continue
+        mtype = str(item.get("msg_type") or item.get("message_type") or "").lower()
+        body = item.get("body") if isinstance(item.get("body"), dict) else {}
+        raw_content = body.get("content") if body.get("content") is not None else item.get("content")
+        parsed: Any = raw_content
+        if isinstance(raw_content, str):
+            try:
+                parsed = json.loads(raw_content)
+            except ValueError:
+                parsed = raw_content
+        text = _strip_card_upgrade_noise(_flatten_feishu_body_json(parsed))
+        if not text and mtype:
+            text = f"[{mtype}]"
+        if text and text != "Merged and Forwarded Message":
+            extracted.append(text)
+    if not extracted:
+        return ""
+    if not is_forwarded:
+        return extracted[0]
+    rendered = [f"- {t}" for t in extracted]
+    return "<forwarded_messages>\n" + "\n".join(rendered) + "\n</forwarded_messages>"
+
+
 class FeishuAdapter(PlatformAdapter):
     """Feishu / Lark WS long-connection adapter backed by official `lark-channel-sdk`."""
 
@@ -1202,6 +1340,35 @@ class FeishuAdapter(PlatformAdapter):
             logger.warning("Feishu resource download failed: %s", type(exc).__name__)
         return att
 
+    async def _resolve_quoted_text(self, channel: Any, reply_to: str) -> str:
+        """Fetch and normalize quoted message content, expanding merge_forward when needed."""
+        q_text = ""
+        is_merge_forward = False
+        fetch_q = getattr(channel, "fetch_quoted_context", None)
+        if callable(fetch_q):
+            try:
+                quoted = await asyncio.wait_for(fetch_q(reply_to), timeout=5.0)
+                if quoted is not None:
+                    q_text = str(getattr(quoted, "text", "") or "").strip()
+                    ctype = str(getattr(quoted, "content_type", "") or "").lower()
+                    if ctype == "merge_forward" or q_text == "Merged and Forwarded Message":
+                        is_merge_forward = True
+            except Exception:  # noqa: BLE001
+                logger.debug("Feishu fetch_quoted_context failed for %s", reply_to, exc_info=True)
+
+        if is_merge_forward or not q_text:
+            fetch_msg = getattr(channel, "fetch_message", None)
+            if callable(fetch_msg):
+                try:
+                    raw_resp = await asyncio.wait_for(fetch_msg(reply_to), timeout=5.0)
+                    expanded = _extract_merge_forward_items(raw_resp, force_forwarded=is_merge_forward)
+                    if expanded:
+                        q_text = expanded
+                except Exception:  # noqa: BLE001
+                    logger.debug("Feishu fetch_message fallback failed for %s", reply_to, exc_info=True)
+
+        return _clean_feishu_quoted_text(q_text)
+
     async def _on_sdk_message(self, sdk_msg: Any) -> None:
         if self._on_message is None or sdk_msg is None:
             return
@@ -1244,30 +1411,26 @@ class FeishuAdapter(PlatformAdapter):
         else:
             text = text.strip()
 
+        if text:
+            text = _strip_card_upgrade_noise(text)
+
         raw_dict = getattr(sdk_msg, "raw", None)
         raw_map = raw_dict if isinstance(raw_dict, dict) else {}
-        reply_to = str(
-            getattr(sdk_msg, "reply_to_message_id", None)
-            or raw_map.get("parent_id")
-            or raw_map.get("root_id")
-            or ""
-        ).strip() or None
+        reply_to = _extract_reply_to_id(sdk_msg, raw_map)
+        raw_resources = list(getattr(sdk_msg, "resources", None) or ())
 
         channel = self._channel
-        if reply_to and text and not text.startswith("/") and channel is not None:
-            fetch_q = getattr(channel, "fetch_quoted_context", None)
-            if callable(fetch_q):
-                try:
-                    quoted = await asyncio.wait_for(fetch_q(reply_to), timeout=3.0)
-                    q_text = " ".join(str(getattr(quoted, "text", "") or "").split())
-                    if q_text:
-                        snippet = q_text[:240]
-                        text = f"[Quoted]: {snippet}\n\n{text}"
-                except Exception:  # noqa: BLE001
-                    pass
+        if reply_to and (text or raw_resources) and not text.startswith("/") and channel is not None:
+            q_text = await self._resolve_quoted_text(channel, reply_to)
+            if q_text:
+                if "\n" in q_text:
+                    prefix = f"[Quoted]:\n{q_text}"
+                else:
+                    prefix = f"[Quoted]: {q_text}"
+                text = f"{prefix}\n\n{text}" if text else prefix
 
         attachments: list[Attachment] = []
-        for res in getattr(sdk_msg, "resources", None) or ():
+        for res in raw_resources:
             att = await self._download_sdk_resource(message_id, res)
             if att is not None:
                 attachments.append(att)
