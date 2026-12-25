@@ -444,7 +444,7 @@ if ($env:Path -ne 'C:\Ray Test Bin;C:\Existing') {
 }
 
 Write-Host '---DRYRUN---'
-& ([scriptblock]::Create($latin1)) -Version v0.2.21 -Upgrade -DryRun
+& ([scriptblock]::Create($latin1)) -Version v0.2.22 -Upgrade -DryRun
 Write-Host '---HELP-ZH---'
 $env:RAY_LANG = 'zh'
 & ([scriptblock]::Create($latin1)) -Help
@@ -466,16 +466,16 @@ $env:RAY_LANG = 'en'
         assert "Ray（文鳐）已安装到 C:\\Ray Test Bin。" in res.stdout, res.stdout
         assert "宿主机能力检测：" in res.stdout, res.stdout
         assert "快速开始（Ray / 文鳐" in res.stdout, res.stdout
-        assert "--reinstall --upgrade" in res.stdout and "v0.2.21" in res.stdout, res.stdout
+        assert "--reinstall --upgrade" in res.stdout and "v0.2.22" in res.stdout, res.stdout
         assert "用法：install.ps1 [选项]" in res.stdout, res.stdout
         assert "Usage: install.ps1 [options]" in res.stdout, res.stdout
 
 
 def test_readme_quick_install_copy_blocks_and_v026_metadata():
-    assert RAY_VERSION == "0.2.21"
+    assert RAY_VERSION == "0.2.22"
     assert __version__ == "0.1.6"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.21"' in pyproject
+    assert 'version = "0.2.22"' in pyproject
     assert "Operating System :: Microsoft :: Windows" in pyproject
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

@@ -869,7 +869,7 @@ def test_learning_counts_completed_workers_and_reflog_gd_ts(tmp_path):
     assert rep["workers"]["completed"] == 2 and rep["workers"]["completion_rate"] == 100.0
     assert rep["veto"]["veto_count"] >= 1
     assert cli.SOURCE == "git+https://github.com/22-ai-00/ray"
-    assert RAY_VERSION == "0.2.21" and __version__ == "0.1.6"
+    assert RAY_VERSION == "0.2.22" and __version__ == "0.1.6"
 
 
 def test_rollover_controller_waits_for_trailing_checkpoint_lock(tmp_path):
