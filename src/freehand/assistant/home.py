@@ -29,6 +29,10 @@ from freehand.runtime import osutil
 DEFAULT_ASSISTANT_NAME = "Ray"
 CANONICAL_TITLE = f"主生命流 · {DEFAULT_ASSISTANT_NAME}"
 DEFAULT_DAEMON_PORT = 18790
+DEFAULT_MAX_FILE_CHARS = 4000
+DEFAULT_MAX_MEMORY_CHARS = 8000
+DEFAULT_MEMORY_HEAD_RATIO = 0.35
+DEFAULT_CONTEXT_WARN_RATIO = 0.85
 
 DEFAULT_SELF_MD = """# SELF — Ray (文鳐)
 
@@ -1160,13 +1164,141 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def _clip_text(text: str, limit: int, path: Path) -> str:
-    stripped = text.strip()
-    if not stripped or limit <= 0:
+def _snap_head_slice(text: str, budget: int, *, min_ratio: float = 0.85) -> str:
+    """Slice up to `budget` leading chars, preferring a nearby newline boundary."""
+    if budget <= 0 or not text:
         return ""
-    if len(stripped) <= limit:
-        return stripped
-    return stripped[:limit].rstrip() + f"\n…[truncated; full file: {path}]"
+    if len(text) <= budget:
+        return text
+    min_cut = int(budget * min_ratio)
+    nl = text.rfind("\n", min_cut, budget)
+    if nl > 0:
+        candidate = text[:nl].rstrip()
+        if candidate:
+            return candidate
+    fallback = text[:budget].rstrip()
+    return fallback if fallback else text[:budget]
+
+
+def _snap_tail_slice(text: str, budget: int, *, max_skip_ratio: float = 0.2) -> str:
+    """Slice up to `budget` trailing chars, preferring a nearby newline boundary."""
+    if budget <= 0 or not text:
+        return ""
+    if len(text) <= budget:
+        return text
+    raw_start = len(text) - budget
+    max_nl = min(len(text) - 1, raw_start + int(budget * max_skip_ratio))
+    nl = text.find("\n", raw_start, max_nl + 1)
+    if nl != -1 and nl + 1 < len(text):
+        candidate = text[nl + 1 :].lstrip()
+        if candidate:
+            return candidate
+    fallback = text[raw_start:].lstrip()
+    return fallback if fallback else text[raw_start:]
+
+
+def _clip_text_with_stats(
+    text: str,
+    limit: int,
+    path: Path,
+    *,
+    mode: str = "head",
+    head_ratio: float = DEFAULT_MEMORY_HEAD_RATIO,
+) -> tuple[str, dict[str, Any]]:
+    """Clip startup context text and return `(clipped_text, telemetry_stats)`.
+
+    Supported modes:
+    - `"head"`: keep leading chars (best for ordered directives/maps like SELF/USER/MAP).
+    - `"head_tail"`: keep pinned leading rules + newest chronological tail (best for MEMORY.md).
+    """
+    eff_mode = "head_tail" if mode == "head_tail" else "head"
+    stripped = text.strip()
+    total = len(stripped)
+    if not stripped:
+        return "", {
+            "clipped": False,
+            "mode": eff_mode,
+            "total_chars": 0,
+            "limit": limit,
+            "kept_chars": 0,
+            "head_chars": 0,
+            "tail_chars": 0,
+            "omitted_chars": 0,
+        }
+    if limit <= 0:
+        return "", {
+            "clipped": True,
+            "mode": eff_mode,
+            "total_chars": total,
+            "limit": limit,
+            "kept_chars": 0,
+            "head_chars": 0,
+            "tail_chars": 0,
+            "omitted_chars": total,
+        }
+    if total <= limit:
+        return stripped, {
+            "clipped": False,
+            "mode": eff_mode,
+            "total_chars": total,
+            "limit": limit,
+            "kept_chars": total,
+            "head_chars": total,
+            "tail_chars": 0,
+            "omitted_chars": 0,
+        }
+
+    if eff_mode == "head_tail" and limit >= 2:
+        ratio = min(0.85, max(0.15, float(head_ratio)))
+        head_budget = max(1, min(limit - 1, int(round(limit * ratio))))
+        tail_budget = limit - head_budget
+        head_part = _snap_head_slice(stripped, head_budget, min_ratio=0.8)
+        tail_part = _snap_tail_slice(stripped, tail_budget, max_skip_ratio=0.2)
+        head_chars = len(head_part)
+        tail_chars = len(tail_part)
+        kept = head_chars + tail_chars
+        omitted = max(0, total - kept)
+        marker = (
+            f"\n\n…[middle truncated: kept head {head_chars} + tail {tail_chars} "
+            f"of {total} chars ({omitted} omitted); full file: {path}]\n\n"
+        )
+        return f"{head_part}{marker}{tail_part}", {
+            "clipped": True,
+            "mode": "head_tail",
+            "total_chars": total,
+            "limit": limit,
+            "kept_chars": kept,
+            "head_chars": head_chars,
+            "tail_chars": tail_chars,
+            "omitted_chars": omitted,
+        }
+
+    head_part = _snap_head_slice(stripped, limit, min_ratio=0.85)
+    kept = len(head_part)
+    omitted = max(0, total - kept)
+    marker = f"\n…[truncated: kept head {kept}/{total} chars ({omitted} omitted); full file: {path}]"
+    return f"{head_part}{marker}", {
+        "clipped": True,
+        "mode": "head",
+        "total_chars": total,
+        "limit": limit,
+        "kept_chars": kept,
+        "head_chars": kept,
+        "tail_chars": 0,
+        "omitted_chars": omitted,
+    }
+
+
+def _clip_text(
+    text: str,
+    limit: int,
+    path: Path,
+    *,
+    mode: str = "head",
+    head_ratio: float = DEFAULT_MEMORY_HEAD_RATIO,
+) -> str:
+    clipped, _stats = _clip_text_with_stats(text, limit, path, mode=mode, head_ratio=head_ratio)
+    return clipped
 
 
 class AssistantHome:
@@ -1678,6 +1810,71 @@ class AssistantHome:
             "head_short": head[:8],
         }
 
+    def _startup_context_specs(
+        self,
+        *,
+        max_file_chars: int = DEFAULT_MAX_FILE_CHARS,
+        max_memory_chars: int = DEFAULT_MAX_MEMORY_CHARS,
+    ) -> tuple[tuple[str, Path, int, str], ...]:
+        return (
+            ("SELF.md", self.self_path, max_file_chars, "head"),
+            ("USER.md", self.user_path, max_file_chars, "head"),
+            ("MAP.md", self.map_path, max_file_chars, "head"),
+            ("MEMORY.md", self.memory_path, max_memory_chars, "head_tail"),
+        )
+
+    def context_budget_status(
+        self,
+        *,
+        max_file_chars: int = DEFAULT_MAX_FILE_CHARS,
+        max_memory_chars: int = DEFAULT_MAX_MEMORY_CHARS,
+        warn_ratio: float = DEFAULT_CONTEXT_WARN_RATIO,
+    ) -> dict[str, Any]:
+        """Return strictly read-only startup context budget telemetry for SELF/USER/MAP/MEMORY."""
+        files: dict[str, dict[str, Any]] = {}
+        clipped_files: list[str] = []
+        near_limit_files: list[str] = []
+        for label, path, limit, mode in self._startup_context_specs(
+            max_file_chars=max_file_chars,
+            max_memory_chars=max_memory_chars,
+        ):
+            exists = path.is_file()
+            chars = 0
+            if exists:
+                try:
+                    chars = len(path.read_text(encoding="utf-8", errors="replace").strip())
+                except OSError:
+                    exists = False
+            overflow = max(0, chars - limit) if exists and chars > 0 else 0
+            clipped = bool(exists and chars > 0 and (limit <= 0 or chars > limit))
+            ratio = round(chars / limit, 4) if (exists and limit > 0) else (1.0 if clipped else 0.0)
+            near_limit = bool(exists and not clipped and limit > 0 and ratio >= warn_ratio)
+            files[label] = {
+                "path": str(path),
+                "exists": exists,
+                "chars": chars,
+                "limit": limit,
+                "overflow_chars": overflow,
+                "ratio": ratio,
+                "clipped": clipped,
+                "near_limit": near_limit,
+                "clip_mode": mode,
+            }
+            if clipped:
+                clipped_files.append(label)
+            elif near_limit:
+                near_limit_files.append(label)
+        return {
+            "limits": {
+                "max_file_chars": max_file_chars,
+                "max_memory_chars": max_memory_chars,
+            },
+            "files": files,
+            "any_clipped": bool(clipped_files),
+            "clipped_files": clipped_files,
+            "near_limit_files": near_limit_files,
+        }
+
     def context_block(
         self,
         *,
@@ -1691,8 +1888,9 @@ class AssistantHome:
         rsi_cli: str | None = None,
         provider_cli: str | None = None,
         gateway_cli: str | None = None,
-        max_file_chars: int = 4000,
-        max_memory_chars: int = 8000,
+        max_file_chars: int = DEFAULT_MAX_FILE_CHARS,
+        max_memory_chars: int = DEFAULT_MAX_MEMORY_CHARS,
+        memory_head_ratio: float = DEFAULT_MEMORY_HEAD_RATIO,
     ) -> str:
         """Build a concise prompt-cache-friendly <assistant-context> block for session or epoch start."""
         cli_cmd = memory_cli or memory_cli_command()
@@ -1753,16 +1951,43 @@ class AssistantHome:
             "- Self-upgrade Ray: always run `ray update` (never hand-craft bare `uv tool install` against the "
             "repo), then verify `ray gateway status` shows enabled channels as `connected`.",
         ]
-        for label, path, limit in (
-            ("SELF.md", self.self_path, max_file_chars),
-            ("USER.md", self.user_path, max_file_chars),
-            ("MAP.md", self.map_path, max_file_chars),
-            ("MEMORY.md", self.memory_path, max_memory_chars),
+        rendered_sections: list[tuple[str, Path, str]] = []
+        clipped_entries: list[tuple[str, dict[str, Any]]] = []
+        for label, path, limit, mode in self._startup_context_specs(
+            max_file_chars=max_file_chars,
+            max_memory_chars=max_memory_chars,
         ):
             if path.is_file():
-                body = _clip_text(path.read_text(encoding="utf-8", errors="replace"), limit, path)
+                raw_text = path.read_text(encoding="utf-8", errors="replace")
+                body, clip_stats = _clip_text_with_stats(
+                    raw_text,
+                    limit,
+                    path,
+                    mode=mode,
+                    head_ratio=memory_head_ratio,
+                )
+                if clip_stats["clipped"]:
+                    clipped_entries.append((label, clip_stats))
                 if body:
-                    lines.extend(["", f"## {label} (`{path}`)", body])
+                    rendered_sections.append((label, path, body))
+        if clipped_entries:
+            lines.extend([
+                "",
+                "## Startup Context Budget Warning",
+                "One or more startup files exceeded their context char budget and were clipped:",
+            ])
+            for label, st in clipped_entries:
+                mode_label = "head+tail" if st["mode"] == "head_tail" else "head-only"
+                lines.append(
+                    f"- `{label}`: {st['total_chars']}/{st['limit']} chars "
+                    f"({st['omitted_chars']} omitted, {mode_label})"
+                )
+            lines.append(
+                "Compact overflowing files (keep rules/pins & concise index in L1; "
+                "offload deep details to `topics/<slug>.md`)."
+            )
+        for label, path, body in rendered_sections:
+            lines.extend(["", f"## {label} (`{path}`)", body])
         if handoff.strip():
             lines.extend(["", handoff.strip()])
         lines.append("</assistant-context>")
