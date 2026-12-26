@@ -88,6 +88,21 @@ def _parse_id_set(raw: Any) -> frozenset[str]:
     return frozenset()
 
 
+def _mention_open_id(mention: Any) -> str:
+    if isinstance(mention, dict):
+        mid = mention.get("id")
+        if isinstance(mid, dict) and mid.get("open_id"):
+            return str(mid.get("open_id") or "").strip()
+        return str(mention.get("open_id") or "").strip()
+    direct = getattr(mention, "open_id", None)
+    if direct:
+        return str(direct).strip()
+    mid = getattr(mention, "id", None)
+    if isinstance(mid, dict):
+        return str(mid.get("open_id") or "").strip()
+    return str(getattr(mid, "open_id", "") or "").strip()
+
+
 _CARDKIT_AUTH_URL_RE = re.compile(r"https://open\.(?:feishu\.cn|larksuite\.com)/app/[^\s\"'<>)\]}]+")
 _CARDKIT_SCOPES_QUERY = "cardkit:card:write,cardkit:card"
 _CARDKIT_PERMISSION_TOKENS = (
@@ -749,16 +764,8 @@ class FeishuAdapter(PlatformAdapter):
         self.domain = str(self.config.get("domain") or "feishu").lower()
         self.require_mention_in_groups = self.config.get("require_mention_in_groups", True) is not False
         self.max_age_s = float(self.config.get("max_age_s", 300.0))
-        self.bot_open_id = str(self.config.get("bot_open_id") or "")
-        raw_self_ids = self.config.get("self_open_ids")
-        if isinstance(raw_self_ids, str):
-            self.self_open_ids: frozenset[str] = frozenset(
-                part.strip() for part in raw_self_ids.split(",") if part.strip()
-            )
-        elif isinstance(raw_self_ids, (list, tuple, set, frozenset)):
-            self.self_open_ids = frozenset(str(x).strip() for x in raw_self_ids if str(x or "").strip())
-        else:
-            self.self_open_ids = frozenset()
+        self.bot_open_id = str(self.config.get("bot_open_id") or "").strip()
+        self.self_open_ids: frozenset[str] = _parse_id_set(self.config.get("self_open_ids"))
         self.peer_bot_open_ids = _parse_id_set(self.config.get("peer_bot_open_ids"))
         self_guard = {self.bot_open_id} | self.self_open_ids
         self_guard.discard("")
@@ -1006,6 +1013,8 @@ class FeishuAdapter(PlatformAdapter):
             if open_id:
                 self.bot_open_id = open_id
                 self._bot_info["open_id"] = open_id
+                if open_id in self.peer_bot_open_ids:
+                    self.peer_bot_open_ids = frozenset(x for x in self.peer_bot_open_ids if x != open_id)
             if name:
                 self._bot_info["app_name"] = name
 
@@ -1283,21 +1292,25 @@ class FeishuAdapter(PlatformAdapter):
             ident_attr = getattr(self._channel, "bot_identity", None)
             self._sync_bot_identity_obj(ident_attr() if callable(ident_attr) else ident_attr)
         mentions = list(getattr(sdk_msg, "mentions", None) or ())
-        mentioned_bot = bool(getattr(sdk_msg, "mentioned_bot", False))
-        bot_oid = self.bot_open_id
-        if not mentioned_bot and mentions:
-            if bot_oid:
-                mentioned_bot = any(str(getattr(m, "open_id", "") or "") == bot_oid for m in mentions)
-            elif any(bool(getattr(m, "is_bot", False)) for m in mentions):
-                mentioned_bot = False
+        self_ids = self._effective_self_open_ids()
         if sender_is_bot:
-            self_ids = self._effective_self_open_ids()
+            # Fail closed for peer bots: require known self identity and explicit mention matching self_ids.
+            mentioned_bot = bool(self_ids and mentions and any(_mention_open_id(m) in self_ids for m in mentions))
+            sender_oid = str(getattr(sdk_msg, "sender_id", None) or getattr(sender, "open_id", None) or "").strip()
             if is_dm or not self_ids or not mentioned_bot:
                 return
-            if not sender_id or sender_id in self_ids:
+            if not sender_oid or sender_oid in self_ids:
                 return
-            if sender_id not in self.peer_bot_open_ids:
+            if sender_oid not in self.peer_bot_open_ids:
                 return
+            sender_id = sender_oid
+        else:
+            mentioned_bot = bool(getattr(sdk_msg, "mentioned_bot", False))
+            if not mentioned_bot and mentions:
+                if self_ids:
+                    mentioned_bot = any(_mention_open_id(m) in self_ids for m in mentions)
+                elif any(bool(getattr(m, "is_bot", False)) for m in mentions):
+                    mentioned_bot = False
         if not is_dm and self.require_mention_in_groups and not mentioned_bot:
             return
 

@@ -1193,14 +1193,21 @@ class GatewayManager:
             pass
 
     @staticmethod
+    def _peer_bot_prefix(msg: InboundMessage) -> str:
+        if not getattr(msg, "is_bot", False):
+            return ""
+        who = msg.sender_name or msg.sender_id or "peer-bot"
+        return f"[Peer bot @mention | {who}]"
+
+    @staticmethod
     def _frame_inbound_text(msg: InboundMessage, text: str) -> str:
         """Tag Feishu turns lightweightly without mutating the stable system prompt."""
+        bot_prefix = GatewayManager._peer_bot_prefix(msg)
         if msg.platform == "feishu":
-            prefix = FEISHU_INBOUND_TAG
-            if getattr(msg, "is_bot", False):
-                who = msg.sender_name or msg.sender_id or "peer-bot"
-                prefix = f"{prefix}\n[Peer bot @mention | {who}]"
+            prefix = f"{FEISHU_INBOUND_TAG}\n{bot_prefix}" if bot_prefix else FEISHU_INBOUND_TAG
             return f"{prefix}\n{text}" if text else prefix
+        if bot_prefix:
+            return f"{bot_prefix}\n{text}" if text else bot_prefix
         return text
 
     @staticmethod
@@ -1718,7 +1725,8 @@ class GatewayManager:
 
         images, file_notes = self._prepare_attachments(msg.attachments, session_dir=controller.dir)
         raw_text = msg.text.strip()
-        if raw_text and _QUIET_PHRASE_RE.search(raw_text):
+        is_peer_bot = bool(getattr(msg, "is_bot", False))
+        if not is_peer_bot and raw_text and _QUIET_PHRASE_RE.search(raw_text):
             try:
                 assistant_home.set_quiet_mode(hours=12.0, widen_factor=1.5)
             except OSError:
@@ -1733,6 +1741,7 @@ class GatewayManager:
         eff_debounce = self._resolve_debounce_s(msg.platform)
         can_coalesce = (
             eff_debounce > 0.0
+            and not is_peer_bot
             and not images
             and not file_notes
             and len(raw_text) < _DEBOUNCE_MAX_TEXT_LEN
@@ -1772,7 +1781,7 @@ class GatewayManager:
                     timer.start()
                     return {"status": "coalescing", "session_id": controller.dir.name, "async": True}
 
-        prev = self._cancel_burst(burst_key)
+        prev = None if is_peer_bot else self._cancel_burst(burst_key)
         if prev and prev.get("texts"):
             prefix = "\n".join(prev["texts"])
             raw_text = f"{prefix}\n{raw_text}" if raw_text else prefix
@@ -1904,11 +1913,14 @@ class GatewayManager:
         except Exception:  # noqa: BLE001
             recalled_ctx = ""
 
+        is_peer_bot = bool(getattr(msg, "is_bot", False))
+        bot_prefix = self._peer_bot_prefix(msg)
+        triage_text = f"{bot_prefix}\n{raw_text}" if (bot_prefix and raw_text) else (bot_prefix or raw_text)
         fn = self._triage_fn or triage.classify_and_maybe_reply
         try:
             decision = fn(
                 controller,
-                raw_text,
+                triage_text,
                 active_turn_text=snap_turn_text,
                 active_tool_count=snap_tool_count,
                 active_recent_steps=snap_recent_steps,
@@ -1917,7 +1929,7 @@ class GatewayManager:
         except Exception:  # noqa: BLE001
             decision = None
 
-        route = "steer"
+        route = "defer" if is_peer_bot else "steer"
         ack_text = ""
         reply_text = ""
         if isinstance(decision, dict):
@@ -1943,7 +1955,7 @@ class GatewayManager:
             rec_fn = getattr(controller, "record_side_exchange", None)
             if callable(rec_fn):
                 try:
-                    rec_fn(raw_text, reply_text, source=f"gateway:{msg.platform}")
+                    rec_fn(triage_text, reply_text, source=f"gateway:{msg.platform}")
                 except Exception:  # noqa: BLE001
                     pass
             return
@@ -2010,7 +2022,7 @@ class GatewayManager:
                 self._send_reply(adapter, msg, ack_text or triage.default_defer_ack(raw_text))
                 return
             if stream is not None:
-                stream.inbox.put({"type": "steered_note", "text": raw_text})
+                stream.inbox.put({"type": "steered_note", "text": triage_text})
                 now_ack = time.monotonic()
                 asked_at = float(getattr(controller, "asked_at", 0.0) or 0.0)
                 elapsed = max(
@@ -2105,10 +2117,11 @@ class GatewayManager:
 
         try:
             expanded = self.hub.expand(controller, text)
+            send_mode = "queue" if (is_busy and getattr(msg, "is_bot", False)) else "steer"
             outcome = controller.send(
                 self._frame_inbound_text(msg, expanded),
                 images=images,
-                mode="steer",
+                mode=send_mode,
                 source=f"gateway:{msg.platform}",
                 origin={
                     "platform": msg.platform,
