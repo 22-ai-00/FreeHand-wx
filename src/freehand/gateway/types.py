@@ -31,6 +31,7 @@ class InboundMessage:
     sender_name: str = ""
     chat_name: str = ""
     mentioned_bot: bool = False
+    is_bot: bool = False
     timestamp: float = field(default_factory=time.time)
     raw: dict[str, Any] = field(default_factory=dict)
 

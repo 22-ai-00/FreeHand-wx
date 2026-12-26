@@ -988,6 +988,7 @@ class GatewayManager:
         self._burst_gen = 0
         self._deliveries: dict[tuple[str, str, str], _DeliveryStream] = {}
         self._managed_specs: dict[str, str] = {}
+        self._peer_bot_turns: dict[str, list[float]] = {}
         self.started = False
         self._closed = False
 
@@ -1195,7 +1196,11 @@ class GatewayManager:
     def _frame_inbound_text(msg: InboundMessage, text: str) -> str:
         """Tag Feishu turns lightweightly without mutating the stable system prompt."""
         if msg.platform == "feishu":
-            return f"{FEISHU_INBOUND_TAG}\n{text}" if text else FEISHU_INBOUND_TAG
+            prefix = FEISHU_INBOUND_TAG
+            if getattr(msg, "is_bot", False):
+                who = msg.sender_name or msg.sender_id or "peer-bot"
+                prefix = f"{prefix}\n[Peer bot @mention | {who}]"
+            return f"{prefix}\n{text}" if text else prefix
         return text
 
     @staticmethod
@@ -1660,6 +1665,27 @@ class GatewayManager:
                 "pairing_code": decision.challenge_code,
                 "async": False,
             }
+
+        if getattr(msg, "is_bot", False):
+            # Peer-bot @mentions are only allowed to trigger normal turns, never slash commands.
+            if str(msg.text or "").lstrip().startswith("/"):
+                return {"status": "ignored", "reason": "peer_bot_command_ignored", "async": False}
+            guard_key = f"{msg.platform}:{msg.chat_id}"
+            now_mono = time.monotonic()
+            window_s = 10 * 60.0
+            max_turns = 3
+            with self._lock:
+                recent = [t for t in self._peer_bot_turns.get(guard_key, []) if now_mono - t < window_s]
+                if len(recent) >= max_turns:
+                    self._peer_bot_turns[guard_key] = recent
+                    return {"status": "ignored", "reason": "peer_bot_loop_guard", "async": False}
+                recent.append(now_mono)
+                self._peer_bot_turns[guard_key] = recent
+        elif msg.chat_id:
+            # A human message resets any peer-bot ping-pong counter for that chat.
+            guard_key = f"{msg.platform}:{msg.chat_id}"
+            with self._lock:
+                self._peer_bot_turns.pop(guard_key, None)
 
         if msg.is_dm:
             try:

@@ -76,6 +76,18 @@ _REACTION_CACHE_MAX = 512
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CARDKIT_PERMISSION_CODES = frozenset({99991672, 99991679, 99991680, 99991681, 230003, 230010})
 _CARDKIT_SCHEMA_CODES = frozenset({230001, 200610})
+
+
+def _parse_id_set(raw: Any) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        return frozenset(part.strip() for part in raw.split(",") if part.strip())
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset(str(x).strip() for x in raw if str(x or "").strip())
+    return frozenset()
+
+
 _CARDKIT_AUTH_URL_RE = re.compile(r"https://open\.(?:feishu\.cn|larksuite\.com)/app/[^\s\"'<>)\]}]+")
 _CARDKIT_SCOPES_QUERY = "cardkit:card:write,cardkit:card"
 _CARDKIT_PERMISSION_TOKENS = (
@@ -550,6 +562,8 @@ def parse_feishu_event(
     now: float | None = None,
     require_mention_in_groups: bool = True,
     bot_open_id: str = "",
+    allow_peer_bot_mentions: bool = False,
+    peer_bot_open_ids: frozenset[str] | set[str] | tuple[str, ...] = (),
 ) -> InboundMessage | None:
     """Normalize a Feishu `im.message.receive_v1` event payload into an InboundMessage, or None to ignore."""
     if not isinstance(event, dict):
@@ -559,7 +573,14 @@ def parse_feishu_event(
     message = inner.get("message") if isinstance(inner.get("message"), dict) else {}
     if not message:
         return None
-    if str(sender.get("sender_type") or "").lower() == "app":
+    sender_type = str(sender.get("sender_type") or "").lower()
+    is_bot = sender_type == "app"
+    peer_ids = (
+        frozenset(str(x).strip() for x in peer_bot_open_ids if str(x or "").strip())
+        if allow_peer_bot_mentions
+        else frozenset()
+    )
+    if is_bot and not peer_ids:
         return None
     sender_ids = sender.get("sender_id") if isinstance(sender.get("sender_id"), dict) else {}
     sender_id = str(sender_ids.get("open_id") or sender_ids.get("user_id") or sender_ids.get("union_id") or "").strip()
@@ -593,6 +614,12 @@ def parse_feishu_event(
             )
         else:
             mentioned_bot = True
+    if is_bot:
+        if is_dm or not mentioned_bot:
+            return None
+        sender_oid = str(sender_ids.get("open_id") or "").strip()
+        if not sender_oid or sender_oid == bot_open_id or sender_oid not in peer_ids:
+            return None
     if not is_dm and require_mention_in_groups and not mentioned_bot:
         return None
 
@@ -644,6 +671,7 @@ def parse_feishu_event(
         reply_to=reply_to,
         message_id=message_id,
         mentioned_bot=mentioned_bot,
+        is_bot=is_bot,
         timestamp=created_s,
         raw=inner,
     )
@@ -730,6 +758,11 @@ class FeishuAdapter(PlatformAdapter):
             self.self_open_ids = frozenset(str(x).strip() for x in raw_self_ids if str(x or "").strip())
         else:
             self.self_open_ids = frozenset()
+        self.peer_bot_open_ids = _parse_id_set(self.config.get("peer_bot_open_ids"))
+        self_guard = {self.bot_open_id} | self.self_open_ids
+        self_guard.discard("")
+        if self.peer_bot_open_ids and self_guard:
+            self.peer_bot_open_ids = frozenset(x for x in self.peer_bot_open_ids if x not in self_guard)
         self._injected_channel = channel
         self._channel = channel
         self._channel_factory = channel_factory
@@ -788,15 +821,30 @@ class FeishuAdapter(PlatformAdapter):
         stale_ms = max(60_000, int(self.max_age_s * 1000)) if self.max_age_s > 0 else 30 * 60 * 1000
         # GatewayManager owns pairing/owner/group gating across all platforms, and slash commands
         # like /stop must never be debounced or queued behind an active turn.
+        guard_cls = getattr(sdk, "BotLoopGuardConfig", None)
+        loop_guard = (
+            guard_cls(
+                enabled=True,
+                max_bot_mentions=3,
+                window_ms=10 * 60 * 1000,
+                scope="chat",
+                on_trip="reject",
+            )
+            if guard_cls is not None
+            else None
+        )
+        policy_kwargs: dict[str, Any] = {
+            "dm_policy": "open",
+            "group_policy": "open",
+            "require_mention": False,
+        }
+        if loop_guard is not None:
+            policy_kwargs["bot_loop_guard"] = loop_guard
         return {
             "app_id": self.app_id,
             "app_secret": self.app_secret,
             "domain": self._domain_url(sdk),
-            "policy": sdk.PolicyConfig(
-                dm_policy="open",
-                group_policy="open",
-                require_mention=False,
-            ),
+            "policy": sdk.PolicyConfig(**policy_kwargs),
             "safety": sdk.SafetyConfig(
                 text_batch=sdk.TextBatchConfig(delay_ms=0),
                 chat_queue=sdk.ChatQueueConfig(enabled=False, merge_while_busy=False),
@@ -1206,8 +1254,13 @@ class FeishuAdapter(PlatformAdapter):
         if self._on_message is None or sdk_msg is None:
             return
         sender = getattr(sdk_msg, "sender", None)
-        sender_type = str(getattr(sdk_msg, "sender_type", None) or getattr(sender, "sender_type", None) or "").lower()
-        if sender_type == "app":
+        sender_type = str(
+            getattr(sdk_msg, "sender_type", None)
+            or getattr(sender, "sender_type", None)
+            or ""
+        ).lower()
+        sender_is_bot = bool(getattr(sender, "is_bot", False)) or sender_type in ("app", "bot")
+        if sender_is_bot and not self.peer_bot_open_ids:
             return
         conv = getattr(sdk_msg, "conversation", None)
         chat_id = str(getattr(sdk_msg, "chat_id", None) or getattr(conv, "chat_id", "") or "").strip()
@@ -1233,6 +1286,13 @@ class FeishuAdapter(PlatformAdapter):
                 mentioned_bot = any(str(getattr(m, "open_id", "") or "") == bot_oid for m in mentions)
             elif any(bool(getattr(m, "is_bot", False)) for m in mentions):
                 mentioned_bot = False
+        if sender_is_bot:
+            if is_dm or not mentioned_bot:
+                return
+            if not sender_id or sender_id == self.bot_open_id or sender_id in self.self_open_ids:
+                return
+            if sender_id not in self.peer_bot_open_ids:
+                return
         if not is_dm and self.require_mention_in_groups and not mentioned_bot:
             return
 
@@ -1294,6 +1354,7 @@ class FeishuAdapter(PlatformAdapter):
             message_id=message_id,
             sender_name=sender_name,
             mentioned_bot=mentioned_bot,
+            is_bot=sender_is_bot,
             timestamp=created_s,
             raw=raw_map,
         )
