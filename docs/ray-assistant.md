@@ -139,6 +139,21 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Reflection Turn Budgets, Startup Run Reconciliation & FTS Stats (`v0.2.24`)
+
+- **Higher reflection tier turn budgets (PR #16)**: raised `DEFAULT_TIER_MAX_TURNS` defaults (`light`: `24`,
+  `daily`: `40`, `weekly`: `48`), added `assistant.json["reflection"]["max_turns"]` per-tier overrides, and
+  added concise batching guidance to reflection prompts so reflections finish cleanly inside their budget.
+- **Startup reconciliation for orphaned schedule and budget runs (PR #16)**: `server.make_server()` now runs
+  `workers.reconcile_on_startup()` -> `scheduler.reconcile_on_startup()` -> `budget.reconcile_on_startup()`.
+  Interrupted runs keep their spent usage counted in daily budget totals and update `schedules` metadata when
+  latest; newly spawned and startup-resumed queued scheduled workers immediately attach `worker_id`/`session_id`
+  to `autonomous_runs` via `BudgetTracker.attach_worker()`, and `WorkerManager.register_finalize_hook()`
+  attaches durable completion callbacks (chaining safely and running immediately if already terminal) so resumed
+  queued scheduled workers finalize both schedule metadata and daily budget totals cleanly.
+- **Read-only `episodes_fts` row count (PR #16)**: `episodes.readonly_stats()` / `ray memory stats` now reports
+  `fts_rows` cleanly from read-only SQLite connections.
+
 ### Startup Context Head+Tail Clipping & Feishu Quote/Forward Hardening (`v0.2.23`)
 
 - **`MEMORY.md` head+tail clipping & startup budget telemetry (PR #14)**: preserves both the stable top

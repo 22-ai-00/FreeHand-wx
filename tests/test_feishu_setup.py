@@ -593,10 +593,10 @@ def test_version_023_extras_skill_and_docs():
     import ast
     import re
 
-    assert RAY_VERSION == "0.2.23"
+    assert RAY_VERSION == "0.2.24"
     assert __version__ == "0.1.6"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.23"' in pyproject
+    assert 'version = "0.2.24"' in pyproject
     assert 'feishu = ["lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0"]' in pyproject
     assert 'channels = ["lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
     assert 'all = ["lark-channel-sdk>=1.4.0", "lark-oapi>=1.10.0", "segno>=1.6.0", "websockets>=13"]' in pyproject
