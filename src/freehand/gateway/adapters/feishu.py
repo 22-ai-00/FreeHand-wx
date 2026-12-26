@@ -574,7 +574,7 @@ def parse_feishu_event(
     if not message:
         return None
     sender_type = str(sender.get("sender_type") or "").lower()
-    is_bot = sender_type == "app"
+    is_bot = sender_type in ("app", "bot")
     peer_ids = (
         frozenset(str(x).strip() for x in peer_bot_open_ids if str(x or "").strip())
         if allow_peer_bot_mentions
@@ -604,21 +604,22 @@ def parse_feishu_event(
 
     chat_type = str(message.get("chat_type") or "p2p").lower()
     is_dm = chat_type == "p2p"
+    bot_oid = str(bot_open_id or "").strip()
     mentions = message.get("mentions") if isinstance(message.get("mentions"), list) else []
     mentioned_bot = False
     if mentions:
-        if bot_open_id:
+        if bot_oid:
             mentioned_bot = any(
-                isinstance(m, dict) and isinstance(m.get("id"), dict) and m["id"].get("open_id") == bot_open_id
+                isinstance(m, dict) and isinstance(m.get("id"), dict) and m["id"].get("open_id") == bot_oid
                 for m in mentions
             )
-        else:
+        elif not is_bot:
             mentioned_bot = True
     if is_bot:
-        if is_dm or not mentioned_bot:
+        if is_dm or not bot_oid or not mentioned_bot:
             return None
         sender_oid = str(sender_ids.get("open_id") or "").strip()
-        if not sender_oid or sender_oid == bot_open_id or sender_oid not in peer_ids:
+        if not sender_oid or sender_oid == bot_oid or sender_oid not in peer_ids:
             return None
     if not is_dm and require_mention_in_groups and not mentioned_bot:
         return None
@@ -1278,6 +1279,9 @@ class FeishuAdapter(PlatformAdapter):
         chat_type = str(getattr(sdk_msg, "chat_type", None) or getattr(conv, "chat_type", "p2p") or "p2p").lower()
         is_dm = chat_type in ("p2p", "private")
 
+        if sender_is_bot and not self.bot_open_id and self._channel is not None:
+            ident_attr = getattr(self._channel, "bot_identity", None)
+            self._sync_bot_identity_obj(ident_attr() if callable(ident_attr) else ident_attr)
         mentions = list(getattr(sdk_msg, "mentions", None) or ())
         mentioned_bot = bool(getattr(sdk_msg, "mentioned_bot", False))
         bot_oid = self.bot_open_id
@@ -1287,9 +1291,10 @@ class FeishuAdapter(PlatformAdapter):
             elif any(bool(getattr(m, "is_bot", False)) for m in mentions):
                 mentioned_bot = False
         if sender_is_bot:
-            if is_dm or not mentioned_bot:
+            self_ids = self._effective_self_open_ids()
+            if is_dm or not self_ids or not mentioned_bot:
                 return
-            if not sender_id or sender_id == self.bot_open_id or sender_id in self.self_open_ids:
+            if not sender_id or sender_id in self_ids:
                 return
             if sender_id not in self.peer_bot_open_ids:
                 return

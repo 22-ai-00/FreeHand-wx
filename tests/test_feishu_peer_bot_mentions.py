@@ -72,6 +72,26 @@ def test_parse_feishu_event_peer_bot_allowlist_and_boundaries():
         ev_self, now=now, require_mention_in_groups=True, bot_open_id="ou_self",
         allow_peer_bot_mentions=True, peer_bot_open_ids=["ou_self", "ou_peer"],
     ) is None
+    # Missing bot_open_id must fail closed for peer bots even when mentions exist (e.g. @another_user).
+    ev_other_mention, _ = _event()
+    ev_other_mention["event"]["message"]["mentions"] = [{"id": {"open_id": "ou_someone_else"}, "name": "Alice"}]
+    assert parse_feishu_event(
+        ev_other_mention, now=now, require_mention_in_groups=True, bot_open_id="",
+        allow_peer_bot_mentions=True, peer_bot_open_ids=["ou_peer"],
+    ) is None
+    assert parse_feishu_event(
+        ev, now=now, require_mention_in_groups=True, bot_open_id="",
+        allow_peer_bot_mentions=True, peer_bot_open_ids=["ou_peer"],
+    ) is None
+    # sender_type="bot" follows the same allowlist + fail-closed gate as sender_type="app".
+    ev_bot_type, _ = _event(sender_type="bot")
+    assert parse_feishu_event(
+        ev_bot_type, now=now, require_mention_in_groups=True, bot_open_id="ou_self",
+    ) is None
+    assert parse_feishu_event(
+        ev_bot_type, now=now, require_mention_in_groups=True, bot_open_id="ou_self",
+        allow_peer_bot_mentions=True, peer_bot_open_ids=["ou_peer"],
+    ) is not None
 
 
 def test_sdk_message_handler_accepts_allowlisted_peer_bot_mention():
@@ -110,6 +130,26 @@ def test_sdk_message_handler_accepts_allowlisted_peer_bot_mention():
     asyncio.run(adapter2._on_sdk_message(sdk_msg))
     assert received2 == []
 
+    # Without a known bot_open_id / self_open_ids, peer-bot messages fail closed on WS path too.
+    received3: list[InboundMessage] = []
+    adapter3 = FeishuAdapter(
+        {"app_id": "a", "app_secret": "s", "peer_bot_open_ids": ["ou_peer"]},
+        channel=SimpleNamespace(),
+    )
+    adapter3._on_message = received3.append
+    asyncio.run(adapter3._on_sdk_message(sdk_msg))
+    assert received3 == []
+
+    # When channel provides runtime bot_identity, WS path syncs bot_open_id and accepts the mention.
+    received4: list[InboundMessage] = []
+    adapter4 = FeishuAdapter(
+        {"app_id": "a", "app_secret": "s", "peer_bot_open_ids": ["ou_peer"]},
+        channel=SimpleNamespace(bot_identity=SimpleNamespace(open_id="ou_self", name="Ray")),
+    )
+    adapter4._on_message = received4.append
+    asyncio.run(adapter4._on_sdk_message(sdk_msg))
+    assert len(received4) == 1 and adapter4.bot_open_id == "ou_self"
+
 
 def test_channel_store_authorizes_allowlisted_peer_bot_group_mention_only(tmp_path):
     store = ChannelStore(tmp_path / "channels.json")
@@ -135,6 +175,20 @@ def test_channel_store_authorizes_allowlisted_peer_bot_group_mention_only(tmp_pa
         text="hi", mentioned_bot=True, is_bot=True,
     ))
     assert dm.allowed is False and dm.reason == "bot_dm_ignored" and dm.challenge_code is None
+
+    # Self IDs (bot_open_id or self_open_ids) are never authorized as peer bots.
+    store.set_adapter_config(
+        "feishu",
+        {
+            "bot_open_id": "ou_self",
+            "self_open_ids": ["ou_self_alias"],
+            "peer_bot_open_ids": ["ou_self_alias", "ou_peer"],
+        },
+    )
+    assert store.authorize(InboundMessage(
+        platform="feishu", chat_id="oc_g", sender_id="ou_self_alias", is_dm=False,
+        text="hi", mentioned_bot=True, is_bot=True,
+    )).allowed is False
 
 
 def test_manager_peer_bot_loop_guard_blocks_fourth_turn_and_slash_commands(tmp_path):

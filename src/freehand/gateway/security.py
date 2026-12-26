@@ -275,8 +275,16 @@ class ChannelStore:
                     peers = {p.strip() for p in raw_peers.split(",") if p.strip()}
                 elif isinstance(raw_peers, (list, tuple, set, frozenset)):
                     peers = {str(p).strip() for p in raw_peers if str(p or "").strip()}
+                self_ids: set[str] = set()
                 bot_oid = str(cfg.get("bot_open_id") or "").strip()
-                if peers and msg.sender_id in peers and msg.sender_id != bot_oid:
+                if bot_oid:
+                    self_ids.add(bot_oid)
+                raw_self = cfg.get("self_open_ids")
+                if isinstance(raw_self, str):
+                    self_ids.update(p.strip() for p in raw_self.split(",") if p.strip())
+                elif isinstance(raw_self, (list, tuple, set, frozenset)):
+                    self_ids.update(str(p).strip() for p in raw_self if str(p or "").strip())
+                if peers and msg.sender_id in peers and msg.sender_id not in self_ids:
                     return AuthDecision(allowed=True, reason="peer_bot_group_mention")
             return AuthDecision(allowed=False, reason="group_non_owner_ignored", reply_text=None)
         if getattr(msg, "is_bot", False):
