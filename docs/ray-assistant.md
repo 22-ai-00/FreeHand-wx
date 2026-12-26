@@ -139,6 +139,25 @@ proxy settings (including SOCKS proxies via `socksio`).
   effort before advancing `synced_hashes`, skips empty assistant hashes, and drops sessions on early SSE
   disconnect or empty `done` replies.
 
+### Feishu Peer-Bot @Mention Allowlist & Loop Guard (`v0.2.25`)
+
+- **Opt-in peer-bot `@mention` allowlist in Feishu groups (PR #17)**: configure
+  `adapters.feishu.peer_bot_open_ids` (e.g. `["ou_peer_bot_example"]`, optional `bot_open_id` /
+  `self_open_ids`; disabled by default when unset) to admit explicit group-chat `@mention` turns from
+  trusted peer bots while keeping bot DMs, unmentioned group chatter, unlisted bots, and self IDs denied.
+- **Fail-closed identity & mention verification (PR #17)**: both `parse_feishu_event` and the
+  `lark-channel-sdk` WebSocket path (`FeishuAdapter._on_sdk_message`) require a known self identity
+  (`bot_open_id` / `self_open_ids`, dynamically stripping any runtime-resolved self `open_id` from
+  `peer_bot_open_ids`) and an explicit mention matching `self_ids` before admitting bot senders.
+- **Owner-action isolation & provenance framing (PR #17)**: peer bots are blocked from slash commands,
+  owner-only card actions (`stop_turn` / secret-input cards), quiet-mode phrases, and idle burst
+  coalescing; admitted turns carry `[Peer bot @mention | <who>]` provenance across prompt framing, busy
+  triage, side-exchange records, and steered card notes, with busy fallback and untriaged busy turns
+  routing safely to `defer`/`queue`.
+- **Per-chat anti-loop guard (PR #17)**: `GatewayManager` enforces a 3-turn / 10-minute per-chat
+  peer-bot limit (reset only by authorized human messages) alongside `lark-channel-sdk`'s
+  `BotLoopGuardConfig` when available.
+
 ### Reflection Turn Budgets, Startup Run Reconciliation & FTS Stats (`v0.2.24`)
 
 - **Higher reflection tier turn budgets (PR #16)**: raised `DEFAULT_TIER_MAX_TURNS` defaults (`light`: `24`,
