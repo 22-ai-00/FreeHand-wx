@@ -1628,6 +1628,8 @@ class AssistantHome:
         turn_index: int | None = None,
         reason: str = "turn",
         timestamp: float | None = None,
+        subject_prefix: str = "",
+        extra_meta: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Auto-commit any changes to tracked persona, memory, skills, or bin files."""
         with _LOCK:
@@ -1646,19 +1648,34 @@ class AssistantHome:
 
             iso_ts = _iso_utc(timestamp)
             turn_label = str(turn_index) if turn_index is not None else "n/a"
-            subject = f"turn {turn_label}: {', '.join(files[:4])}"
+            clean_prefix = " ".join(str(subject_prefix or "").split()).rstrip(":").strip()
+            # Never allow a non-bootstrap checkpoint to spoof the protected `bootstrap:` prefix.
+            if clean_prefix.lower() == "bootstrap" or clean_prefix.lower().startswith("bootstrap:"):
+                clean_prefix = ""
+            trimmed_prefix = clean_prefix[:48].rstrip(":").strip()
+            prefix = trimmed_prefix if trimmed_prefix else f"turn {turn_label}"
+            subject = f"{prefix}: {', '.join(files[:4])}"
             if len(files) > 4:
                 subject += f" (+{len(files) - 4})"
             subject = subject[:110]
+            clean_reason = " ".join(str(reason or "turn").split()) or "turn"
+            clean_session = " ".join(str(session_id or "").split()) or "unknown"
             body = [
                 subject,
                 "",
-                f"Kind: {reason}",
-                f"Session: {session_id or 'unknown'}",
+                f"Kind: {clean_reason}",
+                f"Session: {clean_session}",
                 f"Turn: {turn_label}",
                 f"Timestamp: {iso_ts}",
                 f"Files: {', '.join(files[:50])}",
             ]
+            if extra_meta:
+                reserved = {"kind", "session", "turn", "timestamp", "files"}
+                for raw_k, raw_v in extra_meta.items():
+                    key = " ".join(str(raw_k or "").replace(":", "").split())
+                    val = " ".join(str(raw_v or "").split())[:200]
+                    if key and val and key.lower() not in reserved:
+                        body.append(f"{key}: {val}")
             self._git("commit", "--no-verify", "-q", "-m", "\n".join(body) + "\n", check=True)
             sha = self._head_sha()
             return {
