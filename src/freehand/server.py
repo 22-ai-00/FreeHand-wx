@@ -2082,6 +2082,8 @@ def make_server(
     except OSError:
         pass
     hub.workers.reconcile_on_startup()
+    hub.scheduler.reconcile_on_startup()
+    hub.budget.reconcile_on_startup()
     if persistent or start_gateway:
         hub.scheduler.start()
     close = httpd.server_close

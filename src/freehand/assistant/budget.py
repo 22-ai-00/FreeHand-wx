@@ -29,7 +29,7 @@ WIND_DOWN_RATIO = 0.85
 UNLIMITED_TOKENS = frozenset({"unlimited", "none", "off", "inf", "infinity", "∞", "no-limit", "nolimit"})
 _UNSET: Any = object()
 
-_COUNTED_STATUSES = ("running", "completed", "failed", "canceled")
+_COUNTED_STATUSES = ("running", "completed", "failed", "canceled", "interrupted")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS autonomous_runs (
@@ -828,6 +828,110 @@ class BudgetTracker:
                 with contextlib.suppress(sqlite3.Error):
                     conn.execute("ROLLBACK")
                 raise
+
+    def attach_worker(self, run_id: str, *, worker_id: str = "", session_id: str = "") -> bool:
+        """Persist worker_id/session_id onto an active 'running' autonomous run before reconciliation."""
+        clean_run = str(run_id or "").strip()
+        clean_wid = str(worker_id or "").strip()
+        clean_sid = str(session_id or "").strip()
+        if not clean_run or (not clean_wid and not clean_sid) or not self.db_path.is_file():
+            return False
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE autonomous_runs
+                    SET worker_id = COALESCE(NULLIF(?, ''), worker_id),
+                        session_id = COALESCE(NULLIF(?, ''), session_id)
+                    WHERE id = ? AND status = 'running'
+                    """,
+                    (clean_wid, clean_sid, clean_run),
+                )
+                conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except Exception:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+
+    def reconcile_on_startup(
+        self,
+        *,
+        workers_db_path: Path | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, int]:
+        """Reconcile stale 'running' rows in autonomous_runs left behind by a prior daemon crash/restart."""
+        target = self.db_path
+        if not target.is_file():
+            return {"reconciled": 0, "skipped_active": 0}
+        active_workers: set[str] = set()
+        w_db = (
+            Path(workers_db_path).expanduser()
+            if workers_db_path is not None
+            else (target.parent / "workers.sqlite")
+        )
+        if w_db.is_file():
+            with contextlib.suppress(sqlite3.Error, OSError):
+                with contextlib.closing(_open_readonly(w_db)) as wconn:
+                    for wrow in wconn.execute(
+                        "SELECT id FROM workers WHERE status IN ('queued', 'running')"
+                    ).fetchall():
+                        active_workers.add(str(wrow["id"]))
+
+        now = time.time() if now_ts is None else float(now_ts)
+        reconciled = 0
+        skipped_active = 0
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            stale = conn.execute(
+                "SELECT id, worker_id, session_id, cost_usd, cost_known, turns "
+                "FROM autonomous_runs WHERE status = 'running'"
+            ).fetchall()
+            if not stale:
+                return {"reconciled": 0, "skipped_active": 0}
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for row in stale:
+                    wid = str(row["worker_id"] or "")
+                    if wid and wid in active_workers:
+                        skipped_active += 1
+                        continue
+                    sid = str(row["session_id"] or "")
+                    cost_usd = float(row["cost_usd"] or 0.0)
+                    cost_known = bool(row["cost_known"])
+                    turns = int(row["turns"] or 0)
+                    if sid:
+                        with contextlib.suppress(Exception):
+                            from freehand import session as _session
+                            sdir = _session.sessions_dir() / sid
+                            if sdir.is_dir():
+                                cost_usd, cost_known, turns = session_usage(sdir)
+                    conn.execute(
+                        """
+                        UPDATE autonomous_runs
+                        SET status = 'interrupted',
+                            cost_usd = ?,
+                            cost_known = ?,
+                            turns = ?,
+                            error = CASE WHEN error = '' THEN 'Run interrupted by daemon restart.' ELSE error END,
+                            finished_at = COALESCE(finished_at, ?)
+                        WHERE id = ? AND status = 'running'
+                        """,
+                        (
+                            max(0.0, round(cost_usd, 6)),
+                            1 if cost_known else 0,
+                            max(0, turns),
+                            now,
+                            row["id"],
+                        ),
+                    )
+                    reconciled += 1
+                conn.execute("COMMIT")
+            except Exception:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+        return {"reconciled": reconciled, "skipped_active": skipped_active}
 
     def status(self, now_ts: float | None = None, *, recent_limit: int = 10) -> dict[str, Any]:
         return readonly_status(self.db_path, now_ts=now_ts, recent_limit=recent_limit, config=self.config)

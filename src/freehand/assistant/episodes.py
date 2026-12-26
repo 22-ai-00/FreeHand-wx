@@ -627,11 +627,19 @@ def readonly_stats(db_path: Path | None = None) -> dict[str, Any]:
                 "COALESCE(SUM(token_estimate), 0) AS tokens, "
                 "MIN(timestamp) AS oldest, MAX(timestamp) AS newest FROM episodes"
             ).fetchone()
+            fts_rows = 0
+            try:
+                fts_row = conn.execute("SELECT COUNT(*) AS cnt FROM episodes_fts").fetchone()
+                if fts_row is not None:
+                    fts_rows = int(fts_row["cnt"])
+            except sqlite3.Error:
+                fts_rows = 0
         return {
             **empty,
             "exists": True,
             "db_bytes": target.stat().st_size,
             "episodes": int(row["cnt"]),
+            "fts_rows": fts_rows,
             "sessions": int(row["sessions"]),
             "token_estimate": int(row["tokens"]),
             "oldest_ts": float(row["oldest"]) if row["oldest"] is not None else None,

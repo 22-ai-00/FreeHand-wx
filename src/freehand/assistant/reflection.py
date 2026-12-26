@@ -22,18 +22,33 @@ MAX_DAILY_EPISODES = 40
 MAX_DAILY_WORKERS = 20
 MAX_WEEKLY_JOURNALS = 7
 MAX_WEEKLY_IDEAS = 25
-DEFAULT_REFLECTION_MAX_TURNS = 12
+DEFAULT_REFLECTION_MAX_TURNS = 24
 DEFAULT_TIER_MAX_TURNS: dict[str, int] = {
     "light": DEFAULT_REFLECTION_MAX_TURNS,
-    "daily": 24,
-    "weekly": 32,
+    "daily": 40,
+    "weekly": 48,
 }
 _REFLECTION_STATE_LOCK = threading.RLock()
 
 
-def default_max_turns_for_tier(tier: str) -> int:
+def default_max_turns_for_tier(tier: str, *, home_root: Path | None = None) -> int:
     clean_tier = str(tier or "").strip().lower()
-    return int(DEFAULT_TIER_MAX_TURNS.get(clean_tier, DEFAULT_REFLECTION_MAX_TURNS))
+    base = int(DEFAULT_TIER_MAX_TURNS.get(clean_tier, DEFAULT_REFLECTION_MAX_TURNS))
+    cfg_root = Path(home_root).expanduser() if home_root is not None else assistant_home._resolve_home_path()
+    meta = assistant_home._read_json(cfg_root / "assistant.json")
+    refl_cfg = meta.get("reflection") if isinstance(meta, dict) else None
+    if isinstance(refl_cfg, dict):
+        mt_cfg = refl_cfg.get("max_turns")
+        if isinstance(mt_cfg, dict):
+            raw_override = mt_cfg.get(clean_tier)
+            if not isinstance(raw_override, bool) and raw_override is not None:
+                try:
+                    val = int(raw_override)
+                    if val >= 1:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+    return base
 
 
 def _default_state() -> dict[str, Any]:
@@ -300,6 +315,7 @@ def build_reflection_prompt(
             "- 避免重复写入 MEMORY.md 或 USER.md 中已有的事实。\n"
             f"- 保持启动文件在字符预算内（SELF/USER/MAP ≤ {max_f}，MEMORY ≤ {max_m}），"
             "长细节下沉到 `topics/<slug>.md`。\n"
+            "- 合并读写命令以节省轮次，确保在轮次预算内完成更新并给出简短收尾回复。\n"
             "- 不要修改助手家目录之外的无关文件。"
             f"{overflow_alert}"
         )
@@ -382,6 +398,7 @@ def build_reflection_prompt(
         "- Avoid duplicating facts already present in MEMORY.md or USER.md.\n"
         f"- Keep startup files within char budgets (SELF/USER/MAP <= {max_f}, MEMORY <= {max_m}); "
         "offload deep details to `topics/<slug>.md`.\n"
+        "- Batch reads and edits into concise commands so you finish and reply cleanly within the turn budget.\n"
         "- Do not modify unrelated files outside your assistant home."
         f"{overflow_alert_en}"
     )
@@ -565,7 +582,7 @@ def run_reflection(
         overrides["provider"] = str(provider).strip()
     probe_cfg = session.new_config(home.root, interactive=False, overrides=overrides or None)
     rem_turns = acq["remaining_turns"]
-    tier_default_turns = default_max_turns_for_tier(clean_tier)
+    tier_default_turns = default_max_turns_for_tier(clean_tier, home_root=home.root)
     default_turns = (
         tier_default_turns
         if rem_turns is None

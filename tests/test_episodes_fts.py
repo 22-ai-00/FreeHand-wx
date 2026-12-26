@@ -65,6 +65,9 @@ def test_fts5_search_cjk_mixed_punctuation_bm25_filters_and_idempotency(tmp_path
     )
     st = store.stats()
     assert st["episodes"] == 2 and st["fts_rows"] == 2 and st["sessions"] == 2
+    ro_st = episodes.readonly_stats(store.db_path)
+    assert ro_st["exists"] is True
+    assert ro_st["episodes"] == 2 and ro_st["fts_rows"] == 2 and ro_st["sessions"] == 2
 
     # Chinese substrings (single char, bigram, 4-char phrase).
     for q in ("鳐", "飞书", "文鳐", "记忆检索"):

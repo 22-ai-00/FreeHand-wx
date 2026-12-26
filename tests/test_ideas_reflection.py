@@ -275,9 +275,9 @@ def test_self_evolution_live_skill_bin_and_veto_and_gitignore(tmp_path):
 
 
 def test_reflection_tier_default_max_turns_and_budget_clamp():
-    assert reflection.default_max_turns_for_tier("light") == 12
-    assert reflection.default_max_turns_for_tier("daily") == 24
-    assert reflection.default_max_turns_for_tier("weekly") == 32
+    assert reflection.default_max_turns_for_tier("light") == 24
+    assert reflection.default_max_turns_for_tier("daily") == 40
+    assert reflection.default_max_turns_for_tier("weekly") == 48
     assert reflection.default_max_turns_for_tier("unknown") == reflection.DEFAULT_REFLECTION_MAX_TURNS
 
     home = AssistantHome()
@@ -305,7 +305,7 @@ def test_reflection_tier_default_max_turns_and_budget_clamp():
     ])
     try:
         _configure_chat(srv.url)
-        for tier, expected in (("light", 12), ("daily", 24), ("weekly", 32)):
+        for tier, expected in (("light", 24), ("daily", 40), ("weekly", 48)):
             res = reflection.run_reflection(tier, force=True, now_ts=now)
             assert res["ok"] is True and res["error"] == ""
             cfg = json.loads((session.sessions_dir() / res["session_id"] / "config.json").read_text(encoding="utf-8"))
@@ -364,3 +364,23 @@ def test_reflection_max_turns_failure_surfaces_error_and_preserves_cursor():
         assert reflection.load_reflection_state(home.root)["daily"] == before["daily"]
     finally:
         srv.close()
+
+
+def test_reflection_assistant_json_tier_max_turns_override():
+    home = AssistantHome()
+    home.bootstrap()
+    meta_path = home.root / "assistant.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    meta["reflection"] = {
+        "max_turns": {
+            "light": 30,
+            "daily": 50,
+            "weekly": True,  # invalid bool ignored
+            "bad": -5,
+        }
+    }
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    assert reflection.default_max_turns_for_tier("light", home_root=home.root) == 30
+    assert reflection.default_max_turns_for_tier("daily", home_root=home.root) == 50
+    assert reflection.default_max_turns_for_tier("weekly", home_root=home.root) == 48
