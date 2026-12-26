@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from freehand import session
 from freehand.assistant import budget as budget_mod
@@ -1029,6 +1029,119 @@ class SchedulerManager:
             raise ScheduleError(f"Schedule ID prefix {needle!r} is ambiguous.")
         raise ScheduleNotFoundError(f"No schedule matches {needle!r}.")
 
+    def _finalize_reconciled_worker_run(
+        self,
+        *,
+        run_id: str,
+        sched_id: str,
+        budget_run_id: str,
+        started_at: float,
+        row_rowid: int,
+        worker_rec: dict[str, Any],
+    ) -> bool:
+        try:
+            w_wid = str(worker_rec.get("id") or "")
+            w_sid = str(worker_rec.get("session_id") or "")
+            w_status = str(worker_rec.get("status") or "failed")
+            summary = str(worker_rec.get("result_summary") or "")
+            error = str(worker_rec.get("error") or "")
+            if w_status == "interrupted" and not error:
+                error = "Worker interrupted by daemon restart."
+            now = time.time()
+            raw_fin = worker_rec.get("finished_at")
+            finished_at = float(raw_fin) if raw_fin is not None else now
+
+            cost_usd, cost_known, turns = (0.0, True, 0)
+            if w_sid:
+                with contextlib.suppress(Exception):
+                    sdir = session.sessions_dir() / w_sid
+                    if sdir.is_dir():
+                        cost_usd, cost_known, turns = budget_mod.session_usage(sdir)
+
+            updated = False
+            with self._lock, contextlib.closing(self._connect()) as conn:
+                with conn:
+                    cur = conn.execute(
+                        """
+                        UPDATE schedule_runs
+                        SET status = ?,
+                            worker_id = COALESCE(NULLIF(?, ''), worker_id),
+                            session_id = COALESCE(NULLIF(?, ''), session_id),
+                            cost_usd = ?,
+                            turns = ?,
+                            summary = ?,
+                            error = ?,
+                            finished_at = COALESCE(finished_at, ?)
+                        WHERE id = ? AND status = 'running'
+                        """,
+                        (
+                            w_status,
+                            w_wid,
+                            w_sid,
+                            max(0.0, round(cost_usd, 6)),
+                            max(0, turns),
+                            _clip(summary, 1200),
+                            _clip(error, 600),
+                            finished_at,
+                            run_id,
+                        ),
+                    )
+                    updated = cur.rowcount > 0
+                    if updated:
+                        newer = conn.execute(
+                            """
+                            SELECT 1 FROM schedule_runs
+                            WHERE schedule_id = ?
+                              AND (started_at > ? OR (started_at = ? AND rowid > ?))
+                            LIMIT 1
+                            """,
+                            (sched_id, started_at, started_at, row_rowid),
+                        ).fetchone()
+                        if newer is None:
+                            conn.execute(
+                                """
+                                UPDATE schedules
+                                SET last_run_at = CASE
+                                        WHEN last_run_at IS NULL OR last_run_at < ? THEN ?
+                                        ELSE last_run_at
+                                    END,
+                                    last_status = ?,
+                                    last_error = ?,
+                                    run_count = run_count + 1,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (finished_at, finished_at, w_status, _clip(error, 600), now, sched_id),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE schedules
+                                SET run_count = run_count + 1,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (now, sched_id),
+                            )
+
+            if updated and budget_run_id:
+                with contextlib.suppress(Exception):
+                    self.budget.record_outcome(
+                        budget_run_id,
+                        status=w_status,
+                        cost_usd=cost_usd,
+                        cost_known=cost_known,
+                        turns=turns,
+                        worker_id=w_wid,
+                        session_id=w_sid,
+                        error=error,
+                        now_ts=finished_at,
+                    )
+            return updated
+        finally:
+            with self._lock:
+                self._in_flight.discard(sched_id)
+
     def reconcile_on_startup(
         self,
         *,
@@ -1038,7 +1151,14 @@ class SchedulerManager:
         """Reconcile stale 'running' rows in schedule_runs left by a prior daemon restart/crash."""
         target = self.db_path
         if not target.is_file():
-            return {"reconciled": 0, "completed": 0, "interrupted": 0, "failed": 0, "skipped_active": 0}
+            return {
+                "reconciled": 0,
+                "completed": 0,
+                "interrupted": 0,
+                "failed": 0,
+                "skipped_active": 0,
+                "hooks_attached": 0,
+            }
 
         worker_rows: dict[str, dict[str, Any]] = {}
         w_db = (
@@ -1057,12 +1177,22 @@ class SchedulerManager:
                         worker_rows[str(wrow["id"])] = dict(wrow)
 
         now = time.time() if now_ts is None else float(now_ts)
-        stats = {"reconciled": 0, "completed": 0, "interrupted": 0, "failed": 0, "skipped_active": 0}
+        stats = {
+            "reconciled": 0,
+            "completed": 0,
+            "interrupted": 0,
+            "failed": 0,
+            "skipped_active": 0,
+            "hooks_attached": 0,
+        }
         budget_updates: list[tuple[str, str, float, bool, int, str, str, str, float]] = []
+        budget_attachments: list[tuple[str, str, str]] = []
+        pending_hooks: list[tuple[str, str, str, float, int, str]] = []
 
         with self._lock, contextlib.closing(self._connect()) as conn:
             stale = conn.execute(
-                "SELECT rowid AS _rowid, * FROM schedule_runs WHERE status = 'running' ORDER BY started_at ASC, rowid ASC"
+                "SELECT rowid AS _rowid, * FROM schedule_runs "
+                "WHERE status = 'running' ORDER BY started_at ASC, rowid ASC"
             ).fetchall()
             if not stale:
                 return stats
@@ -1074,10 +1204,15 @@ class SchedulerManager:
                     w_sid = str(row["session_id"] or "")
                     budget_run_id = str(row["budget_run_id"] or "")
                     started_at = float(row["started_at"] or now)
+                    row_rowid = int(row["_rowid"])
 
                     wrec = worker_rows.get(wid) if wid else None
                     if wrec is not None and str(wrec.get("status") or "") in ("queued", "running"):
                         stats["skipped_active"] += 1
+                        eff_sid = str(wrec.get("session_id") or w_sid)
+                        if budget_run_id:
+                            budget_attachments.append((budget_run_id, wid, eff_sid))
+                        pending_hooks.append((run_id, sched_id, budget_run_id, started_at, row_rowid, wid))
                         continue
 
                     if wrec is not None and str(wrec.get("status") or "") in (
@@ -1131,7 +1266,6 @@ class SchedulerManager:
                             run_id,
                         ),
                     )
-                    row_rowid = int(row["_rowid"])
                     newer = conn.execute(
                         """
                         SELECT 1 FROM schedule_runs
@@ -1145,7 +1279,10 @@ class SchedulerManager:
                         conn.execute(
                             """
                             UPDATE schedules
-                            SET last_run_at = CASE WHEN last_run_at IS NULL OR last_run_at < ? THEN ? ELSE last_run_at END,
+                            SET last_run_at = CASE
+                                    WHEN last_run_at IS NULL OR last_run_at < ? THEN ?
+                                    ELSE last_run_at
+                                END,
                                 last_status = ?,
                                 last_error = ?,
                                 updated_at = ?
@@ -1173,6 +1310,43 @@ class SchedulerManager:
                     error=b_err,
                     now_ts=b_fin,
                 )
+        for b_id, b_wid, b_sid in budget_attachments:
+            with contextlib.suppress(Exception):
+                self.budget.attach_worker(b_id, worker_id=b_wid, session_id=b_sid)
+        workers_mgr = getattr(self.hub, "workers", None)
+        register_hook = getattr(workers_mgr, "register_finalize_hook", None)
+        if callable(register_hook):
+            for p_run_id, p_sched_id, p_budget_id, p_started_at, p_rowid, p_wid in pending_hooks:
+                def _make_callback(
+                    _run_id: str = p_run_id,
+                    _sched_id: str = p_sched_id,
+                    _budget_id: str = p_budget_id,
+                    _started_at: float = p_started_at,
+                    _rowid: int = p_rowid,
+                ) -> Callable[[dict[str, Any]], None]:
+                    def _cb(worker_rec: dict[str, Any]) -> None:
+                        self._finalize_reconciled_worker_run(
+                            run_id=_run_id,
+                            sched_id=_sched_id,
+                            budget_run_id=_budget_id,
+                            started_at=_started_at,
+                            row_rowid=_rowid,
+                            worker_rec=worker_rec,
+                        )
+
+                    return _cb
+
+                with self._lock:
+                    self._in_flight.add(p_sched_id)
+                try:
+                    registered = bool(register_hook(p_wid, _make_callback()))
+                except Exception:  # noqa: BLE001
+                    registered = False
+                if registered:
+                    stats["hooks_attached"] += 1
+                else:
+                    with self._lock:
+                        self._in_flight.discard(p_sched_id)
         return stats
 
     def start(self) -> None:
@@ -2079,6 +2253,13 @@ class SchedulerManager:
                         WHERE id = ? AND status = 'running'
                         """,
                         (str(worker.get("id") or ""), str(worker.get("session_id") or ""), run_id),
+                    )
+            if budget_run_id:
+                with contextlib.suppress(Exception):
+                    self.budget.attach_worker(
+                        budget_run_id,
+                        worker_id=str(worker.get("id") or ""),
+                        session_id=str(worker.get("session_id") or ""),
                     )
             if wait:
                 done_ev.wait(timeout=max(1.0, float(timeout)))

@@ -951,6 +951,52 @@ class WorkerManager:
             self._schedule_handback()
         return updated
 
+    def register_finalize_hook(
+        self,
+        worker_id: str,
+        callback: Callable[[dict[str, Any]], None],
+    ) -> bool:
+        """Attach a finalize callback to an active worker, or run immediately if already terminal."""
+        wid = str(worker_id or "").strip()
+        if not wid or not self.db_path.is_file():
+            return False
+        terminal_rec: dict[str, Any] | None = None
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM workers WHERE id = ?", (wid,)).fetchone()
+            if row is None:
+                return False
+            status = str(row["status"] or "")
+            if status not in ACTIVE_STATUSES:
+                terminal_rec = _row_to_dict(row)
+            else:
+                prev = self._finalize_hooks.get(wid)
+                if prev is None:
+                    self._finalize_hooks[wid] = callback
+                else:
+                    def _chained(
+                        rec: dict[str, Any],
+                        _first: Callable[[dict[str, Any]], None] = prev,
+                        _second: Callable[[dict[str, Any]], None] = callback,
+                    ) -> None:
+                        try:
+                            _first(rec)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        try:
+                            _second(rec)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    self._finalize_hooks[wid] = _chained
+                return True
+        if terminal_rec is not None:
+            try:
+                callback(terminal_rec)
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        return False
+
     def send(self, worker_id: str, message: str) -> dict[str, Any]:
         """Steer a running worker, append to a queued worker, or resume a finished worker on its session."""
         clean_msg = str(message or "").strip()

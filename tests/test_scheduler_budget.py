@@ -805,7 +805,18 @@ def test_scheduler_and_budget_reconcile_stale_running_on_startup(tmp_path):
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
-            ("w-int-1", "t1", "p1", str(tmp_path), "", "interrupted", "", "Worker interrupted by daemon restart.", now - 400, now - 10),
+            (
+                "w-int-1",
+                "t1",
+                "p1",
+                str(tmp_path),
+                "",
+                "interrupted",
+                "",
+                "Worker interrupted by daemon restart.",
+                now - 400,
+                now - 10,
+            ),
             ("w-done-2", "t2", "p2", str(tmp_path), "", "completed", "DONE_OK", "", now - 300, now - 20),
             ("w-live-3", "t3", "p3", str(tmp_path), "", "running", "", "", now - 5, None),
         ],
@@ -828,7 +839,9 @@ def test_scheduler_and_budget_reconcile_stale_running_on_startup(tmp_path):
     with sqlite3.connect(str(sched_db)) as sc:
         sc.executemany(
             """
-            INSERT INTO schedule_runs (id, schedule_id, trigger_kind, status, worker_id, budget_run_id, started_at, finished_at)
+            INSERT INTO schedule_runs (
+                id, schedule_id, trigger_kind, status, worker_id, budget_run_id, started_at, finished_at
+            )
             VALUES (?, ?, 'heartbeat', ?, ?, ?, ?, ?)
             """,
             [
@@ -838,7 +851,10 @@ def test_scheduler_and_budget_reconcile_stale_running_on_startup(tmp_path):
                 ("srun-live", s_active["id"], "running", "w-live-3", b3, now - 5, None),
             ],
         )
-        sc.execute("UPDATE schedules SET last_status = 'completed', last_run_at = ? WHERE id = ?", (now - 90, s_hist["id"]))
+        sc.execute(
+            "UPDATE schedules SET last_status = 'completed', last_run_at = ? WHERE id = ?",
+            (now - 90, s_hist["id"]),
+        )
         sc.execute("UPDATE schedules SET last_status = 'running' WHERE id = ?", (s_stale["id"],))
         sc.commit()
 
@@ -856,7 +872,11 @@ def test_scheduler_and_budget_reconcile_stale_running_on_startup(tmp_path):
     with sqlite3.connect(str(sched_db)) as sc:
         sc.row_factory = sqlite3.Row
         r_old = sc.execute("SELECT status, error, finished_at FROM schedule_runs WHERE id = 'srun-old-int'").fetchone()
-        assert r_old["status"] == "interrupted" and "restart" in r_old["error"].lower() and r_old["finished_at"] is not None
+        assert (
+            r_old["status"] == "interrupted"
+            and "restart" in r_old["error"].lower()
+            and r_old["finished_at"] is not None
+        )
         r_done = sc.execute("SELECT status, summary, finished_at FROM schedule_runs WHERE id = 'srun-done'").fetchone()
         assert r_done["status"] == "completed" and r_done["summary"] == "DONE_OK"
         r_live = sc.execute("SELECT status FROM schedule_runs WHERE id = 'srun-live'").fetchone()
@@ -951,7 +971,18 @@ def test_reconcile_updates_schedule_metadata_when_interrupted_run_is_latest(tmp_
         INSERT INTO workers (id, title, prompt, cwd, session_id, status, result_summary, error, created_at, finished_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        ("w-idle-int", "idle", "explore", str(tmp_path), "", "interrupted", "", "Worker interrupted by daemon restart.", now - 120.0, int_finished),
+        (
+            "w-idle-int",
+            "idle",
+            "explore",
+            str(tmp_path),
+            "",
+            "interrupted",
+            "",
+            "Worker interrupted by daemon restart.",
+            now - 120.0,
+            int_finished,
+        ),
     )
     wconn.commit()
     wconn.close()
@@ -959,7 +990,9 @@ def test_reconcile_updates_schedule_metadata_when_interrupted_run_is_latest(tmp_
     with sqlite3.connect(str(sched_db)) as sc:
         sc.executemany(
             """
-            INSERT INTO schedule_runs (id, schedule_id, trigger_kind, status, worker_id, budget_run_id, started_at, finished_at)
+            INSERT INTO schedule_runs (
+                id, schedule_id, trigger_kind, status, worker_id, budget_run_id, started_at, finished_at
+            )
             VALUES (?, ?, 'heartbeat', ?, ?, '', ?, ?)
             """,
             [
@@ -985,3 +1018,294 @@ def test_reconcile_updates_schedule_metadata_when_interrupted_run_is_latest(tmp_
 
     # Cooldown (1800 * 2.0 = 3600s) is measured from int_finished (30s ago), not prev_finished (5000s ago).
     assert scheduler_mod.check_idle_explore(home_dir, now_ts=now) == 1
+
+
+def test_e2e_daemon_restart_resumed_queued_scheduled_worker_finalizes_schedule_and_budget(tmp_path):
+    """Queued scheduled worker resumed on startup stays attached to budget and finalizes schedule metadata."""
+    from freehand.assistant import workers as workers_mod
+
+    home_dir = assistant_home._resolve_home_path()
+    home_dir.mkdir(parents=True, exist_ok=True)
+    sched_db = home_dir / "schedules.sqlite"
+    bud_db = home_dir / "budget.sqlite"
+    work_db = home_dir / "workers.sqlite"
+
+    bud = budget_mod.BudgetTracker(bud_db)
+    seed_sched = sched_mod.SchedulerManager(hub=None, db_path=sched_db, budget=bud)
+    sched = seed_sched.add_schedule(
+        name="resumed-queued-job",
+        kind="heartbeat",
+        interval_s=3600.0,
+        prompt="RESUMED_QUEUED_TASK",
+        target="worker",
+        handback="never",
+        cwd=tmp_path,
+    )
+
+    now = time.time()
+    bud_id = bud.try_acquire(
+        kind="heartbeat",
+        source_id=sched["id"],
+        title="resumed-queued-job",
+        now_ts=now - 20.0,
+    )["run_id"]
+    with sqlite3.connect(str(bud_db)) as bc:
+        bc.row_factory = sqlite3.Row
+        brow = bc.execute(
+            "SELECT status, worker_id, session_id FROM autonomous_runs WHERE id = ?",
+            (bud_id,),
+        ).fetchone()
+        assert brow["status"] == "running"
+        assert brow["worker_id"] == ""
+        assert brow["session_id"] == ""
+
+    with sqlite3.connect(str(sched_db)) as sc:
+        sc.execute(
+            """
+            INSERT INTO schedule_runs (
+                id, schedule_id, trigger_kind, status, worker_id, session_id, budget_run_id, started_at
+            ) VALUES (?, ?, 'heartbeat', 'running', ?, '', ?, ?)
+            """,
+            ("srun-q-resumed", sched["id"], "w-q-resumed", bud_id, now - 20.0),
+        )
+        sc.commit()
+
+    wconn = sqlite3.connect(str(work_db))
+    wconn.executescript(workers_mod._SCHEMA_SQL)
+    wconn.execute(
+        """
+        INSERT INTO workers (id, title, prompt, cwd, session_id, status, handback, created_at)
+        VALUES (?, ?, ?, ?, '', 'queued', 'never', ?)
+        """,
+        ("w-q-resumed", "[Cron] resumed-queued-job", "RESUMED_QUEUED_TASK", str(tmp_path), now - 20.0),
+    )
+    wconn.commit()
+    wconn.close()
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def handler(body):
+        entered.set()
+        release.wait(timeout=10.0)
+        return {"content": "RESUMED_QUEUED_DONE"}
+
+    srv = FakeChat([handler] * 4)
+    _configure_chat(srv.url)
+    hub = server.Hub(tmp_path, persistent=True)
+    try:
+        # Mirror make_server() startup order: workers -> scheduler -> budget.
+        w_stats = hub.workers.reconcile_on_startup()
+        assert w_stats["queued_started"] == 1
+        assert entered.wait(timeout=10.0)
+
+        s_stats = hub.scheduler.reconcile_on_startup()
+        assert s_stats["skipped_active"] == 1
+        assert s_stats["hooks_attached"] == 1
+
+        b_stats = hub.budget.reconcile_on_startup()
+        assert b_stats["reconciled"] == 0
+        assert b_stats["skipped_active"] == 1
+
+        release.set()
+        wait_until(lambda: hub.workers.get_worker("w-q-resumed")["status"] == "completed", timeout=15.0)
+        wait_until(
+            lambda: hub.scheduler.get_schedule(sched["id"])["last_status"] == "completed",
+            timeout=15.0,
+        )
+        wait_until(
+            lambda: budget_mod.readonly_status(hub.budget.db_path)["recent"][0]["status"] == "completed",
+            timeout=15.0,
+        )
+
+        wrec = hub.workers.get_worker("w-q-resumed")
+        actual_sid = wrec["session_id"]
+        assert actual_sid
+
+        with sqlite3.connect(str(sched_db)) as sc:
+            sc.row_factory = sqlite3.Row
+            sr = sc.execute(
+                "SELECT status, worker_id, session_id, turns, summary, finished_at "
+                "FROM schedule_runs WHERE id = 'srun-q-resumed'"
+            ).fetchone()
+            assert sr["status"] == "completed"
+            assert sr["worker_id"] == "w-q-resumed"
+            assert sr["session_id"] == actual_sid
+            assert sr["turns"] >= 1
+            assert "RESUMED_QUEUED_DONE" in sr["summary"]
+            assert sr["finished_at"] is not None
+
+        rec = hub.scheduler.get_schedule(sched["id"])
+        assert rec["last_status"] == "completed"
+        assert rec["run_count"] == 1
+        assert rec["last_error"] == ""
+        assert rec["last_run_at"] is not None
+        assert sched["id"] not in hub.scheduler._in_flight
+
+        with sqlite3.connect(str(bud_db)) as bc:
+            bc.row_factory = sqlite3.Row
+            br = bc.execute(
+                "SELECT status, worker_id, session_id, turns FROM autonomous_runs WHERE id = ?",
+                (bud_id,),
+            ).fetchone()
+            assert br["status"] == "completed"
+            assert br["worker_id"] == "w-q-resumed"
+            assert br["session_id"] == actual_sid
+            assert br["turns"] >= 1
+
+        snap = budget_mod.readonly_status(hub.budget.db_path)
+        assert snap["runs"] == 1
+        assert snap["turns"] >= 1
+        assert snap["recent"][0]["status"] == "completed"
+        assert snap["recent"][0]["worker_id"] == "w-q-resumed"
+        assert snap["recent"][0]["session_id"] == actual_sid
+    finally:
+        release.set()
+        hub.scheduler.shutdown()
+        hub.workers.shutdown()
+        for controller in list(hub.controllers.values()):
+            controller.close()
+        srv.close()
+
+
+def test_queued_scheduled_worker_attaches_worker_id_to_budget_immediately(tmp_path, monkeypatch):
+    """Spawning a scheduled worker while queued immediately persists worker_id in autonomous_runs."""
+    monkeypatch.setenv("FREEHAND_MAX_WORKERS", "1")
+    blocker_entered = threading.Event()
+    gate = threading.Event()
+
+    def handler(body):
+        raw = json.dumps(body)
+        if "BLOCKER_SLOT" in raw:
+            blocker_entered.set()
+            gate.wait(timeout=10.0)
+            return {"content": "BLOCKER_DONE"}
+        return {"content": "QUEUED_SCHED_DONE"}
+
+    srv = FakeChat([handler] * 6)
+    httpd, hub, _local, _base = _start_hub_with_local(tmp_path)
+    try:
+        _configure_chat(srv.url)
+        blocker = hub.workers.spawn("BLOCKER_SLOT", title="blocker", cwd=tmp_path, handback="never")
+        assert blocker_entered.wait(timeout=10.0)
+
+        sched = hub.scheduler.add_schedule(
+            name="queued-attach-job",
+            kind="heartbeat",
+            interval_s=3600.0,
+            prompt="QUEUED_SCHED_TASK",
+            target="worker",
+            handback="never",
+            cwd=tmp_path,
+        )
+        res = hub.scheduler.trigger_schedule(sched["id"], wait=False)
+        worker_id = res["worker"]["id"]
+        assert res["worker"]["status"] == "queued"
+
+        with sqlite3.connect(str(hub.budget.db_path)) as bc:
+            bc.row_factory = sqlite3.Row
+            brow = bc.execute(
+                "SELECT id, status, worker_id FROM autonomous_runs WHERE source_id = ?",
+                (sched["id"],),
+            ).fetchone()
+            assert brow is not None
+            assert brow["status"] == "running"
+            assert brow["worker_id"] == worker_id
+
+        assert hub.budget.reconcile_on_startup() == {"reconciled": 0, "skipped_active": 1}
+
+        gate.set()
+        wait_until(lambda: hub.workers.get_worker(blocker["id"])["status"] == "completed", timeout=15.0)
+        wait_until(lambda: hub.workers.get_worker(worker_id)["status"] == "completed", timeout=15.0)
+        wait_until(
+            lambda: hub.scheduler.get_schedule(sched["id"])["last_status"] == "completed",
+            timeout=15.0,
+        )
+        wait_until(
+            lambda: budget_mod.readonly_status(hub.budget.db_path)["recent"][0]["status"] == "completed",
+            timeout=15.0,
+        )
+
+        with sqlite3.connect(str(hub.budget.db_path)) as bc:
+            bc.row_factory = sqlite3.Row
+            brow = bc.execute(
+                "SELECT status, worker_id, session_id, turns FROM autonomous_runs WHERE source_id = ?",
+                (sched["id"],),
+            ).fetchone()
+            assert brow["status"] == "completed"
+            assert brow["worker_id"] == worker_id
+            assert brow["session_id"] != ""
+            assert brow["turns"] >= 1
+    finally:
+        gate.set()
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_worker_register_finalize_hook_terminal_race_and_chaining(tmp_path):
+    """register_finalize_hook runs immediately for terminal workers and chains active hooks safely."""
+    from freehand.assistant import workers as workers_mod
+
+    db_path = tmp_path / "workers.sqlite"
+    wm = workers_mod.WorkerManager(hub=None, db_path=db_path)
+    try:
+        assert wm.register_finalize_hook("w-missing", lambda _r: None) is False
+        assert not db_path.exists()
+
+        now = time.time()
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(workers_mod._SCHEMA_SQL)
+        conn.executemany(
+            """
+            INSERT INTO workers (
+                id, title, prompt, cwd, session_id, status, handback, result_summary, created_at, finished_at
+            ) VALUES (?, ?, ?, ?, '', ?, 'never', ?, ?, ?)
+            """,
+            [
+                ("w-done-race", "done", "p", str(tmp_path), "completed", "ALREADY_DONE", now - 10, now - 5),
+                ("w-chain-1", "queued", "p", str(tmp_path), "queued", "", now - 5, None),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        assert wm.register_finalize_hook("w-nonexistent", lambda _r: None) is False
+
+        seen_terminal: list[dict] = []
+        assert wm.register_finalize_hook("w-done-race", seen_terminal.append) is True
+        assert len(seen_terminal) == 1
+        assert seen_terminal[0]["id"] == "w-done-race"
+        assert seen_terminal[0]["status"] == "completed"
+        assert seen_terminal[0]["result_summary"] == "ALREADY_DONE"
+
+        def _boom(_rec):
+            raise RuntimeError("hook boom")
+
+        assert wm.register_finalize_hook("w-done-race", _boom) is True
+
+        order: list[str] = []
+
+        def _h1(rec):
+            order.append(f"h1:{rec['status']}")
+
+        def _bad(rec):
+            order.append(f"bad:{rec['status']}")
+            raise RuntimeError("chain boom")
+
+        def _h2(rec):
+            order.append(f"h2:{rec['status']}")
+
+        assert wm.register_finalize_hook("w-chain-1", _h1) is True
+        assert wm.register_finalize_hook("w-chain-1", _bad) is True
+        assert wm.register_finalize_hook("w-chain-1", _h2) is True
+        assert order == []
+
+        wm.cancel("w-chain-1")
+        assert order == ["h1:canceled", "bad:canceled", "h2:canceled"]
+
+        late: list[str] = []
+        assert wm.register_finalize_hook("w-chain-1", lambda rec: late.append(rec["status"])) is True
+        assert late == ["canceled"]
+    finally:
+        wm.shutdown()

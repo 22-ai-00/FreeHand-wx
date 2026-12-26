@@ -829,6 +829,32 @@ class BudgetTracker:
                     conn.execute("ROLLBACK")
                 raise
 
+    def attach_worker(self, run_id: str, *, worker_id: str = "", session_id: str = "") -> bool:
+        """Persist worker_id/session_id onto an active 'running' autonomous run before reconciliation."""
+        clean_run = str(run_id or "").strip()
+        clean_wid = str(worker_id or "").strip()
+        clean_sid = str(session_id or "").strip()
+        if not clean_run or (not clean_wid and not clean_sid) or not self.db_path.is_file():
+            return False
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE autonomous_runs
+                    SET worker_id = COALESCE(NULLIF(?, ''), worker_id),
+                        session_id = COALESCE(NULLIF(?, ''), session_id)
+                    WHERE id = ? AND status = 'running'
+                    """,
+                    (clean_wid, clean_sid, clean_run),
+                )
+                conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except Exception:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+
     def reconcile_on_startup(
         self,
         *,
@@ -858,7 +884,8 @@ class BudgetTracker:
         skipped_active = 0
         with self._lock, contextlib.closing(self._connect()) as conn:
             stale = conn.execute(
-                "SELECT id, worker_id, session_id, cost_usd, cost_known, turns FROM autonomous_runs WHERE status = 'running'"
+                "SELECT id, worker_id, session_id, cost_usd, cost_known, turns "
+                "FROM autonomous_runs WHERE status = 'running'"
             ).fetchall()
             if not stale:
                 return {"reconciled": 0, "skipped_active": 0}
@@ -875,7 +902,7 @@ class BudgetTracker:
                     turns = int(row["turns"] or 0)
                     if sid:
                         with contextlib.suppress(Exception):
-                            from freehand.runtime import session as _session
+                            from freehand import session as _session
                             sdir = _session.sessions_dir() / sid
                             if sdir.is_dir():
                                 cost_usd, cost_known, turns = session_usage(sdir)
